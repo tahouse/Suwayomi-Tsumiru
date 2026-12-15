@@ -7,18 +7,25 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:http/http.dart' as http;
 
+import '../../../../constants/app_distribution.dart';
 import '../../../../constants/endpoints.dart';
 import '../../../../utils/crash/diagnostics.dart';
+import '../../../../utils/network/server_file_url.dart';
+import '../../../../utils/network/server_image_cache_url.dart';
+import '../../../../widgets/cover_cache/cover_cache_key.dart';
+import '../../../../widgets/cover_cache/cover_cache_manager_stub.dart'
+    if (dart.library.io) '../../../../widgets/cover_cache/cover_cache_manager_io.dart';
 import '../../../account/data/account_permission.dart';
+import '../../../manga_book/domain/manga/manga_model.dart';
 import '../../../offline/data/background/background_chapter_fetch.dart';
 import '../../../offline/data/background/background_endpoint.dart';
 import '../../../offline/data/background/background_token_record.dart'
     show BackgroundTokenRecord, TokenBroker, applyIsolateCustomHeaders;
 
-/// Where + how the background worker reaches the server. Persisted so the
-/// WorkManager isolate (no Riverpod, no widget tree) can rebuild it.
+/// Persisted endpoint used by the provider-free background isolate.
 class NotificationEndpoint {
   const NotificationEndpoint({
     required this.baseUrl,
@@ -28,28 +35,26 @@ class NotificationEndpoint {
     this.externalUrl,
   });
 
-  /// The address the foreground had verified when it wrote this; the worker's
-  /// identity checks are tied to it.
+  /// The identity address verified by the foreground (the external one when
+  /// set), which identity checks use; the network picks the transport.
   final String baseUrl;
   final int? port;
   final bool addPort;
 
-  /// The server's two configured addresses, so a background run can reach it
-  /// from whichever network it wakes on (see [pickBackgroundServerBase]).
-  /// Null in configs written before they were kept.
+  /// Configured addresses for network selection; null for older persisted configs.
   final String? lanUrl, externalUrl;
 
-  /// This endpoint as a background run should reach it now: the same server,
-  /// at the address the current network can reach.
   Future<NotificationEndpoint> forThisNetwork({
     required String source,
+    Map<String, String>? customHeaders,
     @visibleForTesting Future<bool> Function(String url)? isReachable,
   }) async {
     final selected = await pickBackgroundServerBase(
-      active: baseUrl,
+      fallback: baseUrl,
       lanUrl: lanUrl,
       externalUrl: externalUrl,
       source: source,
+      customHeaders: customHeaders,
       isReachable: isReachable,
     );
     return selected == baseUrl
@@ -88,7 +93,6 @@ class NotificationEndpoint {
       );
 }
 
-/// A new chapter as the notifier needs it (detection fields + display fields).
 typedef NotifChapter = ({
   int id,
   int mangaId,
@@ -96,8 +100,12 @@ typedef NotifChapter = ({
   String name,
   int fetchedAt,
   String mangaTitle,
+  // The cover the app draws: the custom cover when set, else the server one.
   String? thumbnailUrl,
+  // Server cover version; null for custom covers, like MangaDto.coverVersion.
+  String? coverVersion,
   Set<int> categoryIds,
+  bool hiddenByScanlatorFilter,
 });
 
 typedef NewChaptersPage = ({
@@ -106,9 +114,7 @@ typedef NewChaptersPage = ({
   String? endCursor,
 });
 
-/// Provider-free authenticated GraphQL for the background notification worker.
-/// Reuses the download worker's proven [BackgroundTokenRecord] + [TokenBroker]
-/// (auth modes + gen-versioned 401 refresh), so nothing here touches Riverpod.
+/// Provider-free GraphQL client sharing versioned auth refresh through [TokenBroker].
 class NotificationBackgroundClient {
   NotificationBackgroundClient({
     required this.endpoint,
@@ -118,10 +124,18 @@ class NotificationBackgroundClient {
     this.isCancelled,
     this.onDownloadPermissionDenied,
     this.admitDownload,
+    this.cacheEndpoint,
+    CacheManager? coverCache,
   }) : _record = record,
-       _http = httpClient ?? http.Client();
+       _http = httpClient ?? http.Client(),
+       _coverCache = coverCache;
 
   final NotificationEndpoint endpoint;
+
+  /// Foreground address the app's cover cache keys are built from; [endpoint]
+  /// may be another address of the same server. Null skips the shared cache.
+  final NotificationEndpoint? cacheEndpoint;
+  CacheManager? _coverCache;
   final bool Function()? isCancelled;
   final Future<void> Function()? onDownloadPermissionDenied;
   final Future<bool> Function()? admitDownload;
@@ -129,11 +143,8 @@ class NotificationBackgroundClient {
   final http.Client _http;
   BackgroundTokenRecord _record;
 
-  /// Live view of the auth record (the broker rotates it mid-run) — the
-  /// catch-up executor shares this client's auth.
+  /// Returns live broker auth, including rotations made by the catch-up executor.
   BackgroundTokenRecord currentRecord() {
-    // The catch-up executor refreshes through the shared broker; pick that up
-    // rather than keep sending the token it replaced.
     final latest = broker.latest;
     if (latest != null &&
         latest.gen > _record.gen &&
@@ -146,8 +157,7 @@ class NotificationBackgroundClient {
   static const Object _authError = gqlAuthError;
   static const Object _networkError = gqlNetworkError;
 
-  /// One raw GraphQL POST, retrying once through the broker on a ui_login 401.
-  /// Returns the `data` map, or null on auth-dead / network / server error.
+  // Retry ui_login once through the broker on 401; return null on auth, network, or server failure.
   Future<Map<String, Object?>?> _post(
     String query,
     Map<String, Object?> variables, {
@@ -249,14 +259,20 @@ query NotifNewChapters($f: LongString!, $after: Cursor) {
       mangaId
       chapterNumber
       name
+      scanlator
       fetchedAt
-      manga { title thumbnailUrl categories { nodes { id } } }
+      manga {
+        title
+        thumbnailUrl
+        thumbnailUrlLastFetched
+        meta { key value }
+        categories { nodes { id } }
+      }
     }
   }
 }''';
 
-  /// One page of unread, in-library chapters fetched at/after [fetchedAtGte]
-  /// (a LongString epoch), ascending by (fetchedAt, id). Null on failure.
+  /// Unread library chapters since epoch-second string [fetchedAtGte], ascending by (fetchedAt, id); null on failure.
   Future<NewChaptersPage?> fetchNewChaptersPage({
     required String fetchedAtGte,
     String? after,
@@ -282,6 +298,20 @@ query NotifNewChapters($f: LongString!, $after: Cursor) {
         ((manga?['categories'] as Map<String, Object?>?)?['nodes'] as List? ??
                 const [])
             .cast<Object?>();
+    final serverCover = manga?['thumbnailUrl'] as String?;
+    final meta = <({String key, String value})>[];
+    for (final m in (manga?['meta'] as List? ?? const []).cast<Object?>()) {
+      if (m is! Map<String, Object?>) continue;
+      final key = m['key'];
+      final value = m['value'];
+      if (key is String && value is String) meta.add((key: key, value: value));
+    }
+    final cover = resolveDisplayCover(thumbnailUrl: serverCover, meta: meta);
+    final lastFetched = manga?['thumbnailUrlLastFetched'];
+    final hiddenByScanlatorFilter = isHiddenByScanlatorFilter(
+      meta: meta,
+      scanlator: n['scanlator'] as String?,
+    );
     return (
       id: (n['id'] as num).toInt(),
       mangaId: (n['mangaId'] as num).toInt(),
@@ -289,11 +319,13 @@ query NotifNewChapters($f: LongString!, $after: Cursor) {
       name: (n['name'] as String?) ?? '',
       fetchedAt: int.tryParse('${n['fetchedAt']}') ?? 0,
       mangaTitle: (manga?['title'] as String?) ?? '',
-      thumbnailUrl: manga?['thumbnailUrl'] as String?,
+      thumbnailUrl: cover.isEmpty ? null : cover,
+      coverVersion: cover == serverCover ? lastFetched?.toString() : null,
       categoryIds: {
         for (final c in cats)
           ((c as Map<String, Object?>)['id'] as num).toInt(),
       },
+      hiddenByScanlatorFilter: hiddenByScanlatorFilter,
     );
   }
 
@@ -306,9 +338,7 @@ query NotifMaxFetched {
   ) { nodes { fetchedAt } }
 }''';
 
-  /// The server's current highest in-library `fetchedAt` (LongString), for
-  /// first-enable initialization — so we neither dump the backlog nor miss the
-  /// next fetch. 0 when the library has no chapters yet.
+  /// Highest library fetchedAt in epoch seconds; zero for an empty library.
   Future<int> serverMaxFetchedAt() async {
     final data = await _post(_maxFetchedQuery, const {});
     final nodes =
@@ -355,45 +385,96 @@ mutation NotifEnqueue($ids: [Int!]!) {
     }
   }
 
-  /// Fetch a manga cover's bytes for the per-series notification, mirroring
-  /// `fetchOfflinePageBytes`: base API without `/api` (the thumbnail path carries
-  /// it), every auth mode via headers. Best-effort — a
-  /// failed cover just falls back to a text notification, so no 401 retry.
-  Future<List<int>?> fetchCover(String thumbnailUrl) async {
-    final base = Endpoints.baseApi(
+  /// Reads [cover] from the app's cover cache, or downloads it into that cache
+  /// so neither side fetches it again; failures fall back to text without a 401 retry.
+  Future<List<int>?> fetchCover(String cover, {String? coverVersion}) async {
+    final url = serverFileUrl(
+      path: cover,
       baseUrl: endpoint.baseUrl,
       port: endpoint.port,
       addPort: endpoint.addPort,
       appendApiToUrl: false,
     );
-    final url = '$base$thumbnailUrl';
+    if (!url.startsWith('http://') && !url.startsWith('https://')) return null;
+    final external =
+        isExternalImageUrl(
+          imageUrl: url,
+          baseUrl: endpoint.baseUrl,
+          port: endpoint.port,
+          addPort: endpoint.addPort,
+        ) &&
+        (cacheEndpoint == null ||
+            isExternalImageUrl(
+              imageUrl: url,
+              baseUrl: cacheEndpoint!.baseUrl,
+              port: cacheEndpoint!.port,
+              addPort: cacheEndpoint!.addPort,
+            ));
+    // External covers carry no server credentials, like their widgets.
     final headers = <String, String>{};
-    switch (_record.authType) {
-      case 'uiLogin':
-        final token = _record.accessToken;
-        if (token != null && token.isNotEmpty) {
-          headers['Authorization'] = 'Bearer $token';
-        }
-      case 'basic':
-        final cred = _record.basicCredential;
-        if (cred != null && cred.isNotEmpty) headers['Authorization'] = cred;
-      case 'simpleLogin':
-        final cookie = _record.simpleCookie;
-        if (cookie != null && cookie.isNotEmpty) headers['Cookie'] = cookie;
+    if (!external) {
+      switch (_record.authType) {
+        case 'uiLogin':
+          final token = _record.accessToken;
+          if (token != null && token.isNotEmpty) {
+            headers['Authorization'] = 'Bearer $token';
+          }
+        case 'basic':
+          final cred = _record.basicCredential;
+          if (cred != null && cred.isNotEmpty) headers['Authorization'] = cred;
+        case 'simpleLogin':
+          final cookie = _record.simpleCookie;
+          if (cookie != null && cookie.isNotEmpty) headers['Cookie'] = cookie;
+      }
+      applyIsolateCustomHeaders(headers, _record.extraHeaders);
     }
-    applyIsolateCustomHeaders(headers, _record.extraHeaders);
+    final key = external ? url : _coverCacheKey(cover, coverVersion);
     try {
-      final res = await _http.get(Uri.parse(url), headers: headers);
-      return res.statusCode == 200 ? res.bodyBytes : null;
+      if (key == null) {
+        final res = await _http.get(Uri.parse(url), headers: headers);
+        return res.statusCode == 200 ? res.bodyBytes : null;
+      }
+      // Never disposed: Android shares one native SQLite handle per database
+      // path across isolates, so closing it here would close the app's too.
+      final cache = _coverCache ??= createCoverCacheManager();
+      final cached = await cache.getFileFromCache(key);
+      final info =
+          cached ??
+          await cache.downloadFile(url, key: key, authHeaders: headers);
+      return await info.file.readAsBytes();
     } catch (_) {
       return null;
     }
   }
 
+  /// The key the app stores this server cover under; null when the app's key
+  /// is session-scoped and cannot be rebuilt here.
+  String? _coverCacheKey(String cover, String? coverVersion) {
+    final keyEndpoint = cacheEndpoint;
+    if (keyEndpoint == null) return null;
+    // The app keys server images by its external address, whichever one it fetched from.
+    final url = serverImageCacheUrl(
+      path: cover,
+      activeBaseUrl: keyEndpoint.baseUrl,
+      stableBaseUrl: keyEndpoint.externalUrl,
+      port: keyEndpoint.port,
+      addPort: keyEndpoint.addPort,
+      appendApiToUrl: false,
+    );
+    if (_record.authType != 'uiLogin') {
+      return withCoverVersion(url, coverVersion);
+    }
+    final catalogId = _record.catalogServerId;
+    if (catalogId == null || catalogId.isEmpty) return null;
+    return withCoverVersion(
+      '${accountImageKeyPrefix(catalogId)}$url',
+      coverVersion,
+    );
+  }
+
   static const _extensionUpdatesQuery =
       'query { extensions(condition: { hasUpdate: true, isInstalled: true }) { totalCount } }';
 
-  /// How many installed extensions have an update available (server-tracked).
   Future<int> countExtensionUpdates() async {
     final data = await _post(_extensionUpdatesQuery, const {});
     return ((data?['extensions'] as Map<String, Object?>?)?['totalCount']
@@ -402,9 +483,9 @@ mutation NotifEnqueue($ids: [Int!]!) {
         0;
   }
 
-  /// The latest Tsumiru release tag + its page, from the public GitHub API (no
-  /// auth, no server). Null on any failure.
+  /// Public GitHub release version and page; null on failure.
   Future<({String version, String url})?> fetchLatestRelease() async {
+    if (isGooglePlayBuild) return null;
     try {
       final res = await _http.get(
         Uri.parse(

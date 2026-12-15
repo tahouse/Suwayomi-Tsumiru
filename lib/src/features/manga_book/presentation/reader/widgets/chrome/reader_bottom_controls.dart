@@ -4,9 +4,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:gap/gap.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../../constants/app_sizes.dart';
 import '../../../../../../constants/enum.dart';
@@ -22,20 +23,13 @@ import '../../../../domain/chapter_page/chapter_page_model.dart';
 import '../../../../widgets/download_status_icon.dart';
 import '../../../manga_details/controller/manga_details_controller.dart';
 import '../../../manga_details/controller/scanlator_dedup.dart';
+import '../../controller/reader_settings_model.dart';
 import '../../utils/reader_mode_kind.dart';
 import '../brand_page_seekbar.dart';
 import '../reader_mode/infinity_continuous/measure_size.dart';
 import 'chapter_nav_buttons.dart';
 import 'chrome_extents.dart';
 
-/// The reader's bottom chrome controls, extracted from [ReaderWrapper]'s
-/// [Scaffold.bottomSheet] slot.
-///
-/// - **Paged / horizontal mode** ([useBottomSeekBar] true): shows the
-///   horizontal [BrandPageSeekBar] row (with prev/next chapter buttons) plus
-///   the action row.
-/// - **Webtoon / vertical mode** ([useBottomSeekBar] false): shows ONLY the
-///   action row.
 class ReaderBottomControls extends ConsumerWidget {
   const ReaderBottomControls({
     super.key,
@@ -63,7 +57,6 @@ class ReaderBottomControls extends ConsumerWidget {
   /// For infinity-scroll mode; null means use [chapterPages.chapter.pageCount].
   final int? totalPageCount;
 
-  /// True when horizontal seek bar should be shown (paged / landscape modes).
   final bool useBottomSeekBar;
   final Axis scrollDirection;
 
@@ -76,15 +69,14 @@ class ReaderBottomControls extends ConsumerWidget {
 
   final ValueChanged<int> onChanged;
 
-  /// Callback for the settings gear button (opens the end drawer).
   final VoidCallback onOpenSettings;
 
-  /// Callback for the reader-mode icon button.
   final VoidCallback onOpenReaderMode;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final systemBottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    final sideInsets = readerChromeSideInsets(context);
     final isPagedMode = isPagedReaderMode(resolvedReaderMode);
     final chapterButtons = chapterNavCallbacks(
       isRtl: isRTLReaderMode(resolvedReaderMode),
@@ -93,6 +85,9 @@ class ReaderBottomControls extends ConsumerWidget {
     );
     final pageLayout = ref.watch(pageLayoutKeyProvider) ?? PageLayout.automatic;
     final dualPageSplitPaged = ref.watch(dualPageSplitPagedProvider).ifNull();
+    final settingsModel =
+        ref.watch(readerSettingsModelProvider(chapter.mangaId));
+    final offsetDoublePages = settingsModel.offsetDoublePages;
     final cropBorders = isPagedMode
         ? ref.watch(cropBordersProvider).ifNull()
         : ref.watch(cropBordersWebtoonProvider).ifNull();
@@ -112,6 +107,13 @@ class ReaderBottomControls extends ConsumerWidget {
       ref.read(pageLayoutKeyProvider.notifier).update(next);
     }
 
+    final isLandscape = context.width > context.height;
+    final wantDouble = pageLayout.showsDoublePages(
+      horizontal: scrollDirection == Axis.horizontal,
+      landscape: isLandscape,
+      trueDualPageSpread: settingsModel.trueDualPageSpread,
+    );
+
     return MeasureSize(
       onChange: (size) {
         // Fires post-layout; guard against a teardown between frame and callback.
@@ -127,91 +129,160 @@ class ReaderBottomControls extends ConsumerWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // Horizontal seek row — paged mode only.
             if (useBottomSeekBar) ...[
-              Row(
-                children: [
-                  Card(
-                    shape: const CircleBorder(),
-                    elevation: 0,
-                    color: readerNavSurface(context.theme.colorScheme),
-                    child: IconButton(
-                      onPressed: chapterButtons.leading,
-                      icon: const Icon(Icons.skip_previous_rounded),
+              // Floats over the page, so keep the whole row out of the insets.
+              Padding(
+                padding: sideInsets,
+                child: Row(
+                  children: [
+                    Card(
+                      shape: CircleBorder(
+                        side: BrandColors.of(context).flat
+                            ? BorderSide(
+                                color: context.theme.colorScheme.outline,
+                              )
+                            : BorderSide.none,
+                      ),
+                      elevation: 0,
+                      color: readerNavSurface(
+                        context.theme.colorScheme,
+                        flat: BrandColors.of(context).flat,
+                      ),
+                      child: IconButton(
+                        onPressed: chapterButtons.leading,
+                        icon: const Icon(FluentIcons.previous_24_filled),
+                      ),
                     ),
-                  ),
-                  Expanded(
-                    child: BrandPageSeekBar(
-                      currentValue: currentIndex,
-                      maxValue:
-                          totalPageCount ?? chapterPages.chapter.pageCount,
-                      onChanged: onChanged,
-                      inverted: reverseSeekBar,
-                      capsuleColor: readerNavSurface(context.theme.colorScheme),
+                    Expanded(
+                      child: BrandPageSeekBar(
+                        currentValue: currentIndex,
+                        maxValue:
+                            totalPageCount ?? chapterPages.chapter.pageCount,
+                        onChanged: onChanged,
+                        inverted: reverseSeekBar,
+                        capsuleColor: readerNavSurface(
+                          context.theme.colorScheme,
+                          flat: BrandColors.of(context).flat,
+                        ),
+                      ),
                     ),
-                  ),
-                  Card(
-                    shape: const CircleBorder(),
-                    elevation: 0,
-                    color: readerNavSurface(context.theme.colorScheme),
-                    child: IconButton(
-                      onPressed: chapterButtons.trailing,
-                      icon: const Icon(Icons.skip_next_rounded),
+                    Card(
+                      shape: CircleBorder(
+                        side: BrandColors.of(context).flat
+                            ? BorderSide(
+                                color: context.theme.colorScheme.outline,
+                              )
+                            : BorderSide.none,
+                      ),
+                      elevation: 0,
+                      color: readerNavSurface(
+                        context.theme.colorScheme,
+                        flat: BrandColors.of(context).flat,
+                      ),
+                      child: IconButton(
+                        onPressed: chapterButtons.trailing,
+                        icon: const Icon(FluentIcons.next_24_filled),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
               const Gap(8),
             ],
-            // Action row — always shown.
-            Card(
-              color: readerNavSurface(context.theme.colorScheme),
-              elevation: 0,
-              shape: const RoundedRectangleBorder(),
-              margin: EdgeInsets.zero,
-              child: Padding(
-                padding:
-                    KEdgeInsets.h16.size +
-                    EdgeInsets.only(bottom: systemBottomInset),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.format_list_numbered_rounded),
-                      onPressed: () => _showChapterPicker(
-                        context: context,
-                        mangaId: chapter.mangaId,
-                        currentChapterId: chapter.id,
-                        readerScanlatorGroup: readerScanlatorGroup,
-                        transVertical: scrollDirection == Axis.vertical,
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: context.l10n.readerMode,
-                      icon: Icon(_readerModeIcon(resolvedReaderMode)),
-                      onPressed: onOpenReaderMode,
-                    ),
-                    IconButton(
-                      tooltip: context.l10n.cropBorders,
-                      icon: Icon(
-                        cropBorders
-                            ? Icons.crop_rounded
-                            : Icons.crop_free_rounded,
-                      ),
-                      onPressed: toggleCropBorders,
-                    ),
-                    if (isPagedMode && !dualPageSplitPaged)
-                      IconButton(
-                        tooltip: context.l10n.pageLayout,
-                        icon: Icon(_pageLayoutIcon(pageLayout)),
-                        onPressed: togglePageLayout,
-                      ),
-                    IconButton(
-                      tooltip: context.l10n.settings,
-                      onPressed: onOpenSettings,
-                      icon: const Icon(Icons.settings_rounded),
-                    ),
-                  ],
+            DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: BoxDecoration(
+                border: BrandColors.of(context).flat
+                    ? Border(
+                        top: BorderSide(
+                          color: context.theme.colorScheme.outline,
+                        ),
+                      )
+                    : null,
+              ),
+              child: Card(
+                color: readerNavSurface(
+                  context.theme.colorScheme,
+                  flat: BrandColors.of(context).flat,
+                ),
+                elevation: 0,
+                shape: const RoundedRectangleBorder(),
+                margin: EdgeInsets.zero,
+                child: Padding(
+                  padding:
+                      KEdgeInsets.h16.size +
+                      EdgeInsets.only(bottom: systemBottomInset),
+                  // Centre the buttons on the screen, not beside a one-sided
+                  // inset, as long as they all still fit.
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final actions = <Widget>[
+                        IconButton(
+                          icon: const Icon(FluentIcons.text_number_list_ltr_24_regular),
+                          onPressed: () => _showChapterPicker(
+                            context: context,
+                            mangaId: chapter.mangaId,
+                            currentChapterId: chapter.id,
+                            readerScanlatorGroup: readerScanlatorGroup,
+                            transVertical: scrollDirection == Axis.vertical,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: context.l10n.readerMode,
+                          icon: Icon(_readerModeIcon(resolvedReaderMode)),
+                          onPressed: onOpenReaderMode,
+                        ),
+                        IconButton(
+                          tooltip: context.l10n.cropBorders,
+                          icon: Icon(
+                            cropBorders
+                                ? FluentIcons.crop_24_regular
+                                : FluentIcons.full_screen_maximize_24_regular,
+                          ),
+                          onPressed: toggleCropBorders,
+                        ),
+                        if (isPagedMode && !dualPageSplitPaged)
+                          IconButton(
+                            tooltip: context.l10n.pageLayout,
+                            icon: Icon(_pageLayoutIcon(pageLayout)),
+                            onPressed: togglePageLayout,
+                          ),
+                        if (isPagedMode && wantDouble && !dualPageSplitPaged)
+                          IconButton(
+                            tooltip: context.l10n.offsetDoublePages,
+                            icon: Icon(
+                              offsetDoublePages
+                                  ? FluentIcons.arrow_swap_24_filled
+                                  : FluentIcons.arrow_swap_24_regular,
+                            ),
+                            onPressed: () => ref
+                                .read(
+                                  readerSettingsModelProvider(
+                                    chapter.mangaId,
+                                  ).notifier,
+                                )
+                                .setOffsetDoublePages(!offsetDoublePages),
+                          ),
+                        IconButton(
+                          tooltip: context.l10n.settings,
+                          onPressed: onOpenSettings,
+                          icon: const Icon(FluentIcons.settings_24_regular),
+                        ),
+                      ];
+                      return Padding(
+                        padding: balancedSideInsets(
+                          sideInsets,
+                          width: constraints.maxWidth,
+                          contentWidth:
+                              actions.length * kMinInteractiveDimension,
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                          children: actions,
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ),
             ),
@@ -223,19 +294,19 @@ class ReaderBottomControls extends ConsumerWidget {
 }
 
 IconData _readerModeIcon(ReaderMode mode) => switch (mode) {
-  ReaderMode.webtoon || ReaderMode.continuousVertical => Icons.public_rounded,
+  ReaderMode.webtoon || ReaderMode.continuousVertical => FluentIcons.globe_24_regular,
   ReaderMode.singleHorizontalLTR ||
   ReaderMode.singleHorizontalRTL ||
   ReaderMode.singleVertical ||
   ReaderMode.continuousHorizontalLTR ||
-  ReaderMode.continuousHorizontalRTL => Icons.menu_book_rounded,
-  ReaderMode.defaultReader => Icons.auto_stories_rounded,
+  ReaderMode.continuousHorizontalRTL => FluentIcons.book_open_24_regular,
+  ReaderMode.defaultReader => FluentIcons.book_open_24_regular,
 };
 
 IconData _pageLayoutIcon(PageLayout pageLayout) => switch (pageLayout) {
-  PageLayout.singlePage => Icons.menu_book_rounded,
-  PageLayout.doublePages => Icons.chrome_reader_mode_rounded,
-  PageLayout.automatic => Icons.auto_stories_rounded,
+  PageLayout.singlePage => FluentIcons.document_one_page_24_regular,
+  PageLayout.doublePages => FluentIcons.book_open_24_regular,
+  PageLayout.automatic => FluentIcons.arrow_autofit_content_24_regular,
 };
 
 Future<void> _showChapterPicker({
@@ -261,8 +332,13 @@ Future<void> _showChapterPicker({
           return Material(
             color: context.theme.colorScheme.surface,
             clipBehavior: Clip.antiAlias,
-            shape: const RoundedRectangleBorder(
-              borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+            shape: RoundedRectangleBorder(
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(16),
+              ),
+              side: BrandColors.of(context).flat
+                  ? BorderSide(color: context.theme.colorScheme.outline)
+                  : BorderSide.none,
             ),
             child: Consumer(
               builder: (context, ref, _) {
@@ -356,7 +432,7 @@ class _ReaderChapterSheet extends StatelessWidget {
             itemBuilder: (context, index) {
               final chapter = chapters[index];
               final isCurrent = chapter.id == currentChapterId;
-              final lastPageRead = chapter.lastPageRead
+              final lastPageRead = chapter.user.lastPageRead
                   .getValueOnNullOrNegative();
               final scanlator = chapter.scanlator.isNotBlank
                   ? chapter.scanlator!
@@ -376,9 +452,9 @@ class _ReaderChapterSheet extends StatelessWidget {
                 ),
                 selectedColor: colorScheme.onPrimaryContainer,
                 leading: Icon(
-                  chapter.isRead.ifNull()
-                      ? Icons.check_circle_outline_rounded
-                      : Icons.radio_button_unchecked_rounded,
+                  chapter.user.isRead.ifNull()
+                      ? FluentIcons.checkmark_circle_24_regular
+                      : FluentIcons.circle_24_regular,
                   size: 20,
                 ),
                 title: Text(
@@ -416,7 +492,7 @@ class _ReaderChapterSheet extends StatelessWidget {
                           updateData: refreshChapters,
                           chapter: chapter,
                           mangaId: mangaId,
-                          isDownloaded: chapter.isDownloaded.ifNull(),
+                          isDownloaded: chapter.user.isDownloaded.ifNull(),
                         ),
                       ],
                     ),

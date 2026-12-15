@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../constants/app_sizes.dart';
 import '../../utils/extensions/custom_extensions.dart';
@@ -19,6 +19,7 @@ class RadioListPopup<T> extends StatelessWidget {
     required this.onChange,
     this.getOptionTitle,
     this.getOptionSubtitle,
+    this.isOptionEnabled,
   });
 
   final String title;
@@ -27,6 +28,7 @@ class RadioListPopup<T> extends StatelessWidget {
   final ValueChanged<T> onChange;
   final String Function(T)? getOptionTitle;
   final String Function(T)? getOptionSubtitle;
+  final bool Function(T)? isOptionEnabled;
 
   @override
   Widget build(BuildContext context) {
@@ -39,6 +41,7 @@ class RadioListPopup<T> extends StatelessWidget {
         onChange: onChange,
         getTitle: getOptionTitle,
         getSubtitle: getOptionSubtitle,
+        isOptionEnabled: isOptionEnabled,
       ),
       actions: const [PopButton()],
     );
@@ -53,6 +56,7 @@ class RadioList<T> extends StatelessWidget {
     required this.onChange,
     this.getTitle,
     this.getSubtitle,
+    this.isOptionEnabled,
   });
 
   final List<T> optionList;
@@ -60,6 +64,7 @@ class RadioList<T> extends StatelessWidget {
   final ValueChanged<T> onChange;
   final String Function(T)? getTitle;
   final String Function(T)? getSubtitle;
+  final bool Function(T)? isOptionEnabled;
 
   Widget getRadioListTile(BuildContext context, T option) {
     return RadioListTile<T>(
@@ -69,6 +74,7 @@ class RadioList<T> extends StatelessWidget {
       ),
       subtitle: getSubtitle != null ? (Text(getSubtitle!(option))) : null,
       value: option,
+      enabled: isOptionEnabled?.call(option) ?? true,
     );
   }
 

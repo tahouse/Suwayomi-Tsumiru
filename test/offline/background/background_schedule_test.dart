@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,27 +7,22 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tsumiru/src/constants/app_distribution.dart';
 import 'package:tsumiru/src/constants/db_keys.dart';
 import 'package:tsumiru/src/constants/enum.dart';
 import 'package:tsumiru/src/features/auth/data/auth_credentials_store.dart';
-import 'package:tsumiru/src/features/auth/data/jwt_utils.dart';
-import 'package:tsumiru/src/features/auth/data/secure_credentials_provider.dart';
 import 'package:tsumiru/src/features/notifications/controller/notifications_controller.dart';
 import 'package:tsumiru/src/features/notifications/data/background/notification_background_client.dart';
 import 'package:tsumiru/src/features/notifications/data/background/notification_background_entry.dart';
 import 'package:tsumiru/src/features/notifications/data/local_notification_service.dart';
 import 'package:tsumiru/src/features/notifications/data/notification_state_store.dart';
-import 'package:tsumiru/src/features/offline/data/background/background_completion_log.dart';
-import 'package:tsumiru/src/features/offline/data/background/background_download_controller.dart';
 import 'package:tsumiru/src/features/offline/data/background/background_schedule.dart';
-import 'package:tsumiru/src/features/offline/data/background/background_token_record.dart';
 import 'package:tsumiru/src/features/offline/data/background/catchup_spec_writer.dart';
 import 'package:tsumiru/src/features/offline/data/background/catchup_work_spec.dart';
 import 'package:tsumiru/src/features/offline/data/offline_database.dart';
-import 'package:tsumiru/src/features/offline/data/offline_download_providers.dart';
 import 'package:tsumiru/src/features/offline/data/offline_paths.dart';
 import 'package:tsumiru/src/features/offline/data/offline_repository.dart';
-import 'package:tsumiru/src/features/settings/presentation/server/widget/credential_popup/credentials_popup.dart';
+import 'package:tsumiru/src/features/settings/presentation/server/widget/client/server_url_tile/server_url_tile.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:workmanager/workmanager.dart';
 
@@ -93,17 +87,6 @@ class _Schedule extends WorkmanagerPlatform {
   Future<void> cancelByUniqueName(String uniqueName) async {
     cancellations.add(uniqueName);
   }
-}
-
-class _StartAfterPublication extends BackgroundDownloadController {
-  _StartAfterPublication(super.ref, this.onStart)
-    : super(isAndroid: () => false, connectivityChanges: const Stream.empty());
-
-  final Future<void> Function(bool userInitiated) onStart;
-
-  @override
-  Future<void> requestStart({bool userInitiated = false}) =>
-      onStart(userInitiated);
 }
 
 void main() {
@@ -204,17 +187,6 @@ void main() {
         ),
       );
 
-  Future<void> complete({int generation = 0}) =>
-      BackgroundCompletionLog(
-        File('${paths.baseDir}/.bg_completion.log'),
-      ).appendChapter(
-        chapterId: 5,
-        generation: generation,
-        status: 'downloaded',
-        pages: 2,
-        bytes: 100,
-      );
-
   String jwt(int expiry, String account) {
     final payload = base64Url
         .encode(utf8.encode(jsonEncode({'exp': expiry, 'sub': account})))
@@ -264,228 +236,101 @@ void main() {
     },
   );
 
-  test(
-    'sync imports and preserves a worker refresh across repeated publications',
-    () async {
-      final oldAccess = jwt(2000000000, 'reader');
-      final rotatedAccess = jwt(2000003600, 'reader');
-      await login(oldAccess, 'old-refresh');
-      await config();
-      await NotificationStateStore(prefs).writeTokenRecord(
-        BackgroundTokenRecord(
-          gen: 4,
-          authType: 'uiLogin',
-          endpoint: 'https://server.test|-',
-          identityEpoch: CatchupStateStore(prefs).identityEpoch,
-          catalogServerId: 'catalog',
-          originalRefreshToken: 'old-refresh',
-          accessToken: rotatedAccess,
-          refreshToken: 'rotated-refresh',
-        ),
-      );
-      await writeCatchupWorkSpec(container.read);
-      await container.read(notificationsControllerProvider).sync();
-      await container.read(notificationsControllerProvider).sync();
+  test('sync adopts worker tokens once, then leaves the store alone', () async {
+    await login(jwt(2000000000, 'A'), 'refresh-A');
+    final controller = container.read(notificationsControllerProvider);
+    await controller.sync();
+    final store = NotificationStateStore(prefs);
+    final published = store.readTokenRecord()!;
+    // The worker refreshed in the background.
+    final refreshedAccess = jwt(2000000100, 'A');
+    await store.writeTokenRecord(
+      published.copyWith(
+        gen: published.gen + 1,
+        accessToken: refreshedAccess,
+        refreshToken: 'refresh-A2',
+      ),
+    );
 
-      final saved = NotificationStateStore(prefs).readTokenRecord()!;
-      expect(saved.gen, 4);
-      expect(saved.accessToken, rotatedAccess);
-      expect(saved.refreshToken, 'rotated-refresh');
-      final credentials = await container.read(
-        authCredentialsStoreProvider.future,
-      );
-      expect(credentials.uiAccessToken, rotatedAccess);
-      expect(credentials.uiRefreshToken, 'rotated-refresh');
-      expect(credentials.uiAccessTokenExpiresAt, decodeJwtExp(rotatedAccess));
-      expect(
-        decodeJwtExp(rotatedAccess),
-        DateTime.fromMillisecondsSinceEpoch(2000003600000, isUtc: true),
-      );
-      final secure = container.read(secureStorageProvider);
-      expect(await secure.read(key: 'auth.ui.accessToken'), rotatedAccess);
-      expect(await secure.read(key: 'auth.ui.refreshToken'), 'rotated-refresh');
-      expect(NotificationStateStore(prefs).readConfig()!.anyEnabled, isFalse);
-      expect(CatchupStateStore(prefs).enabled, isFalse);
-      expect(CatchupStateStore(prefs).downloadEnabled, isFalse);
+    await controller.sync();
+    final credentials = container.read(authCredentialsStoreProvider).value!;
+    expect(credentials.uiAccessToken, refreshedAccess);
+    expect(credentials.uiRefreshToken, 'refresh-A2');
+
+    // Writing the same tokens again would notify every credentials listener,
+    // the server identity among them, whose change publishes and syncs again.
+    var emissions = 0;
+    final sub = container.listen(
+      authCredentialsStoreProvider,
+      (_, _) => emissions++,
+    );
+    addTearDown(sub.close);
+    await controller.sync();
+    await controller.sync();
+    expect(emissions, 0);
+    expect(store.readTokenRecord()!.accessToken, refreshedAccess);
+    expect(store.readTokenRecord()!.gen, published.gen + 1);
+  });
+
+  test(
+    'the detection key survives a launch and a switch to the LAN address',
+    () async {
+      await prefs.setString(DBKeys.serverExternalUrl.name, 'https://server.test');
+      await prefs.setString(DBKeys.serverLanUrl.name, 'http://192.168.1.10:4567');
+      final controller = container.read(notificationsControllerProvider);
+      await controller.sync();
+      final store = NotificationStateStore(prefs);
+      final first = store.readConfig()!;
+
+      // A launch bumps the background identity epoch, then the LAN is picked.
+      final controls = CatchupStateStore(prefs);
+      await controls.setIdentityAuthorized(false);
+      await controls.setIdentityAuthorized(true);
+      await prefs.setString(DBKeys.serverUrl.name, 'http://192.168.1.10:4567');
+      container.invalidate(serverUrlProvider);
+      await controller.sync();
+      final second = store.readConfig()!;
+
+      expect(second.sessionFingerprint, isNot(first.sessionFingerprint));
+      expect(second.detectionKey, isNotNull);
+      expect(second.detectionKey, first.detectionKey);
     },
   );
 
-  test(
-    'a new identity replaces the previous account worker token despite later expiry',
-    () async {
-      final accountAccess = jwt(2000000000, 'new-reader');
-      final oldAccountAccess = jwt(2000007200, 'old-reader');
-      await login(accountAccess, 'new-account-refresh');
-      await config();
-      await NotificationStateStore(prefs).writeTokenRecord(
-        BackgroundTokenRecord(
-          gen: 8,
-          authType: 'uiLogin',
-          endpoint: 'https://server.test|-',
-          accessToken: oldAccountAccess,
-          refreshToken: 'old-account-refresh',
-        ),
-      );
-      await prefs.setInt(CatchupStateStore.identityEpochKey, 1);
-      await writeCatchupWorkSpec(container.read);
-      await container.read(notificationsControllerProvider).sync();
+  test('a switch to the LAN address keeps the worker config', () async {
+    await prefs.setString(DBKeys.serverExternalUrl.name, 'https://server.test');
+    await prefs.setString(DBKeys.serverLanUrl.name, 'http://192.168.1.10:4567');
+    final controller = container.read(notificationsControllerProvider);
+    await controller.sync();
+    final store = NotificationStateStore(prefs);
+    final first = store.readConfig()!;
+    final token = store.readTokenRecord()!;
 
-      final saved = NotificationStateStore(prefs).readTokenRecord()!;
-      expect(saved.gen, 0);
-      expect(saved.accessToken, accountAccess);
-      expect(saved.refreshToken, 'new-account-refresh');
-      final credentials = await container.read(
-        authCredentialsStoreProvider.future,
-      );
-      expect(credentials.uiAccessToken, accountAccess);
-      expect(credentials.uiRefreshToken, 'new-account-refresh');
-      final savedConfig = NotificationStateStore(prefs).readConfig()!;
-      expect(savedConfig.identityEpoch, 1);
-      expect(savedConfig.anyEnabled, isFalse);
-    },
-  );
+    await prefs.setString(DBKeys.serverUrl.name, 'http://192.168.1.10:4567');
+    container.invalidate(serverUrlProvider);
+    await controller.sync();
+    final second = store.readConfig()!;
 
-  test(
-    'a scheduling failure still requests the foreground download service',
-    () async {
-      schedule.refuseRegistration = true;
-      container.dispose();
-      var starts = 0;
-      container = ProviderContainer(
-        overrides: [
-          sharedPreferencesProvider.overrideWithValue(prefs),
-          offlineDatabaseProvider.overrideWithValue(db),
-          offlinePathsProvider.overrideWithValue(paths),
-          offlineEnabledProvider.overrideWith((ref) => true),
-          offlineActiveProvider.overrideWith((ref) => true),
-          backgroundDownloadsPlatformProvider.overrideWithValue(true),
-          credentialsProvider.overrideWithBuild((ref, notifier) async => null),
-          authCredentialsStoreProvider.overrideWithBuild(
-            (ref, notifier) async => const AuthCredentialsState.empty(),
-          ),
-          backgroundDownloadControllerProvider.overrideWith(
-            (ref) => _StartAfterPublication(ref, (userInitiated) async {
-              starts++;
-              expect(userInitiated, isTrue);
-              expect(schedule.registrations, hasLength(1));
-            }),
-          ),
-        ],
-      );
-      await container.read(downloadStarterProvider)(userInitiated: true);
+    expect(second.endpoint.baseUrl, 'https://server.test');
+    expect(second.serverId, first.serverId);
+    expect(second.sessionFingerprint, first.sessionFingerprint);
+    expect(second.matchesToken(token), isTrue);
+  });
 
-      expect(starts, 1);
-      expect(NotificationStateStore(prefs).readConfig()!.anyEnabled, isFalse);
-    },
-  );
-
-  test(
-    'queued work schedules with catch-up and notifications disabled',
-    () async {
-      await config();
-      await writeCatchupWorkSpec(container.read);
-      await reconcileBackgroundSchedule();
-
-      final spec = CatchupStateStore(prefs).readSpec()!;
-      expect(spec.manga, isEmpty);
-      expect(spec.queuedChapters.single.chapterId, 5);
-      expect(CatchupStateStore(prefs).enabled, isFalse);
-      expect(CatchupStateStore(prefs).downloadEnabled, isFalse);
-      expect(NotificationStateStore(prefs).readConfig()!.anyEnabled, isFalse);
-      expect(schedule.registrations.single.networkType, NetworkType.connected);
-      expect(schedule.cancellations, isEmpty);
-    },
-  );
-
-  test(
-    'saved permission denial blocks queue scheduling without changing user pause',
-    () async {
-      await config();
-      await writeCatchupWorkSpec(container.read);
-      final state = CatchupStateStore(prefs);
-      await state.recordDownloadPermission(
-        'catalog',
-        allowed: false,
-        expectedRevision: 0,
-        isCurrent: () => true,
-        baseDir: paths.baseDir,
-      );
-      await reconcileBackgroundSchedule();
-      expect(state.paused, isFalse);
-      expect(schedule.registrations, isEmpty);
-      expect(schedule.cancellations, [kNewChapterPeriodicName]);
-      await state.recordDownloadPermission(
-        'catalog',
-        allowed: true,
-        expectedRevision: 1,
-        isCurrent: () => true,
-        baseDir: paths.baseDir,
-      );
-      await reconcileBackgroundSchedule();
-      expect(schedule.registrations, hasLength(1));
-    },
-  );
-
-  test(
-    'publication carries database attempts into both worker snapshots',
-    () async {
-      await db.setKeepRule(1, OfflineKeepRule.all, 3);
-      await db.bumpChapterGeneration(5);
-      for (var i = 0; i < 4; i++) {
-        await db.incrementServerFetchAttempts(5);
-      }
-      await writeCatchupWorkSpec(container.read);
-      final spec = CatchupStateStore(prefs).readSpec()!;
-      expect(spec.queuedChapters.single.serverFetchAttempts, 4);
-      expect(spec.queuedChapters.single.generation, 1);
-      expect(spec.manga.single.serverFetchAttempts, {5: 4});
-      expect(spec.manga.single.generationOf(5), 1);
-    },
-  );
-
-  test(
-    'a pending server-fetch arms a short follow-up wake that stops re-arming when it clears',
-    () async {
-      await config();
-      await writeCatchupWorkSpec(container.read);
-      await CatchupStateStore(prefs).writeLedger(
-        'catalog',
-        const CatchupLedger(pendingServerFetch: {99: 1}),
-      );
-      await reconcileBackgroundSchedule();
-
-      expect(schedule.oneOffRegistrations, hasLength(1));
-      expect(schedule.oneOffRegistrations.single.name, kNewChapterFollowUpName);
-      expect(
-        schedule.oneOffRegistrations.single.initialDelay,
-        const Duration(minutes: 15),
-      );
-
-      // The obligation clears (download landed, or the retry budget drained):
-      // a one-off self-expires after one fire, so reconcile must simply stop
-      // re-arming it — no new registration, and no spurious cancellation that
-      // would pollute the periodic-schedule bookkeeping.
-      await CatchupStateStore(
-        prefs,
-      ).writeLedger('catalog', const CatchupLedger());
-      await reconcileBackgroundSchedule();
-
-      expect(schedule.oneOffRegistrations, hasLength(1));
-      expect(schedule.cancellations, isEmpty);
-
-      // A pending fetch the executor has given up on is not worth a wake.
-      await CatchupStateStore(prefs).writeLedger(
-        'catalog',
-        const CatchupLedger(
-          pendingServerFetch: {99: 1},
-          serverFetchRetries: {99: catchupMaxChapterAttempts},
-        ),
-      );
-      await reconcileBackgroundSchedule();
-
-      expect(schedule.oneOffRegistrations, hasLength(1));
-    },
-  );
+  test('stale app-only config schedules only outside Play', () async {
+    await config();
+    final store = NotificationStateStore(prefs);
+    await prefs.setString(
+      'notif_worker_config',
+      jsonEncode({...store.readConfig()!.toJson(), 'appUpdatesEnabled': true}),
+    );
+    await reconcileBackgroundSchedule();
+    expect(schedule.registrations, hasLength(isGooglePlayBuild ? 0 : 1));
+    expect(
+      schedule.cancellations,
+      isGooglePlayBuild ? [kNewChapterPeriodicName] : isEmpty,
+    );
+  });
 
   test('pausing cancels a queue-only schedule', () async {
     await config();
@@ -498,144 +343,38 @@ void main() {
     expect(schedule.cancellations, [kNewChapterPeriodicName]);
   });
 
-  test('completion cancels demand without foreground replay', () async {
+  test('an unchanged schedule is not applied again', () async {
     await config();
     await writeCatchupWorkSpec(container.read);
-    await complete();
     await reconcileBackgroundSchedule();
-
-    expect((await db.chapterById(5))!.deviceState, OfflineDeviceState.queued);
-    expect(schedule.registrations, isEmpty);
-    expect(schedule.cancellations, [kNewChapterPeriodicName]);
-  });
-
-  test('requeue after completion registers the new generation', () async {
-    await config();
-    await writeCatchupWorkSpec(container.read);
-    await complete();
     await reconcileBackgroundSchedule();
-    await db.bumpChapterGeneration(5);
-    await writeCatchupWorkSpec(container.read);
-    await reconcileBackgroundSchedule();
-
-    expect(
-      CatchupStateStore(prefs).readSpec()!.queuedChapters.single.generation,
-      1,
-    );
-    expect(schedule.cancellations, [kNewChapterPeriodicName]);
     expect(schedule.registrations, hasLength(1));
-  });
 
-  test(
-    'queue relaxes the shared job without changing notification policy',
-    () async {
-      await config(notices: true, charging: true);
-      final original = NotificationStateStore(prefs).readConfig()!.toJson();
-      await writeCatchupWorkSpec(container.read);
-      await reconcileBackgroundSchedule();
-      expect(schedule.registrations.last.networkType, NetworkType.connected);
-      expect(schedule.registrations.last.requiresCharging, isFalse);
-
-      await db.setChapterDeviceState(5, OfflineDeviceState.downloaded);
-      await writeCatchupWorkSpec(container.read);
-      await reconcileBackgroundSchedule();
-      expect(schedule.registrations.last.networkType, NetworkType.unmetered);
-      expect(schedule.registrations.last.requiresCharging, isTrue);
-      expect(NotificationStateStore(prefs).readConfig()!.toJson(), original);
-      expect(schedule.cancellations, isEmpty);
-    },
-  );
-
-  test('an obsolete identity epoch cannot keep queue work scheduled', () async {
-    await config();
-    await writeCatchupWorkSpec(container.read);
-    await prefs.setInt(CatchupStateStore.identityEpochKey, 1);
+    await config(notices: true, charging: true);
     await reconcileBackgroundSchedule();
+    expect(
+      schedule.registrations,
+      hasLength(1),
+      reason: 'download demand ignores charging, so nothing changed',
+    );
 
-    expect(schedule.registrations, isEmpty);
-    expect(schedule.cancellations, [kNewChapterPeriodicName]);
+    await prefs.setBool(DBKeys.offlineDownloadsPaused.name, true);
+    await reconcileBackgroundSchedule();
+    expect(schedule.registrations, hasLength(2));
+    expect(schedule.registrations.last.requiresCharging, isTrue);
   });
 
-  test(
-    'snapshot publications wait for schedule ownership and retain current generation',
-    () async {
-      final held = Completer<void>();
-      final release = Completer<void>();
-      final owner = withBackgroundScheduleLock(() async {
-        held.complete();
-        await release.future;
-      }, baseDir: paths.baseDir);
-      await held.future;
-      var published = false;
-      final first = writeCatchupWorkSpec(
-        container.read,
-      ).then((_) => published = true);
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(published, isFalse);
-      expect(CatchupStateStore(prefs).readSpec(), isNull);
-      await db.bumpChapterGeneration(5);
-      final second = writeCatchupWorkSpec(container.read);
-      release.complete();
-      await Future.wait([owner, first, second]);
+  test('an unchanged spec is not written again', () async {
+    final store = CatchupStateStore(prefs);
+    var changes = <bool>[];
+    await writeCatchupWorkSpec(container.read, onWrite: changes.add);
+    await writeCatchupWorkSpec(container.read, onWrite: changes.add);
+    expect(changes, [true, false]);
 
-      expect(
-        CatchupStateStore(prefs).readSpec()!.queuedChapters.single.generation,
-        1,
-      );
-    },
-  );
-
-  test(
-    'the real download starter seeds fallback before requesting a service',
-    () async {
-      PackageInfo.setMockInitialValues(
-        appName: 'Tsumiru',
-        packageName: 'io.github.aaronbamblett.tsumiru',
-        version: '1.1.5',
-        buildNumber: '1',
-        buildSignature: '',
-      );
-      container.dispose();
-      var starts = 0;
-      container = ProviderContainer(
-        overrides: [
-          sharedPreferencesProvider.overrideWithValue(prefs),
-          offlineDatabaseProvider.overrideWithValue(db),
-          offlinePathsProvider.overrideWithValue(paths),
-          offlineEnabledProvider.overrideWith((ref) => true),
-          offlineActiveProvider.overrideWith((ref) => true),
-          backgroundDownloadsPlatformProvider.overrideWithValue(true),
-          credentialsProvider.overrideWithBuild((ref, notifier) async => null),
-          authCredentialsStoreProvider.overrideWithBuild(
-            (ref, notifier) async => const AuthCredentialsState.empty(),
-          ),
-          backgroundDownloadControllerProvider.overrideWith(
-            (ref) => _StartAfterPublication(ref, (userInitiated) async {
-              starts++;
-              expect(userInitiated, isTrue);
-              final spec = CatchupStateStore(prefs).readSpec()!;
-              expect(spec.manga, isEmpty);
-              expect(spec.queuedChapters.single.chapterId, 5);
-              final notifications = NotificationStateStore(prefs);
-              expect(notifications.readConfig()!.anyEnabled, isFalse);
-              expect(notifications.readConfig()!.catalogServerId, 'catalog');
-              expect(notifications.readConfig()!.appVersion, '1.1.5');
-              expect(
-                notifications.readTokenRecord()!.endpoint,
-                'https://server.test|-',
-              );
-              expect(schedule.registrations, hasLength(1));
-            }),
-          ),
-        ],
-      );
-      expect(NotificationStateStore(prefs).readConfig(), isNull);
-      expect(NotificationStateStore(prefs).readTokenRecord(), isNull);
-      await container.read(downloadStarterProvider)(userInitiated: true);
-
-      expect(starts, 1);
-      expect(CatchupStateStore(prefs).enabled, isFalse);
-      expect(CatchupStateStore(prefs).downloadEnabled, isFalse);
-    },
-  );
+    changes = [];
+    await db.setChapterDeviceState(5, OfflineDeviceState.downloaded);
+    await writeCatchupWorkSpec(container.read, onWrite: changes.add);
+    expect(changes, [true]);
+    expect(store.readSpec()!.queuedChapters, isEmpty);
+  });
 }

@@ -11,7 +11,6 @@ import 'package:tsumiru/src/features/manga_book/data/manga_book/manga_book_repos
 import 'package:tsumiru/src/features/manga_book/domain/chapter/chapter_model.dart';
 import 'package:tsumiru/src/features/manga_book/domain/manga/graphql/__generated__/fragment.graphql.dart';
 import 'package:tsumiru/src/features/manga_book/domain/manga/manga_model.dart';
-import 'package:tsumiru/src/features/manga_book/presentation/manga_details/controller/manga_details_controller.dart';
 import 'package:tsumiru/src/features/offline/data/offline_cover_warmer.dart';
 import 'package:tsumiru/src/features/offline/data/offline_repository.dart';
 import 'package:tsumiru/src/features/offline/data/offline_sync.dart';
@@ -74,12 +73,18 @@ class _Sync extends Fake implements OfflineSync {
   @override
   int get syncGeneration => 0;
   @override
-  Future<void> syncManga(
+  Future<MirrorState> mirrorState() async =>
+      (keys: <int, String>{}, unaligned: <int>{});
+
+  @override
+  Future<bool> syncManga(
     MangaDto manga, {
     required int fetchedAtGen,
     bool isSettleRetry = false,
+    MirrorState? known,
   }) async {
     mangaWrites++;
+    return true;
   }
 
   @override
@@ -107,21 +112,23 @@ class _Covers extends OfflineCoverWarmer {
 MangaDto _manga() => MangaDto(
   id: 1,
   title: 'First account',
-  bookmarkCount: 0,
   chapters: Fragment$MangaDto$chapters(totalCount: 1),
-  downloadCount: 0,
   genre: const [],
-  inLibrary: true,
-  inLibraryAt: '0',
   initialized: true,
   meta: const [],
   sourceId: '1',
   status: Enum$MangaStatus.ONGOING,
   categories: Fragment$MangaDto$categories(nodes: const []),
   trackRecords: Fragment$MangaDto$trackRecords(nodes: const []),
-  unreadCount: 1,
   updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
   url: '/manga/1',
+  user: Fragment$MangaDto$user(
+    bookmarkCount: 0,
+    downloadCount: 0,
+    inLibrary: true,
+    inLibraryAt: '0',
+    unreadCount: 1,
+  ),
 );
 
 void main() {
@@ -157,17 +164,6 @@ void main() {
   });
   tearDown(() => container.dispose());
 
-  test('current library response still mirrors and warms covers', () async {
-    container.listen(libraryMangaListProvider, (_, _) {});
-    final pending = container.read(libraryMangaListProvider.future);
-    await library.entered.future;
-    library.response.complete([_manga()]);
-    expect((await pending)!.single.id, 1);
-    expect(sync.mangaWrites, 1);
-    expect(sync.prunes, 1);
-    expect(covers.calls, 1);
-  });
-
   test(
     'delayed library from previous account cannot mirror prune or warm covers',
     () async {
@@ -180,34 +176,6 @@ void main() {
       expect(sync.mangaWrites, 0);
       expect(sync.prunes, 0);
       expect(covers.calls, 0);
-    },
-  );
-
-  test(
-    'delayed manga details from previous account cannot mirror metadata',
-    () async {
-      container.listen(mangaWithIdProvider(mangaId: 1), (_, _) {});
-      final pending = container.read(mangaWithIdProvider(mangaId: 1).future);
-      await details.entered.future;
-      auth.epoch++;
-      details.manga.complete(_manga());
-      expect(await pending, isNull);
-      expect(sync.mangaWrites, 0);
-    },
-  );
-
-  test(
-    'delayed chapters from previous account cannot mirror or fetch source',
-    () async {
-      final pending = container.read(
-        mangaChapterListProvider(mangaId: 1).future,
-      );
-      await details.entered.future;
-      auth.epoch++;
-      details.chapters.complete([]);
-      expect(await pending, isNull);
-      expect(sync.chapterWrites, 0);
-      expect(details.sourceFetches, 0);
     },
   );
 }

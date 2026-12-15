@@ -6,9 +6,9 @@
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/features/manga_book/domain/chapter/chapter_model.dart';
 import 'package:tsumiru/src/features/manga_book/domain/chapter/graphql/__generated__/fragment.graphql.dart';
@@ -30,16 +30,18 @@ ChapterDto _ch(
   chapterNumber: number,
   sourceOrder: sourceOrder,
   scanlator: scanlator,
-  isRead: isRead,
-  isBookmarked: false,
-  isDownloaded: isDownloaded,
-  lastPageRead: 0,
   pageCount: 10,
   fetchedAt: '0',
   uploadDate: '0',
-  lastReadAt: '0',
   url: '',
   meta: const <Fragment$ChapterDto$meta>[],
+  user: Fragment$ChapterDto$user(
+    isRead: isRead,
+    isBookmarked: false,
+    isDownloaded: isDownloaded,
+    lastPageRead: 0,
+    lastReadAt: '0',
+  ),
 );
 
 class _PreferAlpha extends MangaPreferredScanlators {

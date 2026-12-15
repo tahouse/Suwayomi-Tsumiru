@@ -5,8 +5,8 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../custom_circular_progress_indicator.dart';
 
@@ -33,8 +33,15 @@ class AsyncTextButton extends HookWidget {
               isLoading.value = (false);
             }
           : null,
-      icon: isLoading.value ? const SizedBox.shrink() : icon,
-      label: isLoading.value ? const MiniCircularProgressIndicator() : child,
+      icon: isLoading.value && icon != null
+          ? const MiniCircularProgressIndicator()
+          : icon,
+      label: isLoading.value && icon == null
+          ? const MiniCircularProgressIndicator(
+              size: 16,
+              padding: EdgeInsets.all(8),
+            )
+          : child,
     );
   }
 }

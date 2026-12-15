@@ -250,6 +250,66 @@ Future<bool> accountStorageCleared({
   return true;
 }
 
+/// Whether [instanceId]'s storage is already set up, so opening it would
+/// only read: its own folder is complete, vetted at the current version and
+/// owned by [accountOwner], and no legacy root catalogue waits to move in.
+/// It reads files and writes none, so it runs without the download lock;
+/// any other state, or any error, takes the locked path that migrates.
+Future<bool> accountStorageSettled({
+  required String offlineRoot,
+  required String instanceId,
+  required String? legacyInstanceId,
+  required String? accountOwner,
+}) async {
+  try {
+    // An account living at the root has its markers rewritten on open.
+    if (await rootAccountStorageId(offlineRoot) == instanceId) return false;
+    if (!await accountStorageComplete(
+      offlineRoot: offlineRoot,
+      instanceId: instanceId,
+    )) {
+      return false;
+    }
+    final target = accountStoragePath(offlineRoot, instanceId);
+    final cleared = await accountStorageCleared(
+      offlineRoot: offlineRoot,
+      instanceId: instanceId,
+    );
+    if (legacyInstanceId == instanceId &&
+        !cleared &&
+        await FileSystemEntity.type(
+              p.join(offlineRoot, 'catalog.sqlite'),
+              followLinks: false,
+            ) !=
+            FileSystemEntityType.notFound) {
+      return false;
+    }
+    if (accountOwner != null) {
+      final owner = File(p.join(target, '.account-owner'));
+      if (await FileSystemEntity.type(owner.path, followLinks: false) !=
+              FileSystemEntityType.file ||
+          await owner.readAsString() != accountOwner) {
+        return false;
+      }
+    }
+    final vetted = File(p.join(target, storageVettedMarker));
+    if (await FileSystemEntity.type(vetted.path, followLinks: false) !=
+            FileSystemEntityType.file ||
+        await vetted.readAsString() != _storageVetVersion) {
+      return false;
+    }
+    // With a current marker this only checks the catalogue's file types.
+    await vetOfflineStorage(
+      path: target,
+      offlineRoot: offlineRoot,
+      writeMarker: false,
+    );
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 // The caller must close the catalogue and hold exclusive worker ownership.
 Future<String> prepareAccountStorage({
   required String offlineRoot,
@@ -392,8 +452,7 @@ Future<String> _prepareAccountStorage({
     if (await destinationDb.exists() &&
         !_catalogueIsValid(destinationDb.path) &&
         await worker.run(sourceDb.path, destinationDb.path, 'prefix')) {
-      // A valid catalogue or a nonmatching file may contain account changes.
-      // Only an incomplete byte-for-byte copy can be replaced from the source.
+      // Replace only incomplete byte-identical copies; valid or different files may contain account changes.
       for (final suffix in ['-wal', '-shm', '-journal']) {
         final sidecar = File('${destinationDb.path}$suffix');
         if (await sidecar.exists() && await sidecar.length() != 0) {
@@ -553,12 +612,7 @@ Future<void> _checkTree(
   }
 }
 
-/// Both paths live under the same offline root, so a rename is a metadata
-/// change and the chapter bytes never move. Copying an 11 GB catalogue and
-/// verifying it byte by byte took over an hour and blocked the app behind a
-/// splash screen. The copy below stays for the case a rename can't serve:
-/// a destination that already holds a partial migration, or a root split
-/// across devices.
+// Prefer rename to avoid copying chapter bytes; fall back for occupied paths or different devices.
 Future<void> _moveDirectory(
   Directory source,
   Directory destination,
@@ -570,8 +624,7 @@ Future<void> _moveDirectory(
 ) async {
   recovery?.check();
   await _checkAncestors(destination.path, offlineRoot);
-  // A rename adopts the subtree wholesale, so it has to be vetted first. The
-  // per-entry walk below only sees what it copies.
+  // Rename adopts the whole subtree, so validate it before moving.
   await _checkLegacyTree(source, recovery);
   if (await _renamed(source, destination.path, renameEntity)) {
     recovery?.completed();
@@ -649,8 +702,6 @@ Future<void> _moveFile(
   await source.delete();
 }
 
-/// True when [source] now lives at [destination]. A rename onto an occupied
-/// path, or across devices, fails and the caller copies instead.
 Future<bool> _renamed(
   FileSystemEntity source,
   String destination,
@@ -712,7 +763,6 @@ bool _catalogueIsValid(String path) {
   }
 }
 
-/// Requests are sequential, so one worker serves the whole migration.
 class _AccountFileWorker {
   _AccountFileWorker(this.recovery);
 

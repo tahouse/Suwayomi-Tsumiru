@@ -4,11 +4,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../../../constants/enum.dart';
 import '../../../../../../../utils/extensions/custom_extensions.dart';
+import '../../../../../../../widgets/compact_switch.dart';
 import '../../../controller/reader_preview_channel.dart';
 import '../../../controller/reader_settings_model.dart';
 
@@ -17,18 +18,12 @@ int _argbChannel(int argb, int shift) => (argb >> shift) & 0xFF;
 int _withArgbChannel(int argb, int shift, int value) =>
     (argb & ~(0xFF << shift)) | (value << shift);
 
-/// Moving a colour channel (R/G/B, shift ≠ 24) while Alpha is 0 would be
-/// invisible — the colour is fully transparent. Bump Alpha to full so the tint
-/// shows immediately; the user can then dial Alpha back for subtlety.
+/// Make transparent tints visible when a colour channel changes; alpha edits keep their chosen value.
 int _ensureVisibleAlpha(int argb, int shift) =>
     (shift != 24 && _argbChannel(argb, 24) == 0)
-        ? _withArgbChannel(argb, 24, 255)
-        : argb;
+    ? _withArgbChannel(argb, 24, 255)
+    : argb;
 
-/// Custom-filter tab: custom brightness,
-/// RGBA color filter + blend mode, grayscale, inverted colors. Sliders
-/// live-preview through the channels in reader_preview_channel.dart and
-/// commit on onChangeEnd.
 class CustomFilterTab extends ConsumerWidget {
   const CustomFilterTab({super.key, required this.mangaId});
 
@@ -43,7 +38,7 @@ class CustomFilterTab extends ConsumerWidget {
     return ListView(
       primary: false,
       children: [
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.customBrightness),
           value: settings.customBrightness,
@@ -62,14 +57,13 @@ class CustomFilterTab extends ConsumerWidget {
               readerBrightnessPreview.value = null;
             },
           ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.customColorFilter),
           value: settings.customColorFilter,
           onChanged: model.setCustomColorFilter,
         ),
         if (settings.customColorFilter) ...[
-          // Slider order R/G/B/A over one packed ARGB pref.
           for (final (title, shift) in [
             (context.l10n.colorFilterRed, 16),
             (context.l10n.colorFilterGreen, 8),
@@ -83,23 +77,28 @@ class CustomFilterTab extends ConsumerWidget {
               channel: readerColorFilterPreview,
               valueOf: (draft) =>
                   _argbChannel(draft ?? settings.colorFilterValue, shift),
-              onDrag: (v) => readerColorFilterPreview.value = _ensureVisibleAlpha(
-                _withArgbChannel(
-                  readerColorFilterPreview.value ?? settings.colorFilterValue,
-                  shift,
-                  v,
-                ),
-                shift,
-              ),
-              onCommit: (v) {
-                model.setColorFilterValue(_ensureVisibleAlpha(
-                  _withArgbChannel(
-                    readerColorFilterPreview.value ?? settings.colorFilterValue,
+              onDrag: (v) =>
+                  readerColorFilterPreview.value = _ensureVisibleAlpha(
+                    _withArgbChannel(
+                      readerColorFilterPreview.value ??
+                          settings.colorFilterValue,
+                      shift,
+                      v,
+                    ),
                     shift,
-                    v,
                   ),
-                  shift,
-                ));
+              onCommit: (v) {
+                model.setColorFilterValue(
+                  _ensureVisibleAlpha(
+                    _withArgbChannel(
+                      readerColorFilterPreview.value ??
+                          settings.colorFilterValue,
+                      shift,
+                      v,
+                    ),
+                    shift,
+                  ),
+                );
                 readerColorFilterPreview.value = null;
               },
             ),
@@ -116,13 +115,13 @@ class CustomFilterTab extends ConsumerWidget {
             ],
           ),
         ],
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.grayscale),
           value: settings.grayscale,
           onChanged: model.setGrayscale,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.invertedColors),
           value: settings.invertedColors,
@@ -133,9 +132,7 @@ class CustomFilterTab extends ConsumerWidget {
   }
 }
 
-/// Live-preview slider: onChanged writes ONLY the preview channel (the overlay
-/// repaints; no riverpod write, no tab/viewer rebuild); onChangeEnd commits.
-/// The ValueListenableBuilder keeps the thumb tracking the draft.
+/// Preview writes repaint the overlay only; commit the setting on drag end.
 class _PreviewSlider extends StatelessWidget {
   const _PreviewSlider({
     required this.title,
@@ -210,7 +207,6 @@ class _SectionLabel extends StatelessWidget {
   }
 }
 
-/// Single-select chip row.
 class _ChipRow extends StatelessWidget {
   const _ChipRow({required this.children});
 
@@ -220,11 +216,7 @@ class _ChipRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 4,
-        children: children,
-      ),
+      child: Wrap(spacing: 8, runSpacing: 4, children: children),
     );
   }
 }

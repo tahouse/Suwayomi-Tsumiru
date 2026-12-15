@@ -8,6 +8,7 @@
 
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -15,27 +16,17 @@ import '../../constants/db_keys.dart';
 import '../../global_providers/global_providers.dart';
 import '../extensions/custom_extensions.dart';
 
-/// [SharedPreferenceClientMixin] is a mixin to add [_get] and [update] functions to
-/// the provider.
-///
-/// * Remember to use [ initialize ] function to assign [_key], [_client]
-///   in [build] function of provider.
-///
-/// * optionally provide [_initial] for giving initial value to the [_key].
-///
-/// * [T] should not be a Nullable Type.
+/// Call initialize in build; T must be non-nullable and initial may override the key default.
 mixin SharedPreferenceClientMixin<T extends Object> {
-  late final String _key;
-  late final SharedPreferences _client;
-  late final T? _initial;
+  late String _key;
+  late SharedPreferences _client;
+  T? _initial;
   set state(T? newState);
   T? get state;
-  late final dynamic Function(T)? _toJson;
-  late final T? Function(dynamic)? _fromJson;
+  dynamic Function(T)? _toJson;
+  T? Function(dynamic)? _fromJson;
   Ref get ref;
 
-  /// Satisfied by the Notifier this mixes into — Riverpod 3 moved listenSelf
-  /// off Ref onto the notifier itself.
   void Function() listenSelf(
     void Function(T? previous, T? next) listener, {
     void Function(Object error, StackTrace stackTrace)? onError,
@@ -63,14 +54,12 @@ mixin SharedPreferenceClientMixin<T extends Object> {
 
   T? get _get {
     final value = _client.get(_key);
-    if (_fromJson != null) {
-      return _fromJson(jsonDecode(value.toString()));
+    final fromJson = _fromJson;
+    if (fromJson != null) {
+      return fromJson(jsonDecode(value.toString()));
     }
     if (value != null && value is List) {
-      // if value is List<Object> then the only possible type is List<String>
-      // as SharedPreferences only saves List<String> type.
-      // casting it to List<String> and then to T? to
-      // avoid comparing List<Object> with T?.
+      // SharedPreferences supports only string lists; narrow List<Object> before casting to T.
       return value.map((e) => e.toString()).toList() as T?;
     }
     return value is T? ? value : _initial;
@@ -80,8 +69,18 @@ mixin SharedPreferenceClientMixin<T extends Object> {
 
   Future<bool> _set(T? value) async {
     if (value == null) return _client.remove(_key);
-    if (_toJson != null) {
-      _client.setString(_key, jsonEncode(_toJson(value)));
+    final existing = _client.containsKey(_key) ? _client.get(_key) : null;
+    final toJson = _toJson;
+    if (toJson != null) {
+      final encoded = jsonEncode(toJson(value));
+      if (existing is String && existing == encoded) return true;
+      return await _client.setString(_key, encoded);
+    }
+    if (existing == value ||
+        (value is List<String> &&
+            existing is List &&
+            listEquals(existing, value))) {
+      return true;
     }
     if (value is bool) {
       return await _client.setBool(_key, value);
@@ -98,11 +97,7 @@ mixin SharedPreferenceClientMixin<T extends Object> {
   }
 }
 
-/// [SharedPreferenceEnumClientMixin] is a mixin to add [get] and [update] functions to
-/// the provider.
-///
-/// * Remember to initialize [_key], [_client], [_enumList] in [build] function of provider
-/// * optionally provide [_initial] for giving initial value to the [_key].
+/// Initialize key, client and enumList in build; initial may override the key default.
 mixin SharedPreferenceEnumClientMixin<T extends Enum> {
   late String _key;
   late SharedPreferences _client;
@@ -111,16 +106,12 @@ mixin SharedPreferenceEnumClientMixin<T extends Enum> {
   set state(T? newState);
   Ref get ref;
 
-  /// Satisfied by the Notifier this mixes into — Riverpod 3 moved listenSelf
-  /// off Ref onto the notifier itself.
   void Function() listenSelf(
     void Function(T? previous, T? next) listener, {
     void Function(Object error, StackTrace stackTrace)? onError,
   });
 
-  /// [initial] overrides the key's own default — used when a new key inherits
-  /// whatever the pref it was split out of already held, so an upgrade keeps
-  /// the reader behaving the way it did.
+  /// Overrides the key's default, including inherited values during preference migration.
   T? initialize(DBKeys key, {required List<T> enumList, T? initial}) {
     _client = ref.watch(sharedPreferencesProvider);
     _key = key.name;
@@ -139,9 +130,11 @@ mixin SharedPreferenceEnumClientMixin<T extends Enum> {
 
   T? get _get => _getEnumFromIndex(_client.getInt(_key));
 
-  Future<bool> _set(int? value) {
+  Future<bool> _set(int? value) async {
     if (value == null) return _client.remove(_key);
-    return _client.setInt(_key, value);
+    final existing = _client.containsKey(_key) ? _client.get(_key) : null;
+    if (existing is int && existing == value) return true;
+    return await _client.setInt(_key, value);
   }
 
   void _persistenceRefreshLogic() => listenSelf(

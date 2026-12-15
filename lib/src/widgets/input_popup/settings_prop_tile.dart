@@ -1,5 +1,5 @@
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../features/settings/controller/server_controller.dart';
 import '../../features/settings/domain/settings/settings.dart';
@@ -7,6 +7,7 @@ import '../../utils/extensions/custom_extensions.dart';
 import '../../utils/misc/app_utils.dart';
 import '../../utils/misc/toast/toast.dart';
 import '../../utils/motion/reduce_motion.dart';
+import '../compact_switch.dart';
 import 'domain/settings_prop_type.dart';
 import 'settings_prop_pop_up.dart';
 
@@ -52,32 +53,24 @@ class SettingsPropTile extends StatelessWidget {
         switchProp: type as SwitchProp,
       );
     }
-    return Tooltip(
-      message: subtitleString ?? title,
-      child: ListTile(
-        leading: leading,
-        trailing: trailing,
-        title: titleWidget ?? Text(title!),
-        subtitle: subtitleString.isNotBlank
-            ? Text(
-                subtitleString ?? "",
-                overflow: TextOverflow.ellipsis,
-              )
-            : null,
-        onTap: AppUtils.returnIf(
-          onTap != null,
-          onTap,
-          AppUtils.returnIf(
-            type.onChanged != null,
-            () => showDialog(
-              context: context,
-              builder: (context) => SettingsPropPopUp(
-                title: title,
-                description: description,
-                type: type,
-              ),
-              animationStyle: context.motionStyle,
+    return ListTile(
+      leading: leading,
+      trailing: trailing,
+      title: titleWidget ?? Text(title!),
+      subtitle: subtitleString.isNotBlank ? Text(subtitleString ?? "") : null,
+      onTap: AppUtils.returnIf(
+        onTap != null,
+        onTap,
+        AppUtils.returnIf(
+          type.onChanged != null,
+          () => showDialog(
+            context: context,
+            builder: (context) => SettingsPropPopUp(
+              title: title,
+              description: description,
+              type: type,
             ),
+            animationStyle: context.motionStyle,
           ),
         ),
       ),
@@ -103,32 +96,21 @@ class SwitchSettingsPropTile extends ConsumerWidget {
 
   @override
   Widget build(context, ref) {
-    return Tooltip(
-      message: subtitleString ?? title,
-      child: SwitchListTile(
-        controlAffinity: ListTileControlAffinity.trailing,
-        secondary: leading,
-        title: titleWidget ?? Text(title!),
-        value: switchProp.value.ifNull(),
-        subtitle: subtitleString.isNotBlank
-            ? Text(
-                subtitleString ?? "",
-                overflow: TextOverflow.ellipsis,
-              )
-            : null,
-        onChanged: AppUtils.returnIf(
-          switchProp.onChanged != null,
-          (val) async {
-            final result = await AppUtils.guard(
-              () => switchProp.onChanged!(val),
-              ref.read(toastProvider),
-            );
-            if (result != null && result is SettingsDto) {
-              ref.read(settingsProvider.notifier).updateState(result);
-            }
-          },
-        ),
-      ),
+    return CompactSwitchListTile(
+      controlAffinity: ListTileControlAffinity.trailing,
+      secondary: leading,
+      title: titleWidget ?? Text(title!),
+      value: switchProp.value.ifNull(),
+      subtitle: subtitleString.isNotBlank ? Text(subtitleString ?? "") : null,
+      onChanged: AppUtils.returnIf(switchProp.onChanged != null, (val) async {
+        final result = await AppUtils.guard(
+          () => switchProp.onChanged!(val),
+          ref.read(toastProvider),
+        );
+        if (result != null && result is SettingsDto) {
+          ref.read(settingsProvider.notifier).updateState(result);
+        }
+      }),
     );
   }
 }

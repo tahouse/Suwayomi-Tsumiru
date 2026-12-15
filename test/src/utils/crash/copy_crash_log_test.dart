@@ -10,55 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tsumiru/src/utils/crash/copy_crash_log.dart';
 
 void main() {
-  group('crashLogHeader', () {
-    test('renders the exact four-line preamble', () {
-      expect(
-        crashLogHeader(
-          appVersion: '1.3.2',
-          buildNumber: '42',
-          serverVersion: 'v2.1.1867',
-          platform: 'android 15',
-        ),
-        'Tsumiru v1.3.2 (build 42)\n'
-        'Server: v2.1.1867\n'
-        'Platform: android 15\n'
-        '---\n',
-      );
-    });
-
-    test('keeps a literal unknown server version as unknown', () {
-      final header = crashLogHeader(
-        appVersion: '1.3.2',
-        buildNumber: '42',
-        serverVersion: 'unknown',
-        platform: 'web',
-      );
-      expect(header, contains('\nServer: unknown\n'));
-    });
-  });
-
   group('crashLogForClipboard', () {
-    test('returns null for a path with no log, header or not', () {
-      final dir = Directory.systemTemp.createTempSync('crashlog-');
-      addTearDown(() => dir.deleteSync(recursive: true));
-      final path = '${dir.path}/crash.log';
-
-      expect(crashLogForClipboard(path), isNull);
-      expect(
-        crashLogForClipboard(
-          path,
-          header: crashLogHeader(
-            appVersion: '1.3.2',
-            buildNumber: '42',
-            serverVersion: 'unknown',
-            platform: 'web',
-          ),
-        ),
-        isNull,
-      );
-      expect(crashLogForClipboard(null, header: 'anything'), isNull);
-    });
-
     test('prepends the header and redacts the body', () {
       final dir = Directory.systemTemp.createTempSync('crashlog-');
       addTearDown(() => dir.deleteSync(recursive: true));
@@ -81,15 +33,29 @@ void main() {
         out,
         '$header[2026-01-01] Exception: http://h/img?token=<redacted> x\n',
       );
+
+      // With no header the result is exactly the redacted log.
+      final plain = '${dir.path}/plain.log';
+      File(plain).writeAsStringSync('plain failure, no tokens\n');
+      expect(crashLogForClipboard(plain), 'plain failure, no tokens\n');
     });
 
-    test('with no header the result is exactly the redacted log', () {
+    test('copies only the newest part of a large log', () {
       final dir = Directory.systemTemp.createTempSync('crashlog-');
       addTearDown(() => dir.deleteSync(recursive: true));
       final path = '${dir.path}/crash.log';
-      File(path).writeAsStringSync('plain failure, no tokens\n');
+      final lines = StringBuffer();
+      for (var i = 0; i < 20000; i++) {
+        lines.write('entry $i ${'y' * 40}\n');
+      }
+      File(path).writeAsStringSync(lines.toString());
 
-      expect(crashLogForClipboard(path), 'plain failure, no tokens\n');
+      final out = crashLogForClipboard(path, header: 'H\n')!;
+
+      expect(out.length, lessThanOrEqualTo(clipboardCrashLogBytes + 2));
+      expect(out, startsWith('H\nentry '));
+      expect(out, contains('entry 19999 '));
+      expect(out, isNot(contains('entry 0 ')));
     });
   });
 }

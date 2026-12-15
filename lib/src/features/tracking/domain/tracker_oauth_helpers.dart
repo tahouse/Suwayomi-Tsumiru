@@ -6,35 +6,26 @@
 
 import 'dart:convert';
 
-/// Returns the full URL to open in the external browser to start OAuth for
-/// [trackerId] / [trackerName], given the tracker's [authUrl] base.
-///
-/// Builds the `state` JSON param exactly as Suwayomi-WebUI does:
-///   `{ redirectUrl, trackerId, trackerName }`
-/// then appends it URL-encoded to [authUrl].
-///
-/// [redirectUrl] is the platform callback URL (e.g. `tsumiru://tracker-oauth`
-/// on native, or the web-app origin + route on web).
+/// Preserves bridge state, adds the optional native nonce, and appends URL-encoded JSON to authUrl.
+/// [redirectUrl] is the native callback URL or web-app origin plus callback route.
 String buildTrackerAuthUrl({
   required String authUrl,
   required int trackerId,
   required String trackerName,
   required String redirectUrl,
+  String? nonce,
 }) {
   final state = {
     'redirectUrl': redirectUrl,
     'trackerId': trackerId,
     'trackerName': trackerName,
+    'nonce': ?nonce,
   };
   final encoded = Uri.encodeComponent(jsonEncode(state));
   return '$authUrl&state=$encoded';
 }
 
-/// Parses the `trackerId` from the `state` query parameter of an incoming
-/// tracker-OAuth callback URI.
-///
-/// Returns `null` if the URI has no `state` param, or if `state` is not
-/// valid JSON, or if `trackerId` is absent or not an int.
+/// Returns null for missing/malformed state or a trackerId that is not an int.
 int? parseTrackerIdFromCallback(Uri callbackUri) {
   final rawState = callbackUri.queryParameters['state'];
   if (rawState == null) return null;

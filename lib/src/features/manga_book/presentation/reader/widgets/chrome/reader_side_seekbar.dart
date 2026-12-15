@@ -4,21 +4,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:gap/gap.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../../utils/theme/brand.dart';
 import '../brand_page_seekbar.dart';
 
-/// The reader's floating vertical seek bar content, shown in webtoon/vertical
-/// mode.
-///
-/// This widget renders the seek-bar column (previous-chapter button ↑ + track +
-/// next-chapter button ↓). It does **not** own a [Positioned] — the caller
-/// ([ReaderChrome]) is responsible for wrapping it in a [Positioned] whose
-/// [top] and [bottom] are derived from the measured [ChromeExtents], so the
-/// seekbar never overlaps the top or bottom chrome bars.
+/// The caller positions this bar using measured ChromeExtents to clear the top and bottom chrome.
 class ReaderSideSeekBar extends StatelessWidget {
   const ReaderSideSeekBar({
     super.key,
@@ -31,7 +25,6 @@ class ReaderSideSeekBar extends StatelessWidget {
 
   final int currentIndex;
 
-  /// Total page count (may be from infinity-scroll total or chapter page count).
   final int pageCount;
 
   final ValueChanged<int> onChanged;
@@ -42,12 +35,15 @@ class ReaderSideSeekBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final navSurface = readerNavSurface(context.theme.colorScheme);
+    final navSurface = readerNavSurface(
+      context.theme.colorScheme,
+      flat: BrandColors.of(context).flat,
+    );
 
     return Column(
       children: [
         BrandFilledCircleButton(
-          icon: Icons.skip_previous_rounded,
+          icon: FluentIcons.previous_24_filled,
           quarterTurns: 1,
           color: navSurface,
           onPressed: onPreviousChapter,
@@ -64,7 +60,7 @@ class ReaderSideSeekBar extends StatelessWidget {
         ),
         const Gap(8),
         BrandFilledCircleButton(
-          icon: Icons.skip_next_rounded,
+          icon: FluentIcons.next_24_filled,
           quarterTurns: 1,
           color: navSurface,
           onPressed: onNextChapter,

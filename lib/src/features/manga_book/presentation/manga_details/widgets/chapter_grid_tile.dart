@@ -4,7 +4,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../routes/router_config.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
@@ -12,8 +13,6 @@ import '../../../../../utils/theme/brand.dart';
 import '../../../domain/chapter/chapter_model.dart';
 import '../../../domain/manga/manga_model.dart';
 
-/// Compact chapter-number tile for the grid view of the chapter list.
-/// Same tap/long-press/right-click semantics as [ChapterListTile].
 class ChapterGridTile extends StatelessWidget {
   const ChapterGridTile({
     super.key,
@@ -22,15 +21,17 @@ class ChapterGridTile extends StatelessWidget {
     required this.toggleSelect,
     this.canTapSelect = false,
     this.isSelected = false,
+    this.onRowTap,
+    this.onSecondaryTapAt,
   });
   final MangaDto manga;
   final ChapterDto chapter;
   final ValueChanged<ChapterDto> toggleSelect;
   final bool canTapSelect;
   final bool isSelected;
+  final ValueChanged<bool>? onRowTap;
+  final ValueChanged<Offset>? onSecondaryTapAt;
 
-  /// "1145" for whole numbers, "10.5" for decimals; falls back to the source
-  /// order for chapters without a parsed number.
   static String label(ChapterDto chapter) {
     final number = chapter.chapterNumber;
     if (number < 0) return '#${chapter.sourceOrder}';
@@ -42,9 +43,10 @@ class ChapterGridTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = context.theme.colorScheme;
-    final isRead = chapter.isRead.ifNull();
-    final inProgress = !isRead &&
-        chapter.lastPageRead.getValueOnNullOrNegative() != 0;
+    final flat = BrandColors.of(context).flat;
+    final isRead = chapter.user.isRead.ifNull();
+    final inProgress =
+        !isRead && chapter.user.lastPageRead.getValueOnNullOrNegative() != 0;
 
     final Color background;
     final Color textColor;
@@ -54,10 +56,11 @@ class ChapterGridTile extends StatelessWidget {
       textColor = cs.onSurface;
       border = Border.all(color: cs.primary);
     } else if (isRead) {
-      // Read chapters recede: flat, dim.
-      background = cs.onSurface.withValues(alpha: 0.02);
-      textColor = cs.outline;
-      border = Border.all(color: cs.outlineVariant);
+      background = flat ? cs.surface : cs.onSurface.withValues(alpha: 0.02);
+      textColor = flat ? readDimColor(context) : cs.outline;
+      border = Border.all(
+        color: flat ? cs.surfaceContainerHighest : cs.outlineVariant,
+      );
     } else {
       background = cs.surfaceContainer;
       textColor = cs.onSurface;
@@ -87,14 +90,16 @@ class ChapterGridTile extends StatelessWidget {
               ),
             ),
           ),
-          if (chapter.isBookmarked.ifNull())
+          if (chapter.user.isBookmarked.ifNull())
             Positioned(
               top: -1,
               right: 5,
               child: Icon(
                 Icons.bookmark_rounded,
                 size: 13,
-                color: isRead ? cs.outline : cs.primary,
+                color: isRead
+                    ? (flat ? readDimColor(context) : cs.outline)
+                    : cs.primary,
               ),
             ),
           if (inProgress)
@@ -102,7 +107,7 @@ class ChapterGridTile extends StatelessWidget {
               bottom: 3,
               child: Text(
                 context.l10n.page(
-                  chapter.lastPageRead.getValueOnNullOrNegative() + 1,
+                  chapter.user.lastPageRead.getValueOnNullOrNegative() + 1,
                 ),
                 style: TextStyle(
                   color: cs.secondary,
@@ -111,7 +116,7 @@ class ChapterGridTile extends StatelessWidget {
                 ),
               ),
             )
-          else if (chapter.isDownloaded.ifNull())
+          else if (chapter.user.isDownloaded.ifNull())
             Positioned(
               bottom: 5,
               child: Container(
@@ -119,7 +124,8 @@ class ChapterGridTile extends StatelessWidget {
                 height: 6,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  gradient: BrandColors.of(context).gradient,
+                  gradient: flat ? null : BrandColors.of(context).gradient,
+                  color: flat ? cs.primary : null,
                 ),
               ),
             ),
@@ -128,19 +134,21 @@ class ChapterGridTile extends StatelessWidget {
     );
 
     if (inProgress && !isSelected) {
-      // "Continue here" — gradient ring + soft glow around the tile.
       tile = Container(
         decoration: BoxDecoration(
-          gradient: BrandColors.of(context).gradient,
+          gradient: flat ? null : BrandColors.of(context).gradient,
           borderRadius: BorderRadius.circular(13.5),
-          boxShadow: [
-            BoxShadow(
-              color: cs.primary.withValues(alpha: 0.3),
-              blurRadius: 10,
-              spreadRadius: -2,
-              offset: const Offset(0, 2),
-            ),
-          ],
+          border: flat ? Border.all(color: cs.primary, width: 1.5) : null,
+          boxShadow: flat
+              ? null
+              : [
+                  BoxShadow(
+                    color: cs.primary.withValues(alpha: 0.3),
+                    blurRadius: 10,
+                    spreadRadius: -2,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
         ),
         padding: const EdgeInsets.all(1.5),
         child: tile,
@@ -149,19 +157,35 @@ class ChapterGridTile extends StatelessWidget {
 
     return GestureDetector(
       key: Key("manga-${manga.id}-chapter-${chapter.id}"),
-      onSecondaryTap: () => toggleSelect(chapter),
+      onSecondaryTapDown: (details) {
+        if (onSecondaryTapAt != null) {
+          onSecondaryTapAt!(details.globalPosition);
+        } else {
+          toggleSelect(chapter);
+        }
+      },
       child: Tooltip(
         message: chapter.name,
         waitDuration: const Duration(milliseconds: 500),
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
-          onTap: canTapSelect
-              ? () => toggleSelect(chapter)
-              : () => ReaderRoute(
-                    mangaId: manga.id,
-                    chapterId: chapter.id,
-                    showReaderLayoutAnimation: true,
-                  ).push(context),
+          onTap: () {
+            if (onRowTap != null) {
+              final keys = HardwareKeyboard.instance.logicalKeysPressed;
+              onRowTap!(
+                keys.contains(LogicalKeyboardKey.shiftLeft) ||
+                    keys.contains(LogicalKeyboardKey.shiftRight),
+              );
+            } else if (canTapSelect) {
+              toggleSelect(chapter);
+            } else {
+              ReaderRoute(
+                mangaId: manga.id,
+                chapterId: chapter.id,
+                showReaderLayoutAnimation: true,
+              ).push(context);
+            }
+          },
           onLongPress: () => toggleSelect(chapter),
           child: tile,
         ),

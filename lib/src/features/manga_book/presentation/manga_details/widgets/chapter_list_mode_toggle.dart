@@ -4,14 +4,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../constants/enum.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
 import '../controller/manga_details_controller.dart';
 
-/// Compact list/grid segmented toggle for the chapter-count header row.
 class ChapterListModeToggle extends ConsumerWidget {
   const ChapterListModeToggle({super.key, required this.mangaId});
   final int mangaId;
@@ -35,12 +34,15 @@ class ChapterListModeToggle extends ConsumerWidget {
               child: InkWell(
                 borderRadius: BorderRadius.circular(9),
                 onTap: () => ref
-                    .read(mangaChapterListModeProvider(mangaId: mangaId)
-                        .notifier)
+                    .read(
+                      mangaChapterListModeProvider(mangaId: mangaId).notifier,
+                    )
                     .update(value),
                 child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
                   decoration: BoxDecoration(
                     color: mode == value
                         ? cs.primary.withValues(alpha: 0.18)

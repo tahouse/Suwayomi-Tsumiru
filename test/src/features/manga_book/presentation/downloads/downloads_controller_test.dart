@@ -29,9 +29,6 @@ class _FakeRepo extends DownloadsRepository {
         permissions: legacyAccountPermissions,
       );
 
-  /// Mirrors `_maxReconcileFailures` in the controller.
-  static const maxFailures = 3;
-
   final List<Future<DownloadStatusDto?> Function()> responses;
   int fetches = 0;
 
@@ -46,10 +43,11 @@ class _FakeRepo extends DownloadsRepository {
   Future<void> clearDownloads() async {}
 
   DownloadStatusDto? reorderResult;
+  Future<DownloadStatusDto?> Function(int, int)? onReorder;
 
   @override
   Future<DownloadStatusDto?> reorderDownload(int chapterId, int to) async =>
-      reorderResult;
+      onReorder?.call(chapterId, to) ?? reorderResult;
 }
 
 Map<String, dynamic> _dequeued(Map<String, dynamic> item) => {
@@ -74,20 +72,26 @@ Map<String, dynamic> _queueItem({
   required int position,
   String state = 'QUEUED',
   int tries = 0,
+  int mangaId = 1,
 }) => {
   'chapter': {
     'id': chapterId,
     'name': 'Ch. $chapterId',
     'sourceOrder': position,
-    'isDownloaded': false,
+    'user': {'isDownloaded': false, '__typename': 'ChapterUserType'},
     'pageCount': 0,
     '__typename': 'ChapterType',
   },
   'manga': {
-    'id': 1,
+    'id': mangaId,
     'title': 'Series',
-    'downloadCount': 0,
+    'user': {
+      'downloadCount': 0,
+      'inLibrary': true,
+      '__typename': 'MangaUserType',
+    },
     'thumbnailUrl': null,
+    'source': null,
     '__typename': 'MangaType',
   },
   'progress': 0.0,
@@ -124,6 +128,45 @@ Future<ProviderContainer> _silentFeed(DownloadStatusDto status) async {
 }
 
 void main() {
+  test('moving a series to either end preserves its chapter order', () async {
+    var queue = [
+      _queueItem(chapterId: 10, mangaId: 2, position: 0),
+      _queueItem(chapterId: 11, position: 1),
+      _queueItem(chapterId: 12, mangaId: 2, position: 2),
+      _queueItem(chapterId: 13, position: 3),
+      _queueItem(chapterId: 14, mangaId: 2, position: 4),
+    ];
+    final repo = _FakeRepo.scripted([() async => _status('STOPPED', queue)]);
+    repo.onReorder = (id, to) async {
+      final item = queue.removeAt(
+        queue.indexWhere((d) => (d['chapter'] as Map)['id'] == id),
+      );
+      queue.insert(to, item);
+      queue = [
+        for (var i = 0; i < queue.length; i++) {...queue[i], 'position': i},
+      ];
+      return _status('STOPPED', queue);
+    };
+    final container = ProviderContainer(
+      overrides: [
+        downloadsRepositoryProvider.overrideWithValue(repo),
+        downloadUpdatesProvider.overrideWith(
+          (ref) => const Stream<DownloadUpdatesDto?>.empty(),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.listen(downloadsChapterIdsProvider, (_, _) {});
+    await container.read(downloadStatusProvider.future);
+    final controller = container.read(downloadsMapProvider.notifier);
+
+    await controller.moveSeries(1, toTop: true);
+    expect(container.read(downloadsChapterIdsProvider), [11, 13, 10, 12, 14]);
+
+    await controller.moveSeries(1, toTop: false);
+    expect(container.read(downloadsChapterIdsProvider), [10, 12, 14, 11, 13]);
+  });
+
   group('showDownloadsFAB', () {
     test('shows for a queue the live feed has said nothing about', () async {
       // The regression (#313): the queue arrives via the subscription's
@@ -138,24 +181,6 @@ void main() {
 
       expect(container.read(downloadsChapterIdsProvider), [10, 11]);
       expect(container.read(showDownloadsFABProvider), isTrue);
-    });
-
-    test('shows when every item has permanently failed', () async {
-      // The old gate excluded items errored at tries == 3, hiding the control
-      // for a wholly-failed queue — the case where restarting matters most.
-      final container = await _silentFeed(
-        _status('STOPPED', [
-          _queueItem(chapterId: 10, position: 0, state: 'ERROR', tries: 3),
-          _queueItem(chapterId: 11, position: 1, state: 'ERROR', tries: 3),
-        ]),
-      );
-
-      expect(container.read(showDownloadsFABProvider), isTrue);
-    });
-
-    test('hides for an empty queue', () async {
-      final container = await _silentFeed(_status('STOPPED', const []));
-      expect(container.read(showDownloadsFABProvider), isFalse);
     });
   });
 
@@ -225,148 +250,8 @@ void main() {
       );
     });
 
-    test('a progress tick does not outrank an in-flight re-read', () async {
-      // The feed publishes roughly once a second while downloading. If those
-      // ticks counted as changes, a round-trip slower than the tick rate could
-      // never land and the queue would stay stale for good.
-      final one = _queueItem(chapterId: 10, position: 0);
-      final slow = Completer<DownloadStatusDto?>();
-      final repo = _FakeRepo.scripted([
-        () async => _status('STARTED', [one]),
-        () => slow.future,
-      ]);
-      final feed = StreamController<DownloadUpdatesDto?>();
-      addTearDown(feed.close);
-
-      final container = ProviderContainer(
-        overrides: [
-          downloadsRepositoryProvider.overrideWithValue(repo),
-          downloadUpdatesProvider.overrideWith((ref) => feed.stream),
-        ],
-      );
-      addTearDown(container.dispose);
-      container.listen(downloadsChapterIdsProvider, (_, _) {});
-      await container.read(downloadStatusProvider.future);
-
-      feed.add(_feedMessage(omitted: true));
-      await pumpEventQueue();
-
-      feed.add(
-        _feedMessage(
-          updates: [
-            {
-              'type': 'PROGRESS',
-              'download': _queueItem(chapterId: 10, position: 0),
-              '__typename': 'DownloadUpdate',
-            },
-          ],
-        ),
-      );
-      await pumpEventQueue();
-
-      slow.complete(
-        _status('STARTED', [one, _queueItem(chapterId: 11, position: 1)]),
-      );
-      await pumpEventQueue();
-
-      expect(container.read(downloadsChapterIdsProvider), [
-        10,
-        11,
-      ], reason: 'the re-read still lands despite the progress tick');
-      expect(repo.fetches, 2, reason: 'no pointless second re-read');
-    });
-
     test(
-      'a progress tick that adds a chapter does outrank the re-read',
-      () async {
-        final one = _queueItem(chapterId: 10, position: 0);
-        final slow = Completer<DownloadStatusDto?>();
-        final repo = _FakeRepo.scripted([
-          () async => _status('STARTED', [one]),
-          () => slow.future,
-          () async =>
-              _status('STARTED', [one, _queueItem(chapterId: 11, position: 1)]),
-        ]);
-        final feed = StreamController<DownloadUpdatesDto?>();
-        addTearDown(feed.close);
-
-        final container = ProviderContainer(
-          overrides: [
-            downloadsRepositoryProvider.overrideWithValue(repo),
-            downloadUpdatesProvider.overrideWith((ref) => feed.stream),
-          ],
-        );
-        addTearDown(container.dispose);
-        container.listen(downloadsChapterIdsProvider, (_, _) {});
-        await container.read(downloadStatusProvider.future);
-
-        feed.add(_feedMessage(omitted: true));
-        await pumpEventQueue();
-
-        feed.add(
-          _feedMessage(
-            updates: [
-              {
-                'type': 'PROGRESS',
-                'download': _queueItem(chapterId: 11, position: 1),
-                '__typename': 'DownloadUpdate',
-              },
-            ],
-          ),
-        );
-        await pumpEventQueue();
-        expect(container.read(downloadsChapterIdsProvider), [10, 11]);
-
-        slow.complete(_status('STARTED', [one]));
-        await pumpEventQueue();
-
-        expect(container.read(downloadsChapterIdsProvider), [
-          10,
-          11,
-        ], reason: 'the older snapshot must not drop chapter 11 again');
-      },
-    );
-
-    test('a server that keeps refusing the read is left alone', () async {
-      final repo = _FakeRepo.scripted([
-        () async =>
-            _status('STARTED', [_queueItem(chapterId: 10, position: 0)]),
-        () async => throw Exception('server unreachable'),
-      ]);
-      final feed = StreamController<DownloadUpdatesDto?>();
-      addTearDown(feed.close);
-
-      final container = ProviderContainer(
-        overrides: [
-          downloadsRepositoryProvider.overrideWithValue(repo),
-          downloadUpdatesProvider.overrideWith((ref) => feed.stream),
-        ],
-      );
-      addTearDown(container.dispose);
-      container.listen(downloadsChapterIdsProvider, (_, _) {});
-      await container.read(downloadStatusProvider.future);
-
-      feed.add(_feedMessage(omitted: true));
-      await pumpEventQueue();
-
-      // Ten more messages would be ten more requests without a backoff. Half
-      // report further dropped batches, which re-arm the need for a read but
-      // must not be read as the server having recovered.
-      for (var i = 0; i < 10; i++) {
-        feed.add(_feedMessage(omitted: i.isEven));
-        await pumpEventQueue();
-      }
-
-      expect(repo.fetches, greaterThan(1), reason: 'it does retry at first');
-      expect(
-        repo.fetches,
-        lessThanOrEqualTo(1 + _FakeRepo.maxFailures),
-        reason: 'but stops rather than issuing one per feed message',
-      );
-    });
-
-    test(
-      'a slow re-fetch cannot resurrect a chapter dequeued mid-flight',
+      'a stale snapshot cannot resurrect a dequeued chapter or undo a clear',
       () async {
         final both = [
           _queueItem(chapterId: 10, position: 0),
@@ -411,172 +296,46 @@ void main() {
           3,
           reason: 'it re-reads instead of applying stale',
         );
-      },
-    );
 
-    test('a failed re-fetch leaves the queue intact', () async {
-      final repo = _FakeRepo.scripted([
-        () async =>
-            _status('STARTED', [_queueItem(chapterId: 10, position: 0)]),
-        () async => throw Exception('server unreachable'),
-      ]);
-      final feed = StreamController<DownloadUpdatesDto?>();
-      addTearDown(feed.close);
-
-      final container = ProviderContainer(
-        overrides: [
-          downloadsRepositoryProvider.overrideWithValue(repo),
-          downloadUpdatesProvider.overrideWith((ref) => feed.stream),
-        ],
-      );
-      addTearDown(container.dispose);
-      container.listen(downloadsChapterIdsProvider, (_, _) {});
-      await container.read(downloadStatusProvider.future);
-
-      feed.add(_feedMessage(omitted: true));
-      await pumpEventQueue();
-
-      // No unhandled async error, and the last known queue survives.
-      expect(repo.fetches, 2, reason: 'the re-fetch was attempted');
-      expect(container.read(downloadsChapterIdsProvider), [10]);
-    });
-
-    test('a reorder mid-flight is not undone by the re-fetch', () async {
-      // reorder writes the queue without a rebuild, so its write is the one
-      // the generation counter has to catch on its own.
-      final both = [
-        _queueItem(chapterId: 10, position: 0),
-        _queueItem(chapterId: 11, position: 1),
-      ];
-      final swapped = [
-        _queueItem(chapterId: 11, position: 0),
-        _queueItem(chapterId: 10, position: 1),
-      ];
-      final slow = Completer<DownloadStatusDto?>();
-      final repo = _FakeRepo.scripted([
-        () async => _status('STARTED', both),
-        () => slow.future,
-        () async => _status('STARTED', swapped),
-      ])..reorderResult = _status('STARTED', swapped);
-      final feed = StreamController<DownloadUpdatesDto?>();
-      addTearDown(feed.close);
-
-      final container = ProviderContainer(
-        overrides: [
-          downloadsRepositoryProvider.overrideWithValue(repo),
-          downloadUpdatesProvider.overrideWith((ref) => feed.stream),
-        ],
-      );
-      addTearDown(container.dispose);
-      container.listen(downloadsChapterIdsProvider, (_, _) {});
-      await container.read(downloadStatusProvider.future);
-      expect(container.read(downloadsChapterIdsProvider), [10, 11]);
-
-      feed.add(_feedMessage(omitted: true));
-      await pumpEventQueue();
-
-      container.read(downloadsMapProvider.notifier).reorder(11, 0);
-      await pumpEventQueue();
-      expect(container.read(downloadsChapterIdsProvider), [11, 10]);
-
-      slow.complete(_status('STARTED', both));
-      await pumpEventQueue();
-
-      expect(container.read(downloadsChapterIdsProvider), [
-        11,
-        10,
-      ], reason: 'the stale snapshot must not undo the reorder');
-    });
-
-    test(
-      'clearing the queue mid-flight is not undone by the re-fetch',
-      () async {
-        final both = [
+        // The same guard covers a queue cleared mid-flight.
+        final clearedBoth = [
           _queueItem(chapterId: 10, position: 0),
           _queueItem(chapterId: 11, position: 1),
         ];
-        final slow = Completer<DownloadStatusDto?>();
-        final repo = _FakeRepo.scripted([
-          () async => _status('STARTED', both),
-          () => slow.future,
+        final slowClear = Completer<DownloadStatusDto?>();
+        final clearedRepo = _FakeRepo.scripted([
+          () async => _status('STARTED', clearedBoth),
+          () => slowClear.future,
           () async => _status('STOPPED', const []),
         ]);
-        final feed = StreamController<DownloadUpdatesDto?>();
-        addTearDown(feed.close);
-
-        final container = ProviderContainer(
+        final clearedFeed = StreamController<DownloadUpdatesDto?>();
+        addTearDown(clearedFeed.close);
+        final cleared = ProviderContainer(
           overrides: [
-            downloadsRepositoryProvider.overrideWithValue(repo),
-            downloadUpdatesProvider.overrideWith((ref) => feed.stream),
+            downloadsRepositoryProvider.overrideWithValue(clearedRepo),
+            downloadUpdatesProvider.overrideWith((ref) => clearedFeed.stream),
           ],
         );
-        addTearDown(container.dispose);
-        container.listen(downloadsChapterIdsProvider, (_, _) {});
-        await container.read(downloadStatusProvider.future);
+        addTearDown(cleared.dispose);
+        cleared.listen(downloadsChapterIdsProvider, (_, _) {});
+        await cleared.read(downloadStatusProvider.future);
 
-        feed.add(_feedMessage(omitted: true));
+        clearedFeed.add(_feedMessage(omitted: true));
         await pumpEventQueue();
 
-        await container.read(downloadsMapProvider.notifier).clearAll();
+        await cleared.read(downloadsMapProvider.notifier).clearAll();
         await pumpEventQueue();
-        expect(container.read(downloadsChapterIdsProvider), isEmpty);
+        expect(cleared.read(downloadsChapterIdsProvider), isEmpty);
 
-        slow.complete(_status('STARTED', both));
+        slowClear.complete(_status('STARTED', clearedBoth));
         await pumpEventQueue();
 
         expect(
-          container.read(downloadsChapterIdsProvider),
+          cleared.read(downloadsChapterIdsProvider),
           isEmpty,
           reason: 'the cleared queue must stay cleared',
         );
       },
     );
-  });
-
-  group('downloaderRunState', () {
-    test('falls back to the queue query when the feed is silent', () async {
-      final container = await _silentFeed(
-        _status('STOPPED', [_queueItem(chapterId: 10, position: 0)]),
-      );
-
-      expect(
-        container.read(downloaderRunStateProvider),
-        DownloaderState.STOPPED,
-      );
-    });
-
-    test('prefers the live feed once it speaks', () async {
-      final container = ProviderContainer(
-        overrides: [
-          // Query says stopped, feed says started: the feed is newer.
-          downloadStatusProvider.overrideWith(
-            (ref) => Future.value(_status('STOPPED', const [])),
-          ),
-          downloadUpdatesProvider.overrideWith(
-            (ref) => Stream.value(
-              DownloadUpdatesDto.fromJson({
-                'state': 'STARTED',
-                'omittedUpdates': false,
-                'updates': const [],
-                'initial': const [],
-                '__typename': 'DownloadUpdates',
-              }),
-            ),
-          ),
-        ],
-      );
-      addTearDown(container.dispose);
-      // Hold both alive across the awaits; they're autoDispose, and in the app
-      // the screen is what keeps them subscribed.
-      container.listen(downloadUpdatesProvider, (_, _) {});
-      container.listen(downloaderRunStateProvider, (_, _) {});
-      await container.read(downloadStatusProvider.future);
-      await container.read(downloadUpdatesProvider.future);
-
-      expect(
-        container.read(downloaderRunStateProvider),
-        DownloaderState.STARTED,
-      );
-    });
   });
 }

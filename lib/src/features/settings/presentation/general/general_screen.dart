@@ -4,73 +4,98 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
-import 'package:flutter_cache_manager/flutter_cache_manager.dart';
+import 'package:go_router/go_router.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
-import '../../../../constants/language_list.dart';
-import '../../../../global_providers/global_providers.dart';
-import '../../../../l10n/generated/app_localizations.dart';
+import '../../../../routes/router_config.dart';
 import '../../../../utils/extensions/custom_extensions.dart';
-import '../../../../utils/misc/toast/toast.dart';
-import '../../../../utils/motion/reduce_motion.dart';
 import '../../../../utils/platform/platform_runtime.dart';
-import '../../../../widgets/cover_cache/cover_cache.dart';
-import '../../../../widgets/popup_widgets/radio_list_popup.dart';
+import '../../../../widgets/desktop/desktop_page_frame.dart';
+import '../../../../widgets/desktop/desktop_top_bar.dart';
+import '../../../../widgets/shell/detail_navigation_shell_screen.dart';
+import '../../search/settings_search_registry.dart';
+import '../../widgets/settings_group_card/settings_group_card.dart';
+import '../library/widgets/persistent_search_bar/persistent_search_bar.dart';
 import 'quick_search_toggle/quick_search_toggle_tile.dart';
-import 'timeout_settings/timeout_settings_section.dart';
 import 'widgets/force_portrait_tile.dart';
+import 'widgets/hide_status_bar_tile.dart';
+import 'widgets/start_screen_tile.dart';
 
 class GeneralScreen extends ConsumerWidget {
   const GeneralScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    return Scaffold(
-      appBar: AppBar(title: Text(context.l10n.general)),
-      body: ListView(
-        children: [
-          ListTile(
-            leading: const Icon(Icons.translate_rounded),
-            title: Text(context.l10n.appLanguage),
-            subtitle: Text(getLanguageNameFormLocale(context.currentLocale)),
-            onTap: () => showDialog(
-              context: context,
-              builder: (context) => RadioListPopup<Locale>(
-                title: context.l10n.appLanguage,
-                optionList: AppLocalizations.supportedLocales,
-                value: context.currentLocale,
-                onChange: (locale) {
-                  ref.read(l10nProvider.notifier).update(locale);
-                  Navigator.pop(context);
-                },
-                getOptionTitle: getLanguageNameFormLocale,
-                getOptionSubtitle: getLanguageNameInEnFormLocale,
-              ),
-              animationStyle: context.motionStyle,
+    final highlight = GoRouter.maybeOf(
+      context,
+    )?.state.uri.queryParameters['highlight'];
+    if (highlight == 'appLanguage') {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted) {
+          const AppearanceSettingsRoute(highlight: 'appLanguage').go(context);
+        }
+      });
+    }
+
+    const portraitTile = SettingsHighlightTarget(
+      id: 'lockToPortrait',
+      child: ForcePortraitTile(),
+    );
+    final topBar = showsMergedTopBar(context);
+    final title = Text(context.l10n.general);
+    final scaffold = Scaffold(
+      appBar: topBar
+          ? null
+          : AppBar(leading: detailNavigationBackButton(context), title: title),
+      body: SettingsHighlightScope(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: settingsPageConstraints(context),
+            child: ListView(
+              padding: settingsPagePadding(context),
+              children: [
+                const DesktopPageLeadingGap(16),
+                SettingsGroupCard(
+                  children: [
+                    const SettingsHighlightTarget(
+                      id: 'startScreen',
+                      child: StartScreenTile(),
+                    ),
+                    if (canForcePortrait(
+                      MediaQuery.sizeOf(context).shortestSide,
+                    ))
+                      portraitTile,
+                    if (canHideStatusBar(
+                      MediaQuery.sizeOf(context).shortestSide,
+                    ))
+                      const SettingsHighlightTarget(
+                        id: 'hideStatusBarLargePortrait',
+                        child: HideStatusBarTile(),
+                      ),
+                    const SettingsHighlightTarget(
+                      id: 'persistentSearchBar',
+                      child: PersistentSearchBarTile(),
+                    ),
+                    // Quick search requires a keyboard shortcut to open.
+                    if (isKeyboardRuntime)
+                      const SettingsHighlightTarget(
+                        id: 'quickSearch',
+                        child: QuickSearchToggleTile(),
+                      ),
+                  ],
+                ),
+              ],
             ),
           ),
-          ListTile(
-            leading: const Icon(Icons.cleaning_services_rounded),
-            title: Text(context.l10n.clearCache),
-            onTap: () async {
-              // The GraphQL cache is in-memory (and bypassed by noCache), so
-              // "clear cache" now means the image caches: pages and covers.
-              await DefaultCacheManager().emptyCache();
-              await ref.read(coverCacheManagerProvider).emptyCache();
-              if (context.mounted) {
-                ref.read(toastProvider)?.show(context.l10n.cacheCleared);
-              }
-            },
-          ),
-          // A keyboard shortcut is the only way to open quick search, so on a
-          // touch device this switch turned on something unreachable. Same
-          // gate the Keyboard shortcuts entry already uses.
-          if (isKeyboardRuntime) const QuickSearchToggleTile(),
-          const ForcePortraitTile(),
-          const TimeoutSettingsSection(),
-        ],
+        ),
       ),
+    );
+    return titleTopBarSlot(
+      topBar: topBar,
+      leading: detailNavigationBackButton(context),
+      title: title,
+      child: scaffold,
     );
   }
 }

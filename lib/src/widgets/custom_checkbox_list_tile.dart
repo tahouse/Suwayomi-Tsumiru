@@ -4,21 +4,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
-
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/misc.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../utils/extensions/custom_extensions.dart';
 
-/// Compact on/off row backed by a `bool?` preference provider.
-///
-/// Not a Material [CheckboxListTile]: its forced ~48px tap target made these
-/// rows tower over the neighbouring filter rows. Tri-state filters use
-/// `TriStateFilterTile` instead.
-// Reads any bool? provider: mutation flows through onChanged, so the loose
-// ProviderListenable type is enough — and riverpod_generator 4's provider
-// classes no longer subtype the public NotifierProvider this used to require.
+/// Compact bool? row; mutation flows through onChanged rather than a concrete provider type.
 class CustomCheckboxListTile extends ConsumerWidget {
   const CustomCheckboxListTile({
     super.key,
@@ -45,8 +38,8 @@ class CustomCheckboxListTile extends ConsumerWidget {
           children: [
             Icon(
               checked
-                  ? Icons.check_box_rounded
-                  : Icons.check_box_outline_blank_rounded,
+                  ? FluentIcons.checkbox_checked_24_regular
+                  : FluentIcons.checkbox_unchecked_24_regular,
               color: checked
                   ? context.theme.colorScheme.primary
                   : context.theme.unselectedWidgetColor,

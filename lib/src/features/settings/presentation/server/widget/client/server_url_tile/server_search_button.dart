@@ -6,8 +6,9 @@
 
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 
 import '../../../../../../../constants/db_keys.dart';
@@ -22,13 +23,13 @@ class ServerSearchButton extends ConsumerWidget {
   final String? text;
   Future<void> _update(String url, WidgetRef ref) async {
     final tempUrl = url.endsWith('/') ? url.substring(0, url.length - 1) : url;
-    ref.read(serverLanUrlProvider.notifier).update(tempUrl);
     // Preserve the old single-URL setup when discovery is the first address a
     // user enters. They can add a remote address later without losing this LAN
     // connection as the fallback.
     if (ref.read(serverExternalUrlProvider) == DBKeys.serverUrl.initial) {
       await ref.read(serverExternalUrlProvider.notifier).update(tempUrl);
     }
+    ref.read(serverLanUrlProvider.notifier).update(tempUrl);
   }
 
   Future<String?> getServerAddress(int? port) async {
@@ -71,7 +72,7 @@ class ServerSearchButton extends ConsumerWidget {
     final addPort = ref.watch(serverPortToggleProvider).ifNull();
     if (!addPort) return const SizedBox.shrink();
     return AsyncTextButton(
-      icon: const Icon(Icons.search_rounded),
+      icon: const Icon(FluentIcons.search_24_regular),
       onPressed: port != null
           ? () async {
               final value = await getServerAddress(port);

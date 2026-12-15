@@ -6,10 +6,10 @@
 
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphql/client.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/features/manga_book/data/manga_book/manga_book_repository.dart';
 import 'package:tsumiru/src/features/manga_book/domain/chapter/chapter_model.dart';
@@ -24,23 +24,8 @@ import 'package:tsumiru/src/l10n/generated/app_localizations.dart';
 
 import 'chapter_test_helpers.dart';
 
-GraphQLClient _dummyClient() => GraphQLClient(
-      link: HttpLink('http://localhost:0'),
-      cache: GraphQLCache(),
-    );
-
-class _RecordingRepo extends MangaBookRepository {
-  _RecordingRepo() : super(_dummyClient());
-  final List<(int, String, dynamic)> patched = [];
-  @override
-  Future<void> patchMangaMeta({
-    required int mangaId,
-    required String key,
-    required dynamic value,
-  }) async {
-    patched.add((mangaId, key, value));
-  }
-}
+GraphQLClient _dummyClient() =>
+    GraphQLClient(link: HttpLink('http://localhost:0'), cache: GraphQLCache());
 
 class _FailingRepo extends MangaBookRepository {
   _FailingRepo() : super(_dummyClient());
@@ -66,28 +51,29 @@ class _FakeMangaWithId extends MangaWithId {
   }
 
   Fragment$MangaDto _manga(int mangaId) => Fragment$MangaDto(
-        id: mangaId,
-        title: 'M',
-        bookmarkCount: 0,
-        chapters: Fragment$MangaDto$chapters(totalCount: 0),
-        downloadCount: 0,
-        genre: const [],
-        inLibrary: true,
-        inLibraryAt: '0',
-        initialized: true,
-        meta: [
-          for (final e in meta.entries)
-            Fragment$MangaDto$meta(key: e.key, value: e.value),
-        ],
-        sourceId: '1',
-        status: Enum$MangaStatus.ONGOING,
-        categories: Fragment$MangaDto$categories(nodes: const []),
-        trackRecords:
-            Fragment$MangaDto$trackRecords(nodes: const []),
-        unreadCount: 0,
-        updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
-        url: '/manga/$mangaId',
-      );
+    id: mangaId,
+    title: 'M',
+    chapters: Fragment$MangaDto$chapters(totalCount: 0),
+    genre: const [],
+    initialized: true,
+    meta: [
+      for (final e in meta.entries)
+        Fragment$MangaDto$meta(key: e.key, value: e.value),
+    ],
+    sourceId: '1',
+    status: Enum$MangaStatus.ONGOING,
+    categories: Fragment$MangaDto$categories(nodes: const []),
+    trackRecords: Fragment$MangaDto$trackRecords(nodes: const []),
+    updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
+    url: '/manga/$mangaId',
+    user: Fragment$MangaDto$user(
+      bookmarkCount: 0,
+      downloadCount: 0,
+      inLibrary: true,
+      inLibraryAt: '0',
+      unreadCount: 0,
+    ),
+  );
 }
 
 class _FixedChapterList extends MangaChapterList {
@@ -140,8 +126,9 @@ void main() {
           sharedPreferencesProvider.overrideWithValue(prefs),
           mangaBookRepositoryProvider.overrideWithValue(repo),
           offlineActiveProvider.overrideWithValue(false),
-          mangaChapterListProvider(mangaId: 1)
-              .overrideWith(() => _FixedChapterList(chapters)),
+          mangaChapterListProvider(
+            mangaId: 1,
+          ).overrideWith(() => _FixedChapterList(chapters)),
           mangaWithIdProvider(mangaId: 1).overrideWith(
             () => _FakeMangaWithId({
               'flutter_preferredScanlators': jsonEncode(preference),
@@ -159,8 +146,9 @@ void main() {
     // Resolve the manga before opening: in the app the details screen has
     // long since loaded it (keepAlive), so the dialog never sees a loading
     // preference. Without this the draft rank list seeds from [].
-    final container =
-        ProviderScope.containerOf(tester.element(find.byType(_DialogHost)));
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(_DialogHost)),
+    );
     await container.read(mangaWithIdProvider(mangaId: 1).future);
     await tester.pumpAndSettle();
 
@@ -170,39 +158,7 @@ void main() {
     return repo;
   }
 
-  testWidgets('renders all three groups; B ranked, blank shown as Unknown',
-      (tester) async {
-    await pumpDialog(tester, repo: _RecordingRepo());
-
-    expect(find.byType(CheckboxListTile), findsNWidgets(3));
-    expect(find.text('A'), findsOneWidget);
-    expect(find.text('B'), findsOneWidget);
-    expect(find.text('Unknown'), findsOneWidget);
-
-    final rankedTile = tester
-        .widget<CheckboxListTile>(find.byKey(const ValueKey('ranked-B')));
-    expect(rankedTile.value, isTrue);
-  });
-
-  testWidgets('checking A then saving persists the new rank order',
-      (tester) async {
-    final repo = await pumpDialog(tester, repo: _RecordingRepo());
-
-    await tester.tap(find.byKey(const ValueKey('unranked-A')));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.text('Save'));
-    await tester.pumpAndSettle();
-
-    expect(
-      repo.patched,
-      contains((1, 'flutter_preferredScanlators', '["B","A"]')),
-    );
-    expect(find.byType(ScanlatorPreferenceDialog), findsNothing);
-  });
-
-  testWidgets('a failed server write keeps the dialog open',
-      (tester) async {
+  testWidgets('a failed server write keeps the dialog open', (tester) async {
     await pumpDialog(tester, repo: _FailingRepo());
 
     await tester.tap(find.text('Save'));

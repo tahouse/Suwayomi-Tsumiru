@@ -6,18 +6,16 @@
 
 import 'dart:ui';
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/legacy.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../utils/extensions/custom_extensions.dart';
+import '../../../../utils/theme/brand.dart';
 import '../../../settings/presentation/general/quick_search_toggle/quick_search_toggle_tile.dart';
 import '../unified_search/unified_search_screen.dart';
 
-/// Whether the quick-open overlay is showing. The keyboard shortcuts that
-/// open it live in the app-wide GlobalShortcutHost (which holds focus, unlike
-/// this deep-in-the-tree widget), so they toggle this provider rather than a
-/// local state.
+// GlobalShortcutHost owns focus and toggles this state from outside the overlay.
 final quickOpenVisibleProvider = StateProvider<bool>((Ref ref) => false);
 
 class SearchStackScreen extends ConsumerWidget {
@@ -35,17 +33,23 @@ class SearchStackScreen extends ConsumerWidget {
         ?child,
         if (visible)
           GestureDetector(
+            behavior: HitTestBehavior.opaque,
             onTap: hide,
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
-              child: Container(
-                constraints: const BoxConstraints.expand(),
-                decoration: BoxDecoration(
-                  color: context.theme.canvasColor.withValues(alpha: .1),
-                ),
-                child: UnifiedSearchScreen(afterClick: hide),
-              ),
-            ),
+            child: BrandColors.of(context).flat
+                ? Container(
+                    constraints: const BoxConstraints.expand(),
+                    child: UnifiedSearchScreen(afterClick: hide),
+                  )
+                : BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
+                    child: Container(
+                      constraints: const BoxConstraints.expand(),
+                      decoration: BoxDecoration(
+                        color: context.theme.canvasColor.withValues(alpha: .1),
+                      ),
+                      child: UnifiedSearchScreen(afterClick: hide),
+                    ),
+                  ),
           ),
       ],
     );

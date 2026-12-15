@@ -4,8 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../constants/db_keys.dart';
 import '../../../../../constants/enum.dart';
@@ -16,7 +17,10 @@ import '../../../../../widgets/organizer_heading.dart';
 import '../controller/library_controller.dart';
 
 class LibraryMangaDisplay extends ConsumerWidget {
-  const LibraryMangaDisplay({super.key});
+  const LibraryMangaDisplay({super.key, this.scrollable = true});
+
+  /// Disable scrolling when embedded in another scrollable.
+  final bool scrollable;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -28,22 +32,23 @@ class LibraryMangaDisplay extends ConsumerWidget {
         displayMode ?? DBKeys.libraryDisplayMode.initial as DisplayMode;
     final isGridMode = selectedMode.isGrid;
 
-    final currentCols = (isLandscape
+    final currentCols =
+        (isLandscape
             ? ref.watch(libraryLandscapeColumnsProvider)
             : ref.watch(libraryPortraitColumnsProvider)) ??
         0;
 
     final gridStyle =
         ref.watch(libraryGridStyleKeyProvider) ?? LibraryGridStyle.uniform;
-    final listScale = ref.watch(libraryListScaleProvider) ??
+    final listScale =
+        ref.watch(libraryListScaleProvider) ??
         DBKeys.listScale.initial as double;
 
     return ListView(
       shrinkWrap: true,
+      physics: scrollable ? null : const NeverScrollableScrollPhysics(),
       children: [
         OrganizerHeading(context.l10n.displayMode),
-        // A chip row for display mode, not a tall radio list — keeps
-        // the sheet compact.
         Padding(
           padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
           child: Wrap(
@@ -63,14 +68,16 @@ class LibraryMangaDisplay extends ConsumerWidget {
           ),
         ),
         if (isGridMode) ...[
-          OrganizerHeading(isLandscape
-              ? context.l10n.libraryColumnsLandscape
-              : context.l10n.libraryColumnsPortrait),
+          OrganizerHeading(
+            isLandscape
+                ? context.l10n.libraryColumnsLandscape
+                : context.l10n.libraryColumnsPortrait,
+          ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 24.0),
             child: Row(
               children: [
-                const Icon(Icons.grid_view_rounded, size: 20),
+                const Icon(FluentIcons.layout_column_three_24_regular, size: 20),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Slider(
@@ -81,11 +88,11 @@ class LibraryMangaDisplay extends ConsumerWidget {
                     label: currentCols == 0 ? 'Auto' : '$currentCols',
                     onChanged: (val) => isLandscape
                         ? ref
-                            .read(libraryLandscapeColumnsProvider.notifier)
-                            .update(val.round())
+                              .read(libraryLandscapeColumnsProvider.notifier)
+                              .update(val.round())
                         : ref
-                            .read(libraryPortraitColumnsProvider.notifier)
-                            .update(val.round()),
+                              .read(libraryPortraitColumnsProvider.notifier)
+                              .update(val.round()),
                   ),
                 ),
                 SizedBox(
@@ -125,7 +132,7 @@ class LibraryMangaDisplay extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(horizontal: 24.0),
             child: Row(
               children: [
-                const Icon(Icons.format_size_rounded, size: 20),
+                const Icon(FluentIcons.text_font_size_24_regular, size: 20),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Slider(
@@ -150,9 +157,7 @@ class LibraryMangaDisplay extends ConsumerWidget {
             ),
           ),
         ],
-        // Only modes that draw the title on the theme surface, where an
-        // uncapped title can push its own row taller. The compact grid is out:
-        // its title sits on the art, so growing it would swallow the cover.
+        // Uncapped titles require surface space; compact-grid titles would grow over the cover art.
         if (selectedMode == DisplayMode.comfortableGrid ||
             selectedMode == DisplayMode.list ||
             selectedMode == DisplayMode.descriptiveList)

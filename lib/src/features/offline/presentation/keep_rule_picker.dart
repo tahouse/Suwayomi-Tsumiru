@@ -4,8 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../graphql/__generated__/schema.graphql.dart';
 import '../../../utils/extensions/custom_extensions.dart';
@@ -13,19 +14,10 @@ import '../../../utils/motion/reduce_motion.dart';
 import '../../account/data/account_providers.dart';
 import '../data/offline_database.dart';
 
-/// Rolling-buffer sizes offered for the "keep next N unread" rule.
 const kOfflineBufferSizes = [5, 10, 25];
 
-/// Bottom sheet that lets the user choose an offline keep-rule (how much of a
-/// series to hold on the device). Returns the chosen rule + count + whether
-/// local files should also be deleted, or null if dismissed.
-///
-/// `remove: true` is only set for the "Remove from device" option — callers
-/// must also delete local chapters when this flag is set. All other options
-/// set `remove: false` and only adjust the keep-rule.
-///
-/// The keep options need the account's download permission; stopping a rule
-/// and freeing device space do not, so they stay available to every account.
+/// Null on dismissal; remove true requires deleting local chapters as well as changing the rule.
+/// Stopping rules and deleting files remain available without download permission.
 Future<({OfflineKeepRule rule, int count, bool remove})?> pickOfflineKeepRule(
   BuildContext context,
 ) {
@@ -33,9 +25,7 @@ Future<({OfflineKeepRule rule, int count, bool remove})?> pickOfflineKeepRule(
     context: context,
     sheetAnimationStyle: context.motionStyle,
     showDragHandle: true,
-    // Scroll-controlled and scrollable: a default sheet is capped at 9/16 of
-    // the space it is given, and the "Updating library" strip is a sibling of
-    // the page content, so it shrinks that space from under it.
+    // The library-update strip shrinks available height; avoid the default 9/16 sheet cap.
     isScrollControlled: true,
     builder: (sheetContext) => Consumer(
       builder: (context, sheetRef, _) {
@@ -54,7 +44,7 @@ Future<({OfflineKeepRule rule, int count, bool remove})?> pickOfflineKeepRule(
                   ),
                 for (final n in kOfflineBufferSizes)
                   ListTile(
-                    leading: const Icon(Icons.bookmark_add_outlined),
+                    leading: const Icon(FluentIcons.bookmark_add_24_regular),
                     title: Text(sheetContext.l10n.keepOfflineNextUnread(n)),
                     onTap: canDownload
                         ? () => Navigator.pop(sheetContext, (
@@ -65,7 +55,7 @@ Future<({OfflineKeepRule rule, int count, bool remove})?> pickOfflineKeepRule(
                         : null,
                   ),
                 ListTile(
-                  leading: const Icon(Icons.menu_book_outlined),
+                  leading: const Icon(FluentIcons.book_open_24_regular),
                   title: Text(sheetContext.l10n.keepOfflineAllUnread),
                   onTap: canDownload
                       ? () => Navigator.pop(sheetContext, (
@@ -76,7 +66,7 @@ Future<({OfflineKeepRule rule, int count, bool remove})?> pickOfflineKeepRule(
                       : null,
                 ),
                 ListTile(
-                  leading: const Icon(Icons.library_books_outlined),
+                  leading: const Icon(FluentIcons.library_24_regular),
                   title: Text(sheetContext.l10n.keepOfflineAll),
                   onTap: canDownload
                       ? () => Navigator.pop(sheetContext, (
@@ -88,7 +78,7 @@ Future<({OfflineKeepRule rule, int count, bool remove})?> pickOfflineKeepRule(
                 ),
                 const Divider(height: 1),
                 ListTile(
-                  leading: const Icon(Icons.bookmark_remove_outlined),
+                  leading: const Icon(FluentIcons.bookmark_off_24_regular),
                   title: Text(sheetContext.l10n.manageDownloadsStopKeep),
                   onTap: () => Navigator.pop(sheetContext, (
                     rule: OfflineKeepRule.off,
@@ -98,7 +88,7 @@ Future<({OfflineKeepRule rule, int count, bool remove})?> pickOfflineKeepRule(
                 ),
                 ListTile(
                   leading: Icon(
-                    Icons.delete_outline_rounded,
+                    FluentIcons.delete_24_regular,
                     color: sheetContext.theme.colorScheme.error,
                   ),
                   title: Text(

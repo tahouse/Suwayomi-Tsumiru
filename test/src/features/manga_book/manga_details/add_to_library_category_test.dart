@@ -4,10 +4,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphql/client.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:tsumiru/src/features/browse_center/domain/source/graphql/__generated__/fragment.graphql.dart';
+import 'package:tsumiru/src/features/browse_center/domain/source/source_model.dart';
+import 'package:tsumiru/src/features/browse_center/presentation/source_manga_list/controller/source_manga_controller.dart';
 import 'package:tsumiru/src/features/library/data/default_category.dart';
 import 'package:tsumiru/src/features/library/domain/category/category_model.dart';
 import 'package:tsumiru/src/features/library/domain/category/graphql/__generated__/fragment.graphql.dart';
@@ -23,12 +26,9 @@ import 'package:tsumiru/src/l10n/generated/app_localizations.dart';
 
 import '../reader/reader_test_fixtures.dart';
 
-CategoryDto _cat({
-  required int id,
-  required String name,
-  bool isDefault = false,
-}) => Fragment$CategoryDto(
-  defaultCategory: isDefault,
+CategoryDto _cat({required int id, required String name}) =>
+    Fragment$CategoryDto(
+  defaultCategory: false,
   id: id,
   includeInDownload: Enum$IncludeOrExclude.UNSET,
   includeInUpdate: Enum$IncludeOrExclude.UNSET,
@@ -75,7 +75,35 @@ class _FixedDefault extends LibraryDefaultCategory {
   int? build() => _value;
 }
 
-ProviderContainer _container(_RecordingRepo repo, int defaultCategory) {
+SourceDto _source(String id, {String? defaultCategoryMeta}) =>
+    Fragment$SourceDto(
+      displayName: 'Source $id',
+      homeUrl: '',
+      iconUrl: '',
+      id: id,
+      isConfigurable: false,
+      contentWarning: Enum$ContentWarning.SAFE,
+      lang: 'en',
+      name: 'Source $id',
+      supportsLatest: true,
+      meta: [
+        if (defaultCategoryMeta != null)
+          Fragment$SourceDto$meta(
+            key: kSourceDefaultCategoryMetaKey,
+            value: defaultCategoryMeta,
+          ),
+      ],
+      $extension: Fragment$SourceDto$extension(
+        pkgName: 'pkg.$id',
+        isObsolete: false,
+      ),
+    );
+
+ProviderContainer _container(
+  _RecordingRepo repo,
+  int defaultCategory, {
+  String? sourceDefaultMeta,
+}) {
   final c = ProviderContainer(
     overrides: [
       defaultCategoryIdProvider.overrideWith((ref) async => 0),
@@ -83,6 +111,10 @@ ProviderContainer _container(_RecordingRepo repo, int defaultCategory) {
       categoryControllerProvider.overrideWith(() => _FixedCategories()),
       libraryDefaultCategoryProvider.overrideWith(
         () => _FixedDefault(defaultCategory),
+      ),
+      sourceProvider('1').overrideWith(
+        (ref) async =>
+            _source('1', defaultCategoryMeta: sourceDefaultMeta),
       ),
       // Empty library: the duplicate gate finds no hits and the add proceeds.
       libraryMangaListProvider.overrideWith((ref) async => const <MangaDto>[]),
@@ -130,72 +162,62 @@ void main() {
     expect(repo.addedToCategory, contains((76, 1)));
   });
 
-  testWidgets('Default/uncategorized adds with no category and no prompt', (
+  testWidgets('source default overrides global default across modes', (
     tester,
   ) async {
-    final repo = _RecordingRepo();
-    final c = _container(repo, 0);
-    addTearDown(c.dispose);
-    await tester.pumpWidget(_harness(c, _manga(76)));
+    final specificRepo = _RecordingRepo();
+    final c1 = _container(specificRepo, 1, sourceDefaultMeta: '2:Pornhwa');
+    addTearDown(c1.dispose);
+    await tester.pumpWidget(_harness(c1, _manga(10)));
     await tester.tap(find.text('add'));
     await tester.pumpAndSettle();
-
     expect(find.text('Set categories'), findsNothing);
-    expect(repo.addedToLibrary, contains(76));
-    expect(repo.addedToCategory, isEmpty);
-  });
+    expect(specificRepo.addedToLibrary, [10]);
+    expect(specificRepo.addedToCategory, [(10, 2)]);
 
-  testWidgets('Always ask pops the picker; OK adds and assigns the picks', (
-    tester,
-  ) async {
-    final repo = _RecordingRepo();
-    final c = _container(repo, -1);
-    addTearDown(c.dispose);
-    await tester.pumpWidget(_harness(c, _manga(76)));
+    final defaultRepo = _RecordingRepo();
+    final c2 = _container(defaultRepo, 1, sourceDefaultMeta: '0');
+    addTearDown(c2.dispose);
+    await tester.pumpWidget(_harness(c2, _manga(11)));
     await tester.tap(find.text('add'));
     await tester.pumpAndSettle();
+    expect(find.text('Set categories'), findsNothing);
+    expect(defaultRepo.addedToLibrary, [11]);
+    expect(defaultRepo.addedToCategory, isEmpty);
 
+    final askRepo = _RecordingRepo();
+    final c3 = _container(askRepo, 1, sourceDefaultMeta: '-1');
+    addTearDown(c3.dispose);
+    await tester.pumpWidget(_harness(c3, _manga(12)));
+    await tester.tap(find.text('add'));
+    await tester.pumpAndSettle();
     expect(find.text('Set categories'), findsOneWidget);
-    // Only user categories are offered (Default/id 0 is excluded).
-    expect(find.text('Default'), findsNothing);
-    await tester.tap(find.text('Pornhwa'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('OK'));
-    await tester.pumpAndSettle();
-
-    expect(repo.addedToLibrary, contains(76));
-    expect(repo.addedToCategory, contains((76, 2)));
-    expect(repo.addedToCategory, isNot(contains((76, 1))));
-  });
-
-  testWidgets('a pref pointing at a deleted category prompts, not silent add', (
-    tester,
-  ) async {
-    // 9 is not among the fixed categories (0/1/2) — a category the user chose
-    // as default and later deleted. Must fall through to the picker (matching
-    // the settings label) rather than silently adding uncategorized.
-    final repo = _RecordingRepo();
-    final c = _container(repo, 9);
-    addTearDown(c.dispose);
-    await tester.pumpWidget(_harness(c, _manga(76)));
-    await tester.tap(find.text('add'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('Set categories'), findsOneWidget);
-    expect(repo.addedToLibrary, isEmpty); // nothing added until the user picks
-  });
-
-  testWidgets('Always ask + Cancel adds nothing', (tester) async {
-    final repo = _RecordingRepo();
-    final c = _container(repo, -1);
-    addTearDown(c.dispose);
-    await tester.pumpWidget(_harness(c, _manga(76)));
-    await tester.tap(find.text('add'));
-    await tester.pumpAndSettle();
+    expect(askRepo.addedToLibrary, isEmpty);
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
+  });
 
-    expect(repo.addedToLibrary, isEmpty);
-    expect(repo.addedToCategory, isEmpty);
+  testWidgets('restored source default heals by unique name and avoids misfiling', (
+    tester,
+  ) async {
+    final healedRepo = _RecordingRepo();
+    final c1 = _container(healedRepo, 0, sourceDefaultMeta: '99:Pornhwa');
+    addTearDown(c1.dispose);
+    await tester.pumpWidget(_harness(c1, _manga(20)));
+    await tester.tap(find.text('add'));
+    await tester.pumpAndSettle();
+    expect(find.text('Set categories'), findsNothing);
+    expect(healedRepo.addedToCategory, [(20, 2)]);
+
+    final mismatchRepo = _RecordingRepo();
+    final c2 = _container(mismatchRepo, 0, sourceDefaultMeta: '1:DeletedCat');
+    addTearDown(c2.dispose);
+    await tester.pumpWidget(_harness(c2, _manga(21)));
+    await tester.tap(find.text('add'));
+    await tester.pumpAndSettle();
+    expect(find.text('Set categories'), findsOneWidget);
+    expect(mismatchRepo.addedToLibrary, isEmpty);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
   });
 }

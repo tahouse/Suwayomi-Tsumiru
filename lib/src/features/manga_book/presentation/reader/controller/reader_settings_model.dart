@@ -9,6 +9,10 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../../../constants/db_keys.dart';
 import '../../../../../constants/enum.dart';
+import '../../../../../utils/misc/app_utils.dart';
+import '../../../../../utils/misc/toast/toast.dart';
+import '../../../../../utils/webui_meta/webui_meta_codec.dart';
+import '../../../../../utils/webui_meta/webui_settings.dart';
 import '../../../../settings/presentation/reader/widgets/reader_filter_prefs/reader_filter_prefs.dart';
 import '../../../../settings/presentation/reader/widgets/reader_general_prefs/reader_general_prefs.dart';
 import '../../../../settings/presentation/reader/widgets/reader_invert_tap_tile/reader_invert_tap_tile.dart';
@@ -29,10 +33,8 @@ import 'reader_setting.dart';
 part 'reader_settings_model.freezed.dart';
 part 'reader_settings_model.g.dart';
 
-/// Descriptor table mirroring exactly how each option persists today.
 abstract final class ReaderSettings {
-  /// Meta ?? sentinel: the app-wide default mode is dereferenced later by the
-  /// engine — folding it in here would make "Default" unrepresentable.
+  /// Keep the Default sentinel here; the engine resolves the app-wide mode later.
   static const mode = ReaderSetting<ReaderMode>(
     scope: ReaderSettingScope.perSeries,
     perSeriesKey: MangaMetaKeys.readerMode,
@@ -66,8 +68,7 @@ abstract final class ReaderSettings {
     fallback: ReaderOrientation.defaultRotation,
   );
 
-  /// 4-value successor of invertTap. Global side is the compat provider:
-  /// new key ?? legacy bool (true→both). Writes only ever hit the new key.
+  /// Reads the new key, then the legacy boolean (true means both); writes only the new key.
   static final tapInvert = ReaderSetting<TapInvert>(
     scope: ReaderSettingScope.perSeries,
     perSeriesKey: MangaMetaKeys.readerTapInvert,
@@ -75,9 +76,7 @@ abstract final class ReaderSettings {
     fallback: TapInvert.none,
   );
 
-  // Migration source only. No reader reads these three any more — each viewer
-  // has its own below. They survive so an upgrade can seed the new keys; wire
-  // a new switch to the paged*/longStrip* pair, never to these.
+  // Migration-only keys; new zoom controls must use the paged/long-strip keys.
   static final pinchToZoom = ReaderSetting<bool>(
     scope: ReaderSettingScope.global,
     global: pinchToZoomProvider,
@@ -102,7 +101,6 @@ abstract final class ReaderSettings {
     fallback: DBKeys.disableZoomIn.initial as bool,
   );
 
-  // Per-viewer zoom toggles: paged and long strip each own their value.
   static final pagedPinchToZoom = ReaderSetting<bool>(
     scope: ReaderSettingScope.global,
     global: pagedPinchToZoomProvider,
@@ -139,7 +137,6 @@ abstract final class ReaderSettings {
     fallback: DBKeys.longStripDisableZoomOut.initial as bool,
   );
 
-  // Paged parity prefs — all global.
   static final imageScaleType = ReaderSetting<ImageScaleType>(
     scope: ReaderSettingScope.global,
     global: imageScaleTypeKeyProvider,
@@ -182,6 +179,20 @@ abstract final class ReaderSettings {
     fallback: DBKeys.invertDoublePages.initial as bool,
   );
 
+  static final offsetDoublePages = ReaderSetting<bool>(
+    scope: ReaderSettingScope.perSeries,
+    perSeriesKey: MangaMetaKeys.offsetDoublePages,
+    global: offsetDoublePagesProvider,
+    fallback: DBKeys.offsetDoublePages.initial as bool,
+  );
+
+  static final pageGap = ReaderSetting<int>(
+    scope: ReaderSettingScope.perSeries,
+    perSeriesKey: MangaMetaKeys.pageGap,
+    global: pageGapProvider,
+    fallback: 16,
+  );
+
   static final cropBorders = ReaderSetting<bool>(
     scope: ReaderSettingScope.global,
     global: cropBordersProvider,
@@ -200,8 +211,6 @@ abstract final class ReaderSettings {
     fallback: DBKeys.animatePageTransitions.initial as bool,
   );
 
-  // Wide-page handling (paged). Rotate is live; split + spread persist-only
-  // until the engine can remap the page list.
   static final dualPageSplitPaged = ReaderSetting<bool>(
     scope: ReaderSettingScope.global,
     global: dualPageSplitPagedProvider,
@@ -232,7 +241,6 @@ abstract final class ReaderSettings {
     fallback: DBKeys.trueDualPageSpread.initial as bool,
   );
 
-  // Long-strip parity prefs (all global).
   static final webtoonScaleType = ReaderSetting<WebtoonScaleType>(
     scope: ReaderSettingScope.global,
     global: webtoonScaleTypeKeyProvider,
@@ -263,12 +271,6 @@ abstract final class ReaderSettings {
     fallback: DBKeys.cropBordersWebtoon.initial as bool,
   );
 
-  static final cropBordersGaps = ReaderSetting<bool>(
-    scope: ReaderSettingScope.global,
-    global: cropBordersGapsProvider,
-    fallback: DBKeys.cropBordersGaps.initial as bool,
-  );
-
   static final smoothAutoScroll = ReaderSetting<bool>(
     scope: ReaderSettingScope.global,
     global: smoothAutoScrollProvider,
@@ -293,19 +295,6 @@ abstract final class ReaderSettings {
     fallback: DBKeys.autoAdvanceIntervalSeconds.initial as int,
   );
 
-  static final dualPageSplitWebtoon = ReaderSetting<bool>(
-    scope: ReaderSettingScope.global,
-    global: dualPageSplitWebtoonProvider,
-    fallback: DBKeys.dualPageSplitWebtoon.initial as bool,
-  );
-
-  static final dualPageInvertWebtoon = ReaderSetting<bool>(
-    scope: ReaderSettingScope.global,
-    global: dualPageInvertWebtoonProvider,
-    fallback: DBKeys.dualPageInvertWebtoon.initial as bool,
-  );
-
-  // General-tab prefs — all global.
   static final backgroundColor = ReaderSetting<ReaderBackgroundColor>(
     scope: ReaderSettingScope.global,
     global: readerBackgroundColorKeyProvider,
@@ -372,7 +361,6 @@ abstract final class ReaderSettings {
     fallback: DBKeys.flashColor.initial as FlashColor,
   );
 
-  // Custom-filter tab prefs — all global.
   static final customBrightness = ReaderSetting<bool>(
     scope: ReaderSettingScope.global,
     global: customBrightnessProvider,
@@ -442,6 +430,8 @@ abstract class ReaderSettingsState with _$ReaderSettingsState {
     required bool landscapeZoom,
     required bool navigateToPan,
     required bool invertDoublePages,
+    required bool offsetDoublePages,
+    required int pageGap,
     required bool cropBorders,
     required bool smallerTapZones,
     required bool animatePageTransitions,
@@ -455,13 +445,10 @@ abstract class ReaderSettingsState with _$ReaderSettingsState {
     required int longStripWidthLimitPercent,
     required int longStripWidthLimitPx,
     required bool cropBordersWebtoon,
-    required bool cropBordersGaps,
     required bool smoothAutoScroll,
     required ReaderScrollAmount readerScrollAmount,
     required int autoScrollIntervalSeconds,
     required int autoAdvanceIntervalSeconds,
-    required bool dualPageSplitWebtoon,
-    required bool dualPageInvertWebtoon,
     required ReaderBackgroundColor backgroundColor,
     required bool showPageNumber,
     required bool landscapeVerticalSeekbar,
@@ -483,12 +470,10 @@ abstract class ReaderSettingsState with _$ReaderSettingsState {
   }) = _ReaderSettingsState;
 }
 
-/// Effective reader settings for one manga, seeded `perSeries ?? global` from
-/// the existing providers/meta — the state home for the settings sheet.
+/// Resolves per-series overrides over global settings for the settings sheet.
 @riverpod
 class ReaderSettingsModel extends _$ReaderSettingsModel {
-  // Captured at build: setters write via these, since the model's own ref is
-  // outdated (assert-crash) between a global write and the rebuild it triggers.
+  // Capture notifiers before global writes rebuild this model and invalidate its ref.
   late PinchToZoom _pinchToZoom;
   late DoubleTapToZoom _doubleTapToZoom;
   late DisableZoomOut _disableZoomOut;
@@ -519,13 +504,10 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
   late LongStripWidthLimitPercent _longStripWidthLimitPercent;
   late LongStripWidthLimitPx _longStripWidthLimitPx;
   late CropBordersWebtoon _cropBordersWebtoon;
-  late CropBordersGaps _cropBordersGaps;
   late SmoothAutoScroll _smoothAutoScroll;
   late ReaderScrollAmountKey _readerScrollAmount;
   late AutoScrollIntervalSeconds _autoScrollIntervalSeconds;
   late AutoAdvanceIntervalSeconds _autoAdvanceIntervalSeconds;
-  late DualPageSplitWebtoon _dualPageSplitWebtoon;
-  late DualPageInvertWebtoon _dualPageInvertWebtoon;
   late ReaderBackgroundColorKey _backgroundColor;
   late ShowPageNumber _showPageNumber;
   late LandscapeVerticalSeekbar _landscapeVerticalSeekbar;
@@ -550,6 +532,8 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
   late ReaderOrientationKey _readerOrientationKey;
   late ReaderTapInvertKey _readerTapInvertKey;
   late ReaderPaddingKey _readerPaddingKey;
+  late WebUiSettings _webUiSettings;
+  late Toast? _toast;
 
   @override
   ReaderSettingsState build(int mangaId) {
@@ -587,15 +571,12 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
         ref.read(longStripWidthLimitPercentProvider.notifier);
     _longStripWidthLimitPx = ref.read(longStripWidthLimitPxProvider.notifier);
     _cropBordersWebtoon = ref.read(cropBordersWebtoonProvider.notifier);
-    _cropBordersGaps = ref.read(cropBordersGapsProvider.notifier);
     _smoothAutoScroll = ref.read(smoothAutoScrollProvider.notifier);
     _readerScrollAmount = ref.read(readerScrollAmountKeyProvider.notifier);
     _autoScrollIntervalSeconds =
         ref.read(autoScrollIntervalSecondsProvider.notifier);
     _autoAdvanceIntervalSeconds =
         ref.read(autoAdvanceIntervalSecondsProvider.notifier);
-    _dualPageSplitWebtoon = ref.read(dualPageSplitWebtoonProvider.notifier);
-    _dualPageInvertWebtoon = ref.read(dualPageInvertWebtoonProvider.notifier);
     _backgroundColor = ref.read(readerBackgroundColorKeyProvider.notifier);
     _showPageNumber = ref.read(showPageNumberProvider.notifier);
     _landscapeVerticalSeekbar =
@@ -621,6 +602,8 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
     _readerOrientationKey = ref.read(readerOrientationKeyProvider.notifier);
     _readerTapInvertKey = ref.read(readerTapInvertKeyProvider.notifier);
     _readerPaddingKey = ref.read(readerPaddingKeyProvider.notifier);
+    _webUiSettings = ref.read(webUiSettingsProvider.notifier);
+    _toast = ref.read(toastProvider);
     final meta =
         ref.watch(mangaWithIdProvider(mangaId: mangaId)).value?.metaData;
     return ReaderSettingsState(
@@ -658,6 +641,15 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
       navigateToPan: ReaderSettings.navigateToPan.resolveWith(ref, null),
       invertDoublePages:
           ReaderSettings.invertDoublePages.resolveWith(ref, null),
+      offsetDoublePages:
+          ReaderSettings.offsetDoublePages.resolveWith(
+            ref,
+            meta?.offsetDoublePages,
+          ),
+      pageGap: ReaderSettings.pageGap.resolveWith(
+        ref,
+        meta?.pageGap?.clamp(0, 20),
+      ),
       cropBorders: ReaderSettings.cropBorders.resolveWith(ref, null),
       smallerTapZones: ReaderSettings.smallerTapZones.resolveWith(ref, null),
       animatePageTransitions:
@@ -679,7 +671,6 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
           ReaderSettings.longStripWidthLimitPx.resolveWith(ref, null),
       cropBordersWebtoon:
           ReaderSettings.cropBordersWebtoon.resolveWith(ref, null),
-      cropBordersGaps: ReaderSettings.cropBordersGaps.resolveWith(ref, null),
       smoothAutoScroll: ReaderSettings.smoothAutoScroll.resolveWith(ref, null),
       readerScrollAmount:
           ReaderSettings.readerScrollAmount.resolveWith(ref, null),
@@ -687,10 +678,6 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
           ReaderSettings.autoScrollIntervalSeconds.resolveWith(ref, null),
       autoAdvanceIntervalSeconds:
           ReaderSettings.autoAdvanceIntervalSeconds.resolveWith(ref, null),
-      dualPageSplitWebtoon:
-          ReaderSettings.dualPageSplitWebtoon.resolveWith(ref, null),
-      dualPageInvertWebtoon:
-          ReaderSettings.dualPageInvertWebtoon.resolveWith(ref, null),
       backgroundColor: ReaderSettings.backgroundColor.resolveWith(ref, null),
       showPageNumber: ReaderSettings.showPageNumber.resolveWith(ref, null),
       landscapeVerticalSeekbar:
@@ -719,7 +706,6 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
     );
   }
 
-  // Zoom toggles are global: write the app-wide provider, never manga meta.
   void setPinchToZoom(bool value) => _pinchToZoom.update(value);
 
   void setDoubleTapToZoom(bool value) => _doubleTapToZoom.update(value);
@@ -745,7 +731,6 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
   void setLongStripDisableZoomOut(bool value) =>
       _longStripDisableZoomOut.update(value);
 
-  // Parity prefs are global too.
   void setImageScaleType(ImageScaleType value) => _imageScaleType.update(value);
 
   void setZoomStart(ZoomStart value) => _zoomStart.update(value);
@@ -760,6 +745,22 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
   void setNavigateToPan(bool value) => _navigateToPan.update(value);
 
   void setInvertDoublePages(bool value) => _invertDoublePages.update(value);
+
+  Future<void> setOffsetDoublePages(bool value) =>
+      _patchMeta(MangaMetaKeys.offsetDoublePages, value.toString());
+
+  Future<void> setPageGap(int value, {bool perSeries = true}) =>
+      perSeries
+          ? _patchMeta(MangaMetaKeys.pageGap, value.clamp(0, 20).toString())
+          : _clearMetaThenWriteGlobal(
+              MangaMetaKeys.pageGap,
+              () => _writePageGapGlobal(value.clamp(0, 20)),
+            );
+
+  Future<void> _writePageGapGlobal(int value) => AppUtils.guard(
+        () => _webUiSettings.write('pageGap', encodeWebUiInt(value)),
+        _toast,
+      );
 
   void setCropBorders(bool value) => _cropBorders.update(value);
 
@@ -782,8 +783,6 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
 
   void setCropBordersWebtoon(bool value) => _cropBordersWebtoon.update(value);
 
-  void setCropBordersGaps(bool value) => _cropBordersGaps.update(value);
-
   void setSmoothAutoScroll(bool value) => _smoothAutoScroll.update(value);
 
   void setReaderScrollAmount(ReaderScrollAmount value) =>
@@ -805,13 +804,6 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
 
   void setTrueDualPageSpread(bool value) => _trueDualPageSpread.update(value);
 
-  void setDualPageSplitWebtoon(bool value) =>
-      _dualPageSplitWebtoon.update(value);
-
-  void setDualPageInvertWebtoon(bool value) =>
-      _dualPageInvertWebtoon.update(value);
-
-  // General-tab prefs are global too.
   void setBackgroundColor(ReaderBackgroundColor value) =>
       _backgroundColor.update(value);
 
@@ -837,7 +829,6 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
 
   void setFlashColor(FlashColor value) => _flashColor.update(value);
 
-  // Custom-filter tab prefs are global too.
   void setCustomBrightness(bool value) => _customBrightness.update(value);
 
   void setCustomBrightnessValue(int value) =>
@@ -854,13 +845,11 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
 
   void setInvertedColors(bool value) => _invertedColors.update(value);
 
-  // Per-series-capable setters. perSeries=false is the "For this series" OFF
-  // path (§2.6): set the app-wide default and drop this series' override.
+  // With perSeries=false, remove the override and update the app-wide default.
 
   Future<void> setReaderMode(ReaderMode mode, {bool perSeries = true}) {
     if (perSeries) return _patchMeta(MangaMetaKeys.readerMode, mode.name);
-    // "Default" is only meaningful per-series; globally it just means "no
-    // override", so the global key is left alone.
+    // Default only has meaning per-series; leave the global key unchanged.
     return _clearMetaThenWriteGlobal(
       MangaMetaKeys.readerMode,
       mode == ReaderMode.defaultReader
@@ -869,10 +858,7 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
     );
   }
 
-  /// The sheet only ever writes per-series. The global branch still targets the
-  /// pre-split key, which no reader consults — wire any future "apply to all"
-  /// control to the paged/long-strip keys instead, or it will silently do
-  /// nothing.
+  /// The global branch targets an unused legacy key; global controls must use paged/long-strip keys.
   Future<void> setNavigationLayout(
     ReaderNavigationLayout layout, {
     bool perSeries = true,
@@ -903,8 +889,7 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
               () => _readerOrientationKey.update(orientation),
             );
 
-  /// Writes the NEW 4-value key only; the legacy invertTap bool is never
-  /// destructively rewritten (compat read stays valid for a downgrade).
+  /// Write only the new tap-invert key so legacy reads remain valid after downgrade.
   Future<void> setTapInvert(TapInvert value, {bool perSeries = true}) =>
       perSeries
           ? _patchMeta(MangaMetaKeys.readerTapInvert, value.name)
@@ -913,11 +898,8 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
               () => _readerTapInvertKey.update(value),
             );
 
-  /// Per-series write, mirroring the old drawer: patchMangaMeta then
-  /// invalidate mangaWithIdProvider so every watcher re-reads fresh meta.
   Future<void> _patchMeta(MangaMetaKeys key, dynamic value) async {
-    // Hold this autoDispose family open across the round-trip so a sheet
-    // dismissed mid-write can't tear down ref before the invalidate.
+    // Hold the provider across writes so dismissing the sheet cannot dispose ref before invalidation.
     final link = ref.keepAlive();
     try {
       await AsyncValue.guard(
@@ -933,8 +915,7 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
     }
   }
 
-  /// Meta delete runs first while ref is still valid; the global write comes
-  /// last since it rebuilds this model (captured notifier, no ref use after).
+  /// Delete meta before the global write rebuilds this model; do not use ref afterwards.
   Future<void> _clearMetaThenWriteGlobal(
     MangaMetaKeys key,
     void Function()? writeGlobal,
@@ -955,5 +936,4 @@ class ReaderSettingsModel extends _$ReaderSettingsModel {
   }
 }
 
-/// Plan-named alias for the resolved-settings family.
 final readerEffectiveSettingsProvider = readerSettingsModelProvider;

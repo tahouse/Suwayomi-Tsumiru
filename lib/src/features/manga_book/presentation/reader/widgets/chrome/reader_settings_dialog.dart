@@ -4,12 +4,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
-import 'package:flutter_hooks/flutter_hooks.dart';
+import 'package:flutter_hooks/flutter_hooks.dart' hide useTabController;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_hooks/material_hooks.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../../../../utils/extensions/custom_extensions.dart';
+import '../../../../../../utils/motion/reduce_motion.dart';
+import '../../../../../../utils/theme/brand.dart';
+import '../../../../../../widgets/touch_tab_pager.dart';
 import '../../controller/reader_preview_channel.dart';
 import '../../controller/reader_settings_model.dart';
 import 'tabs/custom_filter_tab.dart';
@@ -35,20 +39,22 @@ class ReaderSettingsPreview extends _$ReaderSettingsPreview {
   void onTabChanged(int index) => state = index == 2 ? _pageVisible : _shown;
 }
 
-/// C2: the modal barrier stays a REAL gesture-blocking barrier on every tab;
-/// only its color is remapped, so drags can never leak to the viewer below.
+/// Keep the modal barrier blocking gestures even when its colour is transparent.
 class _ReaderSettingsSheetRoute<T> extends ModalBottomSheetRoute<T> {
   _ReaderSettingsSheetRoute({
     required super.builder,
     super.capturedThemes,
     super.barrierLabel,
-  }) : super(
+    super.sheetAnimationStyle,
+    Color initialBarrierColor = Colors.black54,
+  }) : _barrierColor = initialBarrierColor,
+       super(
           isScrollControlled: true,
           useSafeArea: true,
           backgroundColor: Colors.transparent,
         );
 
-  Color _barrierColor = Colors.black54;
+  Color _barrierColor;
 
   @override
   Color get barrierColor => _barrierColor;
@@ -56,12 +62,11 @@ class _ReaderSettingsSheetRoute<T> extends ModalBottomSheetRoute<T> {
   set barrierColor(Color value) {
     if (value == _barrierColor) return;
     _barrierColor = value;
-    changedInternalState();
+    if (isActive) changedInternalState();
   }
 }
 
-/// Opens the reader settings sheet and owns its full dismissal contract (C3):
-/// one idempotent restore runs on every dismiss path via [Future.whenComplete].
+/// Restore preview state once on every dismiss path through Future.whenComplete.
 Future<void> showReaderSettingsSheet({
   required BuildContext context,
   required WidgetRef ref,
@@ -70,10 +75,13 @@ Future<void> showReaderSettingsSheet({
   required ValueNotifier<double> readerPadding,
 }) {
   final navigator = Navigator.of(context);
+  final flat = BrandColors.of(context).flat;
   final route = _ReaderSettingsSheetRoute<void>(
     barrierLabel: MaterialLocalizations.of(context).scrimLabel,
     capturedThemes:
         InheritedTheme.capture(from: context, to: navigator.context),
+    sheetAnimationStyle: context.motionStyle,
+    initialBarrierColor: flat ? Colors.transparent : Colors.black54,
     builder: (_) => ReaderSettingsDialog(
       mangaId: mangaId,
       readerPadding: readerPadding,
@@ -84,7 +92,7 @@ Future<void> showReaderSettingsSheet({
   final subscription = ref.listenManual(
     readerSettingsPreviewProvider,
     (_, next) {
-      route.barrierColor = next.scrim;
+      route.barrierColor = flat ? Colors.transparent : next.scrim;
       visibility.value = next.chromeHidden ? false : wasVisible;
     },
   );
@@ -94,15 +102,14 @@ Future<void> showReaderSettingsSheet({
     if (dismissed) return;
     dismissed = true;
     subscription.close();
-    // Clear the app-global preview drafts first, even if disposed, so they
-    // don't bleed into the next reader's sliders.
+    // Clear global drafts even after disposal so the next reader cannot inherit them.
     final brightnessDraft = readerBrightnessPreview.value;
     final colorDraft = readerColorFilterPreview.value;
     readerBrightnessPreview.value = null;
     readerColorFilterPreview.value = null;
     // Reader gone (e.g. volume-key chapter change) → ref is dead.
     if (!context.mounted) return;
-    // Flush any live slider draft the dismissal interrupted mid-drag (§2.4).
+    // Commit any slider draft interrupted by sheet dismissal.
     final model = ref.read(readerSettingsModelProvider(mangaId).notifier);
     if (brightnessDraft != null) model.setCustomBrightnessValue(brightnessDraft);
     if (colorDraft != null) model.setColorFilterValue(colorDraft);
@@ -113,7 +120,6 @@ Future<void> showReaderSettingsSheet({
   return navigator.push(route).whenComplete(dismiss);
 }
 
-/// 3-tab live-preview settings sheet replacing the reader's old side drawer.
 class ReaderSettingsDialog extends HookConsumerWidget {
   const ReaderSettingsDialog({
     super.key,
@@ -123,8 +129,7 @@ class ReaderSettingsDialog extends HookConsumerWidget {
 
   final int mangaId;
 
-  /// The wrapper's live padding notifier — shared so slider drags
-  /// keep updating the open reader immediately, exactly like the old drawer.
+  /// Share the live padding notifier so slider changes update the open reader.
   final ValueNotifier<double> readerPadding;
 
   @override
@@ -143,14 +148,15 @@ class ReaderSettingsDialog extends HookConsumerWidget {
       initialChildSize: 0.7,
       minChildSize: 0.4,
       maxChildSize: 0.95,
-      // I7: the sheet's scroll controller is deliberately attached to NOTHING —
-      // sharing it across the tabs is a hard "attached to multiple scroll
-      // views" crash. Each tab owns its own scroll view (primary: false).
+      // Do not attach the sheet controller to multiple tabs; each tab owns its scroll view.
       builder: (context, _) => Material(
         color: context.theme.colorScheme.surface,
         clipBehavior: Clip.antiAlias,
-        shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        shape: RoundedRectangleBorder(
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+          side: BrandColors.of(context).flat
+              ? BorderSide(color: context.theme.colorScheme.outline)
+              : BorderSide.none,
         ),
         child: Column(
           children: [
@@ -173,7 +179,7 @@ class ReaderSettingsDialog extends HookConsumerWidget {
               ],
             ),
             Expanded(
-              child: TabBarView(
+              child: TouchTabPager(
                 controller: tabController,
                 children: [
                   ReadingModeTab(

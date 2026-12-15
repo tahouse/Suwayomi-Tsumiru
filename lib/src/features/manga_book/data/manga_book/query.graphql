@@ -3,14 +3,14 @@
 
 
 
-query GetManga($id: Int!, $withFirstUnread: Boolean = true) {
+query GetManga($id: Int!, $withFirstUnread: Boolean = true, $withLibraryFields: Boolean!) {
   manga(id: $id) {
     ...MangaDto
     __typename
   }
 }
 
-mutation UpdateManga($input: UpdateMangaInput!, $withFirstUnread: Boolean = true) {
+mutation UpdateManga($input: UpdateMangaInput!, $withFirstUnread: Boolean = true, $withLibraryFields: Boolean!) {
   updateManga(input: $input) {
     manga {
         ...MangaDto
@@ -105,8 +105,20 @@ mutation SetMangaMeta($input: SetMangaMetaInput!) {
   }
 }
 
+mutation SetChapterMeta($input: SetChapterMetaInput!) {
+  setChapterMeta(input: $input) {
+    __typename
+  }
+}
+
 mutation DeleteMangaMeta($input: DeleteMangaMetaInput!) {
   deleteMangaMeta(input: $input) {
+    __typename
+  }
+}
+
+mutation DeleteMangaMetas($input: DeleteMangaMetasInput!) {
+  deleteMangaMetas(input: $input) {
     __typename
   }
 }

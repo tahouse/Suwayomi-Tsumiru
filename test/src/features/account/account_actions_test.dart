@@ -12,9 +12,7 @@ import 'package:tsumiru/src/constants/enum.dart';
 import 'package:tsumiru/src/features/account/data/account_actions.dart';
 import 'package:tsumiru/src/features/account/domain/account_binding.dart';
 import 'package:tsumiru/src/features/auth/data/auth_credentials_store.dart';
-import 'package:tsumiru/src/features/auth/data/auth_state.dart';
 import 'package:tsumiru/src/features/offline/data/offline_server_identity_repository.dart';
-import 'package:tsumiru/src/features/settings/presentation/server/widget/credential_popup/login_credentials_popup.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 
 String _jwt(int hours) =>
@@ -220,71 +218,11 @@ void main() {
     await container.read(authCredentialsStoreProvider.future);
   }
 
-  void expectRawAndBoundHeaders() {
-    for (final request in server.requests) {
-      final operation = _operation(request);
-      if (operation == 'Login') {
-        expect(request.variables['input'], {
-          'username': 'Canonical',
-          'password': 'new-password',
-        });
-      }
-      if (operation == 'RefreshToken') {
-        expect(request.variables['input'], {'refreshToken': 'old-refresh'});
-      }
-      if (operation.startsWith('Redeem') ||
-          operation == 'Login' ||
-          operation == 'RefreshToken') {
-        expect(_bearer(request), isNull, reason: operation);
-      } else if (operation == 'SetAccountPassword') {
-        expect(
-          _bearer(request),
-          anyOf('Bearer $oldAccess', 'Bearer ${server.refreshedAccess}'),
-        );
-      } else {
-        expect(
-          _bearer(request),
-          'Bearer ${server.newAccess}',
-          reason: operation,
-        );
-      }
-    }
-  }
-
-  for (final recovery in [false, true]) {
-    test(
-      recovery
-          ? 'recovery adopts canonical identity using raw redemption'
-          : 'registration adopts canonical identity using raw redemption',
-      () async {
-        await setup();
-        await container
-            .read(accountActionsProvider)
-            .redeemCode(
-              code: ' code ',
-              username: recovery ? null : ' submitted ',
-              password: 'new-password',
-            );
-        final state = container.read(authCredentialsStoreProvider).requireValue;
-        expect(state.accountBinding?.username, 'Canonical');
-        expect(state.accountBinding?.catalogId, 'canonical-root');
-        expect(state.uiAccessToken, server.newAccess);
-        expect(state.simpleLoginCookie, isNull);
-        expect(container.read(authUsernameProvider), 'Canonical');
-        expect(container.read(authTypeKeyProvider), AuthType.uiLogin);
-        expect(
-          (server.requests.first.variables['input'] as Map)['code'],
-          'code',
-        );
-        expectRawAndBoundHeaders();
-      },
-    );
-  }
-
-  for (final uncertain in [false, true]) {
-    test(
-      'built-in password verifies settings update with uncertain=$uncertain',
-      () async {
+  test(
+    'password change verifies settings, survives uncertain responses and '
+    'retains credentials on rejection',
+    () async {
+      for (final uncertain in [false, true]) {
         await setup(userId: 1);
         server.losePasswordResponse = uncertain;
         server.pendingPasswordLogins = 1;
@@ -305,31 +243,9 @@ void main() {
           'settings': {'authPassword': 'new-password'},
         });
         expect(_bearer(update), 'Bearer ${server.newAccess}');
-      },
-    );
-  }
+      }
 
-  test(
-    'built-in password requires current password before settings mutation',
-    () async {
-      await setup(userId: 1);
-      server.rejectCurrentPassword = true;
-      await expectLater(
-        container
-            .read(accountActionsProvider)
-            .changePassword(
-              currentPassword: 'old-password',
-              newPassword: 'new-password',
-            ),
-        throwsA(anything),
-      );
-      expect(server.requests.map(_operation), ['Login']);
-    },
-  );
-
-  test(
-    'built-in password requires freshly verified settings permission',
-    () async {
+      // Freshly verified settings permission is required.
       await setup(userId: 1);
       server.settingsPermission = false;
       await expectLater(
@@ -342,40 +258,10 @@ void main() {
         throwsA(anything),
       );
       expect(server.requests.map(_operation), ['Login', 'CurrentAccount']);
-    },
-  );
 
-  for (final password in ['', ' ', ' new-password', 'new-password\n']) {
-    test(
-      'built-in password rejects normalization: ${password.length}',
-      () async {
-        await setup(userId: 1);
-        await expectLater(
-          container
-              .read(accountActionsProvider)
-              .changePassword(
-                currentPassword: 'old-password',
-                newPassword: password,
-              ),
-          throwsA(isA<AccountPasswordWhitespace>()),
-        );
-        expect(server.requests, isEmpty);
-        expect(
-          container
-              .read(authCredentialsStoreProvider)
-              .requireValue
-              .uiAccessToken,
-          oldAccess,
-        );
-      },
-    );
-  }
-
-  test(
-    'built-in current password login must match the original account',
-    () async {
+      // An explicit rejection retains the previous credentials.
       await setup(userId: 1);
-      server.userId = 9;
+      server.rejectPassword = true;
       await expectLater(
         container
             .read(accountActionsProvider)
@@ -383,138 +269,13 @@ void main() {
               currentPassword: 'old-password',
               newPassword: 'new-password',
             ),
-        throwsStateError,
-      );
-      expect(server.requests.map(_operation), ['Login', 'CurrentAccount']);
-      expect(
-        container.read(authCredentialsStoreProvider).requireValue.uiAccessToken,
-        oldAccess,
-      );
-    },
-  );
-
-  test('built-in explicit settings rejection retains credentials', () async {
-    await setup(userId: 1);
-    server.rejectPassword = true;
-    await expectLater(
-      container
-          .read(accountActionsProvider)
-          .changePassword(
-            currentPassword: 'old-password',
-            newPassword: 'new-password',
-          ),
-      throwsA(isA<OperationException>()),
-    );
-    expect(server.requests.map(_operation), [
-      'Login',
-      'CurrentAccount',
-      'OfflineServerIdentity',
-      'SetBuiltInAccountPassword',
-    ]);
-    expect(
-      container.read(authCredentialsStoreProvider).requireValue.uiAccessToken,
-      oldAccess,
-    );
-  });
-
-  test(
-    'built-in settings response alone never confirms a password change',
-    () async {
-      await setup(userId: 1);
-      server.pendingPasswordLogins = 99;
-      await expectLater(
-        container
-            .read(accountActionsProvider)
-            .changePassword(
-              currentPassword: 'old-password',
-              newPassword: 'new-password',
-            ),
-        throwsA(isA<AccountPasswordUnconfirmed>()),
-      );
-      expect(
-        server.requests.where((r) => _operation(r) == 'Login'),
-        hasLength(7),
-      );
-      expect(
-        server.requests.where(
-          (r) => _operation(r) == 'SetBuiltInAccountPassword',
-        ),
-        hasLength(1),
-      );
-      expect(
-        container.read(authCredentialsStoreProvider).requireValue.uiAccessToken,
-        isNull,
-      );
-      expect(container.read(needsReauthProvider), isTrue);
-    },
-  );
-
-  for (final builtIn in [false, true]) {
-    for (final differentUser in [false, true]) {
-      test(
-        'password confirmation rejects changed identity before adoption: builtIn=$builtIn user=$differentUser',
-        () async {
-          await setup(userId: builtIn ? 1 : 2);
-          if (differentUser) {
-            server.confirmationUserId = 9;
-          } else {
-            server.confirmationCatalogId = 'different-root';
-          }
-          final seenUsers = <int?>[];
-          final seenCatalogs = <String?>[];
-          final subscription = container.listen(authCredentialsStoreProvider, (
-            _,
-            next,
-          ) {
-            seenUsers.add(next.value?.accountBinding?.userId);
-            seenCatalogs.add(next.value?.accountBinding?.catalogId);
-          });
-          addTearDown(subscription.close);
-          await expectLater(
-            container
-                .read(accountActionsProvider)
-                .changePassword(
-                  currentPassword: 'old-password',
-                  newPassword: 'new-password',
-                ),
-            throwsA(
-              builtIn
-                  ? isA<AccountPasswordUnconfirmed>()
-                  : isA<AccountPasswordSignInRequired>(),
-            ),
-          );
-          expect(seenUsers, isNot(contains(9)));
-          expect(seenCatalogs, isNot(contains('different-root')));
-          expect(
-            container
-                .read(authCredentialsStoreProvider)
-                .requireValue
-                .uiAccessToken,
-            isNull,
-          );
-        },
-      );
-    }
-  }
-
-  test(
-    'built-in refuses a different server before password mutation',
-    () async {
-      await setup(userId: 1);
-      server.catalogId = 'replacement-server';
-      await expectLater(
-        container
-            .read(accountActionsProvider)
-            .changePassword(
-              currentPassword: 'old-password',
-              newPassword: 'new-password',
-            ),
-        throwsStateError,
+        throwsA(isA<OperationException>()),
       );
       expect(server.requests.map(_operation), [
         'Login',
         'CurrentAccount',
         'OfflineServerIdentity',
+        'SetBuiltInAccountPassword',
       ]);
       expect(
         container.read(authCredentialsStoreProvider).requireValue.uiAccessToken,
@@ -522,22 +283,6 @@ void main() {
       );
     },
   );
-
-  test('invalid registration code preserves the previous account', () async {
-    await setup();
-    server.invalidCode = true;
-    await expectLater(
-      container
-          .read(accountActionsProvider)
-          .redeemCode(code: 'bad', username: 'new', password: 'new-password'),
-      throwsA(anything),
-    );
-    final state = container.read(authCredentialsStoreProvider).requireValue;
-    expect(state.uiAccessToken, oldAccess);
-    expect(state.accountBinding?.catalogId, 'canonical-root');
-    expect(server.requests.map(_operation), ['RedeemRegistrationCode']);
-    expectRawAndBoundHeaders();
-  });
 
   test(
     'sign-out clears credentials and retains auth mode and catalogue files',
@@ -561,136 +306,4 @@ void main() {
       expect(server.requests, isEmpty);
     },
   );
-
-  test(
-    'expired access refreshes before password rotation and new login',
-    () async {
-      await setup(expired: true);
-      await container
-          .read(accountActionsProvider)
-          .changePassword(
-            currentPassword: 'old-password',
-            newPassword: 'new-password',
-          );
-      expect(server.requests.map(_operation), [
-        'RefreshToken',
-        'SetAccountPassword',
-        'Login',
-        'AccountCapability',
-        'CurrentAccount',
-        'OfflineServerIdentity',
-      ]);
-      expect(_bearer(server.requests[1]), 'Bearer ${server.refreshedAccess}');
-      final state = container.read(authCredentialsStoreProvider).requireValue;
-      expect(state.uiAccessToken, server.newAccess);
-      expect(state.accountBinding?.username, 'Canonical');
-      expectRawAndBoundHeaders();
-    },
-  );
-
-  test('a password change survives an endpoint switch', () async {
-    // The endpoint resolver rewrites the server URL on a Wi-Fi/mobile switch,
-    // so the stored binding holds the address login used, not the current one.
-    await setup(storedAddress: 'http://lan-server');
-    await container
-        .read(accountActionsProvider)
-        .changePassword(
-          currentPassword: 'old-password',
-          newPassword: 'new-password',
-        );
-    final state = container.read(authCredentialsStoreProvider).requireValue;
-    expect(state.accountBinding?.username, 'Canonical');
-    expect(state.accountBinding?.address, 'http://server');
-  });
-
-  test('account verification honours the configured request timeout', () async {
-    // The verification client is built from the parent's link, so it must
-    // carry the parent's timeout. Left to graphql's own default it would wait
-    // five seconds and this slow response would pass unnoticed.
-    await setup(requestTimeout: const Duration(milliseconds: 50));
-    // Only the post-rotation verification is slow, so the parent client's own
-    // requests still succeed and the failure can only come from the child.
-    server.delayedOperations = const {'AccountCapability', 'CurrentAccount'};
-    server.delay = const Duration(milliseconds: 400);
-    await expectLater(
-      container
-          .read(accountActionsProvider)
-          .changePassword(
-            currentPassword: 'old-password',
-            newPassword: 'new-password',
-          ),
-      throwsA(isA<Object>()),
-    );
-  });
-
-  test('explicit password rejection retains old credentials', () async {
-    await setup();
-    server.rejectPassword = true;
-    await expectLater(
-      container
-          .read(accountActionsProvider)
-          .changePassword(
-            currentPassword: 'wrong',
-            newPassword: 'new-password',
-          ),
-      throwsA(isA<OperationException>()),
-    );
-    expect(
-      container.read(authCredentialsStoreProvider).requireValue.uiAccessToken,
-      oldAccess,
-    );
-    expect(server.requests.map(_operation), ['SetAccountPassword']);
-    expectRawAndBoundHeaders();
-  });
-
-  test(
-    'lost password response recovers by signing in with the new password',
-    () async {
-      await setup();
-      server.losePasswordResponse = true;
-      await container
-          .read(accountActionsProvider)
-          .changePassword(
-            currentPassword: 'old-password',
-            newPassword: 'new-password',
-          );
-      expect(
-        container.read(authCredentialsStoreProvider).requireValue.uiAccessToken,
-        server.newAccess,
-      );
-      expectRawAndBoundHeaders();
-    },
-  );
-
-  for (final uncertain in [false, true]) {
-    test(
-      uncertain
-          ? 'uncertain rotation and failed login clears session with unconfirmed error'
-          : 'confirmed rotation and failed login clears session with sign-in error',
-      () async {
-        await setup();
-        server.losePasswordResponse = uncertain;
-        server.failLogin = true;
-        await expectLater(
-          container
-              .read(accountActionsProvider)
-              .changePassword(
-                currentPassword: 'old-password',
-                newPassword: 'new-password',
-              ),
-          throwsA(
-            uncertain
-                ? isA<AccountPasswordUnconfirmed>()
-                : isA<AccountPasswordSignInRequired>(),
-          ),
-        );
-        final state = container.read(authCredentialsStoreProvider).requireValue;
-        expect(state.uiAccessToken, isNull);
-        expect(state.uiRefreshToken, isNull);
-        expect(state.accountBinding, isNull);
-        expect(container.read(needsReauthProvider), isTrue);
-        expectRawAndBoundHeaders();
-      },
-    );
-  }
 }

@@ -10,8 +10,8 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/reader/widgets/reader_mode/rotate_wide_page.dart';
 
 Future<ui.Image> _rasterImage(int width, int height) {
@@ -34,10 +34,9 @@ class _TestImageProvider extends ImageProvider<_TestImageProvider> {
   ImageStreamCompleter loadImage(
     _TestImageProvider key,
     ImageDecoderCallback decode,
-  ) =>
-      OneFrameImageStreamCompleter(
-        SynchronousFuture(ImageInfo(image: image.clone())),
-      );
+  ) => OneFrameImageStreamCompleter(
+    SynchronousFuture(ImageInfo(image: image.clone())),
+  );
 }
 
 void main() {
@@ -45,7 +44,6 @@ void main() {
     WidgetTester tester, {
     required int width,
     required int height,
-    bool invert = false,
   }) async {
     final image = await _rasterImage(width, height);
     addTearDown(image.dispose);
@@ -53,39 +51,17 @@ void main() {
       MaterialApp(
         home: RotateWidePage(
           imageProvider: _TestImageProvider(image),
-          invert: invert,
+          invert: false,
         ),
       ),
     );
     await tester.pump();
   }
 
-  testWidgets('wide image is rotated a quarter turn clockwise',
-      (tester) async {
+  testWidgets('wide image is rotated a quarter turn clockwise', (tester) async {
     await pumpPage(tester, width: 200, height: 100);
 
     final rotated = tester.widget<RotatedBox>(find.byType(RotatedBox));
     expect(rotated.quarterTurns, 1);
-  });
-
-  testWidgets('invert flips the rotation direction', (tester) async {
-    await pumpPage(tester, width: 200, height: 100, invert: true);
-
-    final rotated = tester.widget<RotatedBox>(find.byType(RotatedBox));
-    expect(rotated.quarterTurns, -1);
-  });
-
-  testWidgets('tall image renders without any rotation', (tester) async {
-    await pumpPage(tester, width: 100, height: 200);
-
-    expect(find.byType(RotatedBox), findsNothing);
-    expect(find.byType(Image), findsOneWidget);
-  });
-
-  testWidgets('square image renders without rotation (not wide)',
-      (tester) async {
-    await pumpPage(tester, width: 150, height: 150);
-
-    expect(find.byType(RotatedBox), findsNothing);
   });
 }

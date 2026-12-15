@@ -4,8 +4,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../constants/app_sizes.dart';
 import '../../../constants/enum.dart';
@@ -28,12 +28,11 @@ class MangaChipsRow extends ConsumerWidget {
     final unreadBadge =
         (ref.watch(unreadBadgeStyleProvider) ?? UnreadBadgeMode.count)
             .isVisible;
-    // final languageBadge = ref.watch(languageBadgeProvider) .ifNull()));
     return Padding(
       padding: KEdgeInsets.v8.size,
       child: Wrap(
         children: [
-          if (!showCountBadges && (manga.inLibrary.ifNull()))
+          if (!showCountBadges && (manga.user.inLibrary.ifNull()))
             MangaChip(
               text: context.l10n.inLibrary,
               color: context.theme.colorScheme.primary,
@@ -43,19 +42,20 @@ class MangaChipsRow extends ConsumerWidget {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (manga.unreadCount.isGreaterThan(0) && unreadBadge)
+                if (manga.user.unreadCount.isGreaterThan(0) && unreadBadge)
                   MangaChip(
                     text: context.l10n.nameCountDisplay(
-                      manga.unreadCount.getValueOnNullOrNegative(),
+                      manga.user.unreadCount.getValueOnNullOrNegative(),
                       context.l10n.unread,
                     ),
                     color: context.theme.colorScheme.primary,
                     textColor: context.theme.colorScheme.onPrimary,
                   ),
-                if (manga.downloadCount.isGreaterThan(0) && downloadedBadge)
+                if (manga.user.downloadCount.isGreaterThan(0) &&
+                    downloadedBadge)
                   MangaChip(
                     text: context.l10n.nameCountDisplay(
-                      manga.downloadCount.getValueOnNullOrNegative(),
+                      manga.user.downloadCount.getValueOnNullOrNegative(),
                       context.l10n.downloaded,
                     ),
                     color: context.theme.colorScheme.tertiary,
@@ -63,15 +63,6 @@ class MangaChipsRow extends ConsumerWidget {
                   ),
               ],
             ),
-            // if ((manga.source?.lang?.code) != null && languageBadge)
-            //   ClipRRect(
-            //     borderRadius: KBorderRadius.r16.radius,
-            //     child: Badge(
-            //       text: manga.source!.lang!.code!,
-            //       color: context.theme.colorScheme.tertiary,
-            //       textColor: context.theme.colorScheme.onTertiary,
-            //     ),
-            //   )
           ],
         ],
       ),

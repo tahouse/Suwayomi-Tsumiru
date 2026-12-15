@@ -20,13 +20,22 @@ import './graphql/__generated__/query.graphql.dart';
 
 part 'updates_repository.g.dart';
 
-/// Rows per page. The offset step must match, or pages overlap and the list
-/// repeats rows.
+/// Pagination offsets must advance by this size to avoid overlapping pages.
 const int updatesPageSize = 50;
 
-/// One page of the Updates feed: at most [updatesPageSize] chapters, newest
-/// first, and whether another page follows.
+/// At most [updatesPageSize] chapters, newest first, with a flag for another page.
 typedef UpdatesPage = ({List<ChapterWithMangaDto> nodes, bool hasNextPage});
+
+/// Filtered Updates page with the next raw server offset to resume from.
+typedef VisibleUpdatesPage = ({
+  List<ChapterWithMangaDto> nodes,
+  bool hasNextPage,
+  int nextOffset,
+});
+
+/// Batch size when fast-forwarding past hidden pre-library or filtered chapters.
+const int _updatesFastForwardBatch = 500;
+const int _updatesMaxFastForwardBatches = 20;
 
 /// Splits a window fetched as [pageSize] + 1 rows into the page and whether
 /// another one follows.
@@ -38,61 +47,148 @@ typedef UpdatesPage = ({List<ChapterWithMangaDto> nodes, bool hasNextPage});
   hasNextPage: window.length > pageSize,
 );
 
+bool _isVisibleUpdateChapter(ChapterWithMangaDto chapter) => isVisibleInUpdates(
+  fetchedAt: chapter.fetchedAt,
+  inLibraryAt: chapter.manga.user.inLibraryAt,
+  meta: [for (final m in chapter.manga.meta) (key: m.key, value: m.value)],
+  scanlator: chapter.scanlator,
+);
+
+/// Scans raw server windows until at least one visible chapter is found or the feed ends.
+Future<VisibleUpdatesPage?> collectVisibleUpdatesPage({
+  required int startOffset,
+  required Future<List<ChapterWithMangaDto>?> Function(int offset, int first)
+  fetchWindow,
+  int pageSize = updatesPageSize,
+  int fastForwardBatch = _updatesFastForwardBatch,
+  int maxFastForwardBatches = _updatesMaxFastForwardBatches,
+}) async {
+  var currentOffset = startOffset;
+  var batchSize = pageSize;
+  for (var step = 0; step <= maxFastForwardBatches; step++) {
+    final window = await fetchWindow(currentOffset, batchSize + 1);
+    if (window == null) return null;
+    final split = splitPageWindow(window, batchSize);
+    final visible = <ChapterWithMangaDto>[];
+    var consumed = 0;
+    for (final chapter in split.nodes) {
+      consumed++;
+      if (_isVisibleUpdateChapter(chapter)) {
+        visible.add(chapter);
+        if (visible.length >= pageSize) break;
+      }
+    }
+    final hasMore = consumed < split.nodes.length || split.hasNextPage;
+    currentOffset += consumed;
+    if (visible.isNotEmpty || !hasMore) {
+      return (nodes: visible, hasNextPage: hasMore, nextOffset: currentOffset);
+    }
+    batchSize = fastForwardBatch;
+  }
+  return (
+    nodes: const <ChapterWithMangaDto>[],
+    hasNextPage: false,
+    nextOffset: currentOffset,
+  );
+}
+
 Input$BooleanFilterInput? _equals(bool? value) =>
     value == null ? null : Input$BooleanFilterInput(equalTo: value);
 
-Input$ChapterFilterInput updatesFilterInput(UpdatesFilter filter) =>
-    Input$ChapterFilterInput(
-      inLibrary: Input$BooleanFilterInput(equalTo: true),
-      isDownloaded: _equals(filter.downloaded),
-      isRead: filter.unread == null ? null : _equals(!filter.unread!),
-      isBookmarked: _equals(filter.bookmarked),
-      // Komikku treats a finished chapter as neither started nor not-started, so
-      // both sides of this filter also require unread (updatesView.sq).
-      and: filter.started == null
-          ? null
-          : [
-              Input$ChapterFilterInput(isRead: _equals(false)),
-              Input$ChapterFilterInput(
-                lastPageRead: filter.started!
-                    ? Input$IntFilterInput(greaterThan: 0)
-                    : Input$IntFilterInput(equalTo: 0),
-              ),
-            ],
-    );
+/// Null means the include selection matches no library manga.
+Input$ChapterFilterInput? updatesFilterInput(UpdatesFilter filter) {
+  if (filter.categoriesInclude.values.isNotEmpty &&
+      (filter.mangaIdsInclude?.values ?? const <int>[]).isEmpty) {
+    return null;
+  }
+  final include = filter.mangaIdsInclude?.values;
+  final exclude = filter.mangaIdsExclude?.values;
+  final includeIds = include != null && include.isNotEmpty ? include : null;
+  final excludeIds = exclude != null && exclude.isNotEmpty ? exclude : null;
+  return Input$ChapterFilterInput(
+    inLibrary: Input$BooleanFilterInput(equalTo: true),
+    isDownloaded: _equals(filter.downloaded),
+    isRead: filter.unread == null ? null : _equals(!filter.unread!),
+    isBookmarked: _equals(filter.bookmarked),
+    // Finished chapters count as neither started nor not-started (updatesView.sq).
+    and: filter.started == null
+        ? null
+        : [
+            Input$ChapterFilterInput(isRead: _equals(false)),
+            Input$ChapterFilterInput(
+              lastPageRead: filter.started!
+                  ? Input$IntFilterInput(greaterThan: 0)
+                  : Input$IntFilterInput(equalTo: 0),
+            ),
+          ],
+    mangaId: includeIds == null && excludeIds == null
+        ? null
+        : Input$IntFilterInput($in: includeIds, notIn: excludeIds),
+  );
+}
 
 class UpdatesRepository {
   const UpdatesRepository(this.client, this.subscriptionClient);
 
   final GraphQLClient client;
   final GraphQLClient subscriptionClient;
-  // Downloads
 
-  // Updates
 
-  /// Asks for one row more than a page rather than for `pageInfo` or
-  /// `totalCount`: those cost the server a COUNT and two sorted lookups over
-  /// every matching chapter on each request, where the extra row alone says
-  /// whether another page follows. That leaves one query per page.
+  /// Fetch one extra row to detect another page without the server cost of COUNT/pageInfo.
+  /// Unfiltered by visibility so offline catchup does not stop early on short pages.
   Future<UpdatesPage?> getRecentChaptersPage({
     int pageNo = 0,
     UpdatesFilter filter = kNoUpdatesFilter,
   }) async {
-    final page = await _getRecentChaptersWindow(pageNo, filter);
+    final filterInput = updatesFilterInput(filter);
+    if (filterInput == null) {
+      return (nodes: const <ChapterWithMangaDto>[], hasNextPage: false);
+    }
+    final page = await _getRecentChaptersWindow(
+      offset: pageNo * updatesPageSize,
+      first: updatesPageSize + 1,
+      filterInput: filterInput,
+    );
     return page == null ? null : splitPageWindow(page.nodes, updatesPageSize);
   }
 
-  Future<ChapterPageWithMangaDto?> _getRecentChaptersWindow(
-    int pageNo,
-    UpdatesFilter filter,
-  ) =>
+  Future<VisibleUpdatesPage?> getVisibleUpdatesPage({
+    int offset = 0,
+    UpdatesFilter filter = kNoUpdatesFilter,
+  }) async {
+    final filterInput = updatesFilterInput(filter);
+    if (filterInput == null) {
+      return (
+        nodes: const <ChapterWithMangaDto>[],
+        hasNextPage: false,
+        nextOffset: offset,
+      );
+    }
+    return collectVisibleUpdatesPage(
+      startOffset: offset,
+      fetchWindow: (windowOffset, first) async {
+        final page = await _getRecentChaptersWindow(
+          offset: windowOffset,
+          first: first,
+          filterInput: filterInput,
+        );
+        return page?.nodes;
+      },
+    );
+  }
+
+  Future<ChapterPageWithMangaDto?> _getRecentChaptersWindow({
+    required int offset,
+    required int first,
+    required Input$ChapterFilterInput filterInput,
+  }) =>
       client
           .query$GetChapterWithMangaPage(
             Options$Query$GetChapterWithMangaPage(
               variables: Variables$Query$GetChapterWithMangaPage(
-                filter: updatesFilterInput(filter),
-                first: updatesPageSize + 1,
-                offset: pageNo * updatesPageSize,
+                filter: filterInput,
+                first: first,
+                offset: offset,
                 order: [
                   Input$ChapterOrderInput(
                     by: Enum$ChapterOrderBy.FETCHED_AT,
@@ -107,6 +203,48 @@ class UpdatesRepository {
             ),
           )
           .getData((data) => data.chapters);
+
+  Future<List<ChapterWithMangaDto>> getChaptersInRange({
+    required DateTime start,
+    required DateTime end,
+  }) async {
+    const pageSize = 200;
+    final chapters = <ChapterWithMangaDto>[];
+    for (var offset = 0; ; offset += pageSize) {
+      final page =
+          await client
+              .query$GetChapterWithMangaPage(
+                Options$Query$GetChapterWithMangaPage(
+                  variables: Variables$Query$GetChapterWithMangaPage(
+                    filter: Input$ChapterFilterInput(
+                      inLibrary: Input$BooleanFilterInput(equalTo: true),
+                      fetchedAt: Input$LongFilterInput(
+                        greaterThanOrEqualTo:
+                            '${start.millisecondsSinceEpoch ~/ 1000}',
+                        lessThan: '${end.millisecondsSinceEpoch ~/ 1000}',
+                      ),
+                    ),
+                    first: pageSize,
+                    offset: offset,
+                    order: [
+                      Input$ChapterOrderInput(
+                        by: Enum$ChapterOrderBy.FETCHED_AT,
+                        byType: Enum$SortOrder.DESC,
+                      ),
+                      Input$ChapterOrderInput(
+                        by: Enum$ChapterOrderBy.ID,
+                        byType: Enum$SortOrder.DESC,
+                      ),
+                    ],
+                  ),
+                ),
+              )
+              .getData((data) => data.chapters.nodes) ??
+          const <ChapterWithMangaDto>[];
+      chapters.addAll(page);
+      if (page.length < pageSize) return chapters;
+    }
+  }
 
   Future<void> fetchUpdates({
     int? categoryId,
@@ -138,19 +276,17 @@ class UpdatesRepository {
         ),
       );
 
-  /// The current run's progress, read once. See [updateProgressSubscription].
   Future<UpdateProgressDto?> updateProgress() async => client
       .query$UpdateProgress(Options$Query$UpdateProgress())
       .getData((data) => data.libraryUpdateStatus.jobsInfo);
 
-  /// Series that failed in the most recent run. Reads the server's current
-  /// status API — the deprecated `updateStatus` job lists hang on a live
-  /// server, which is what left the old summary screen spinning.
+  /// Reads current failure status; the deprecated updateStatus job lists can hang.
   Future<List<MangaDto>> failedUpdates() async =>
       (await client
           .query$LibraryUpdateFailures(
             Options$Query$LibraryUpdateFailures(
               variables: Variables$Query$LibraryUpdateFailures(
+                withLibraryFields: false,
                 withFirstUnread: false,
               ),
             ),
@@ -161,7 +297,6 @@ class UpdatesRepository {
               ])) ??
       const [];
 
-  /// How many series failed in the most recent run, without fetching them.
   Future<int?> failedUpdateCount() async => client
       .query$LibraryUpdateFailureCount(
         Options$Query$LibraryUpdateFailureCount(),
@@ -177,9 +312,7 @@ class UpdatesRepository {
       .query$LastUpdateTimestamp(Options$Query$LastUpdateTimestamp())
       .getData((data) => data.lastUpdateTimestamp.timestamp);
 
-  /// Live progress of library updates: whether one runs and how far it got,
-  /// pushed at most once a second. The server keeps these counts in memory,
-  /// so a push costs it no query, however large the library.
+  /// Live progress is pushed at most once a second from server memory, without a query.
   Stream<UpdateProgressDto?> updateProgressSubscription() => subscriptionClient
       .subscribe$UpdateProgressChange(
         Options$Subscription$UpdateProgressChange(),
@@ -192,8 +325,7 @@ UpdatesRepository updatesRepository(Ref ref) => UpdatesRepository(
     ref.watch(graphQlClientProvider),
     ref.watch(graphQlSubscriptionClientProvider));
 
-/// One-shot read of [updateProgressSocketProvider]'s data, for when the
-/// socket is down or hasn't delivered yet.
+/// One-shot fallback when [updateProgressSocketProvider] has not delivered data.
 @riverpod
 Future<UpdateProgressDto?> updateProgressSummary(Ref ref) =>
     ref.watch(updatesRepositoryProvider).updateProgress();
@@ -202,16 +334,12 @@ Future<UpdateProgressDto?> updateProgressSummary(Ref ref) =>
 Future<String?> libraryLastUpdated(Ref ref) =>
     ref.watch(updatesRepositoryProvider).lastUpdateTimestamp();
 
-/// The single live progress subscription. Everything that follows a run reads
-/// it, directly or through [updateRunningSocketProvider], so the server runs
-/// one subscription per app instead of one per feature.
+/// Share one progress subscription across features to avoid duplicate server subscriptions.
 @riverpod
 Stream<UpdateProgressDto?> updateProgressSocket(Ref ref) =>
     ref.watch(updatesRepositoryProvider).updateProgressSubscription();
 
-/// Whether a library update is running, off [updateProgressSocketProvider].
-/// Changes only when that does: progress is pushed every second during a
-/// run, and listeners here act on the running edges.
+/// Emits running-state changes from the progress socket, ignoring count-only ticks.
 @riverpod
 AsyncValue<bool?> updateRunningSocket(Ref ref) => ref.watch(
   updateProgressSocketProvider.select(
@@ -220,10 +348,21 @@ AsyncValue<bool?> updateRunningSocket(Ref ref) => ref.watch(
 );
 
 @riverpod
-Future<List<MangaDto>> failedUpdates(Ref ref) =>
-    ref.watch(updatesRepositoryProvider).failedUpdates();
+Future<List<MangaDto>> failedUpdates(Ref ref) {
+  ref.listen(updateRunningSocketProvider, (previous, next) {
+    if (previous?.value == true && next.value == false) {
+      ref.invalidateSelf();
+    }
+  });
+  return ref.watch(updatesRepositoryProvider).failedUpdates();
+}
 
-/// For badges and menu labels; [failedUpdatesProvider] is for the errors list.
 @riverpod
-Future<int> failedUpdateCount(Ref ref) async =>
-    await ref.watch(updatesRepositoryProvider).failedUpdateCount() ?? 0;
+Future<int> failedUpdateCount(Ref ref) async {
+  ref.listen(updateRunningSocketProvider, (previous, next) {
+    if (previous?.value == true && next.value == false) {
+      ref.invalidateSelf();
+    }
+  });
+  return await ref.watch(updatesRepositoryProvider).failedUpdateCount() ?? 0;
+}

@@ -7,8 +7,7 @@
 import 'dart:math';
 
 import 'package:flutter/rendering.dart';
-
-import 'db_keys.dart';
+import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 
 const kTabSize = Size.fromHeight(kAppBarBottomHeight);
 const kAppBarBottomHeight = 46.0;
@@ -20,7 +19,6 @@ Size kCalculateAppBarBottomSize(List<bool> checks) {
   return Size.fromHeight(kAppBarBottomHeight * multiplier);
 }
 
-/// Constant sizes to be used in the app (paddings, gaps, rounded corners etc.)
 enum KEdgeInsets {
   a2(EdgeInsets.all(2)),
   a4(EdgeInsets.all(4)),
@@ -69,54 +67,37 @@ enum KRadius {
   final Radius radius;
 }
 
-/// Manga covers are 2:3, matching Komikku's `MangaCover.Book`.
 const kMangaCoverAspectRatio = 2 / 3;
 
-/// Height reserved for the two-line title under a comfortable-grid cover.
 const kGridTitleExtent = 44.0;
 
-/// Total inset the tile's Card takes out of each axis — Flutter's default card
-/// margin of 4 on all four sides. The cell is grown by this so the artwork
-/// inside the card, not the cell, is what ends up at 2:3.
+/// Flutter's default Card margin removes 4 px from each edge.
 const kMangaCoverCardInset = 8.0;
 
-/// Cover width in the descriptive list tile — manga details header and the
-/// library's list view.
 const kDescriptiveCoverWidth = 120.0;
 
-/// Cover width in the horizontal result strips (global search, migration).
 const kShortSearchCoverWidth = 144.0;
 
-/// Gap plus the two-line bodySmall title under a recommendation cover.
 const kRecommendsTitleExtent = 36.0;
 
-/// Cover width in the compact list tile, which draws the image directly.
 const kCompactCoverWidth = 60.0;
 
-/// Padding around a list tile's cover.
 const kListTilePadding = 8.0;
 
-/// Height a fixed-width cover box needs for its artwork to land on 2:3. Pass
-/// `coverInset: 0` where the cover is drawn directly rather than inside the
-/// tile's Card. Use this instead of hard-coding a height next to a width.
+/// Pass coverInset: 0 when drawing artwork directly rather than inside a Card.
 double mangaCoverBoxHeight(
   double width, {
   double coverInset = kMangaCoverCardInset,
 }) =>
     max(0.0, width - coverInset) / kMangaCoverAspectRatio + coverInset;
 
-/// Row heights for the two list views. Derived, because the covers grew when
-/// they were corrected to 2:3 and a stale literal here clips the tile.
 final kDescriptiveTileExtent =
     mangaCoverBoxHeight(kDescriptiveCoverWidth) + kListTilePadding * 2;
 final kCompactTileExtent =
     mangaCoverBoxHeight(kCompactCoverWidth, coverInset: 0) +
         kListTilePadding * 2;
 
-/// Row height comes from the resolved column width, so the cover keeps its 2:3
-/// shape at every column count. Deriving it the other way round — a fixed cell
-/// ratio, cover takes what's left — cropped the art, and in the comfortable
-/// grid the error grew as columns got narrower.
+/// Derive height from resolved cover width to preserve 2:3 at every column count.
 SliverGridRegularTileLayout _coverTileLayout(
   SliverConstraints constraints, {
   required int crossAxisCount,
@@ -143,34 +124,81 @@ SliverGridRegularTileLayout _coverTileLayout(
   );
 }
 
-/// Width-driven columns (the "auto" library layout).
+int _automaticCoverColumns(
+  double width,
+  double minCrossAxisExtent,
+  double crossAxisSpacing,
+) => max(
+  1,
+  ((width + crossAxisSpacing) / (minCrossAxisExtent + crossAxisSpacing))
+      .floor(),
+);
+
+class MangaCoverSimpleGridDelegate extends SliverSimpleGridDelegate {
+  const MangaCoverSimpleGridDelegate({required this.minCrossAxisExtent})
+    : assert(minCrossAxisExtent > 0);
+
+  final double minCrossAxisExtent;
+
+  @override
+  int getCrossAxisCount(
+    SliverConstraints constraints,
+    double crossAxisSpacing,
+  ) => _automaticCoverColumns(
+    constraints.crossAxisExtent,
+    minCrossAxisExtent,
+    crossAxisSpacing,
+  );
+
+  @override
+  bool shouldRelayout(MangaCoverSimpleGridDelegate oldDelegate) =>
+      oldDelegate.minCrossAxisExtent != minCrossAxisExtent;
+}
+
 class MangaCoverGridDelegate extends SliverGridDelegate {
   const MangaCoverGridDelegate({
-    required this.maxCrossAxisExtent,
+    required this.minCrossAxisExtent,
     this.mainAxisSpacing = 0.0,
     this.crossAxisSpacing = 0.0,
     this.titleExtent = 0.0,
     this.coverInset = kMangaCoverCardInset,
-  }) : assert(maxCrossAxisExtent > 0);
+  }) : assert(minCrossAxisExtent > 0),
+       maxCrossAxisExtent = null;
 
-  final double maxCrossAxisExtent;
+  const MangaCoverGridDelegate.maxExtent({
+    required double maxCrossAxisExtent,
+    this.mainAxisSpacing = 0.0,
+    this.crossAxisSpacing = 0.0,
+    this.titleExtent = 0.0,
+    this.coverInset = kMangaCoverCardInset,
+  }) : assert(maxCrossAxisExtent > 0),
+       maxCrossAxisExtent = maxCrossAxisExtent,
+       minCrossAxisExtent = 0;
+
+  final double minCrossAxisExtent;
+  final double? maxCrossAxisExtent;
   final double mainAxisSpacing;
   final double crossAxisSpacing;
   final double titleExtent;
 
-  /// Zero for grids that draw the cover directly instead of wrapping it in the
-  /// tile's Card, which is what eats the default margin.
+  /// Zero when drawing the cover directly, without Card margins.
   final double coverInset;
 
   @override
   SliverGridLayout getLayout(SliverConstraints constraints) => _coverTileLayout(
         constraints,
-        crossAxisCount: max(
-          1,
-          (constraints.crossAxisExtent /
-                  (maxCrossAxisExtent + crossAxisSpacing))
-              .ceil(),
-        ),
+        crossAxisCount: maxCrossAxisExtent == null
+            ? _automaticCoverColumns(
+                constraints.crossAxisExtent,
+                minCrossAxisExtent,
+                crossAxisSpacing,
+              )
+            : max(
+                1,
+                (constraints.crossAxisExtent /
+                        (maxCrossAxisExtent! + crossAxisSpacing))
+                    .ceil(),
+              ),
         crossAxisSpacing: crossAxisSpacing,
         mainAxisSpacing: mainAxisSpacing,
         titleExtent: titleExtent,
@@ -179,6 +207,7 @@ class MangaCoverGridDelegate extends SliverGridDelegate {
 
   @override
   bool shouldRelayout(MangaCoverGridDelegate oldDelegate) =>
+      oldDelegate.minCrossAxisExtent != minCrossAxisExtent ||
       oldDelegate.maxCrossAxisExtent != maxCrossAxisExtent ||
       oldDelegate.mainAxisSpacing != mainAxisSpacing ||
       oldDelegate.crossAxisSpacing != crossAxisSpacing ||
@@ -186,7 +215,6 @@ class MangaCoverGridDelegate extends SliverGridDelegate {
       oldDelegate.coverInset != coverInset;
 }
 
-/// Fixed column count (the user set one in library settings).
 class MangaCoverFixedCountGridDelegate extends SliverGridDelegate {
   const MangaCoverFixedCountGridDelegate({
     required this.crossAxisCount,
@@ -218,14 +246,42 @@ class MangaCoverFixedCountGridDelegate extends SliverGridDelegate {
       oldDelegate.titleExtent != titleExtent;
 }
 
-/// [titleBelow] (comfortable grid) adds the title block under the cover.
+/// Desktop scrollbar clearance: 10 px at maximum thumb width plus 4 px gap.
+const kDesktopScrollbarGutter = 14.0;
+
+const kDesktopPageInset = 16.0;
+
+const kCompactGridCoverMinWidth = 128.0;
+const kDesktopGridCoverMinWidth = 160.0;
+
 SliverGridDelegate mangaCoverGridDelegate(
   double? size, {
   bool titleBelow = false,
+  double extraTitleExtent = 0.0,
 }) =>
     MangaCoverGridDelegate(
-      maxCrossAxisExtent: size ?? DBKeys.gridMangaCoverWidth.initial,
+      minCrossAxisExtent: size ?? kCompactGridCoverMinWidth,
       crossAxisSpacing: 2.0,
       mainAxisSpacing: 2.0,
-      titleExtent: titleBelow ? kGridTitleExtent : 0.0,
+      titleExtent: (titleBelow ? kGridTitleExtent : 0.0) + extraTitleExtent,
     );
+
+SliverGridDelegate mangaCoverUniformGridDelegate(
+  double? gridWidth,
+  int fixedColumns, {
+  bool titleBelow = false,
+  double extraTitleExtent = 0.0,
+}) =>
+    fixedColumns > 0
+        ? MangaCoverFixedCountGridDelegate(
+            crossAxisCount: fixedColumns,
+            crossAxisSpacing: 2.0,
+            mainAxisSpacing: 2.0,
+            titleExtent:
+                (titleBelow ? kGridTitleExtent : 0.0) + extraTitleExtent,
+          )
+        : mangaCoverGridDelegate(
+            gridWidth,
+            titleBelow: titleBelow,
+            extraTitleExtent: extraTitleExtent,
+          );

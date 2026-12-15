@@ -4,12 +4,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
-import '../../../../constants/db_keys.dart';
-import '../../../../constants/endpoints.dart';
 import '../../../../constants/enum.dart';
 import '../../../../features/auth/data/auth_coordinator.dart';
 import '../../../../features/auth/data/auth_credentials_store.dart';
@@ -19,43 +19,144 @@ import '../../../../global_providers/global_providers.dart';
 import '../../../../utils/extensions/custom_extensions.dart';
 import '../../../../utils/misc/toast/toast.dart';
 import '../../../../utils/motion/reduce_motion.dart';
-import '../../../../widgets/section_title.dart';
+import '../../../../utils/platform/web_auth_mode.dart';
+import '../../../../widgets/custom_circular_progress_indicator.dart';
+import '../../../../widgets/popup_widgets/confirm_action.dart';
+import '../../../../widgets/popup_widgets/radio_list_popup.dart';
+import '../../../about/data/hosted_web_update.dart';
 import '../../../account/data/account_actions.dart';
-import '../../../account/data/account_providers.dart';
-import '../../../account/domain/account_access.dart';
 import '../../../account/presentation/account_code_dialog.dart';
 import '../../../auth/data/auth_session_status.dart';
 import '../../../auth/presentation/auth_failure_text.dart';
 import '../../../offline/data/background/background_download_controller_shim.dart';
-import '../server/widget/client/server_port_tile/server_port_tile.dart';
-import '../server/widget/client/server_url_tile/server_url_tile.dart';
+import '../../../onboarding/data/server_resolver.dart';
+import '../../search/settings_search_registry.dart';
+import '../../widgets/settings_group_card/settings_group_card.dart';
 import '../server/widget/credential_popup/login_credentials_popup.dart';
 import 'prompt_sign_in.dart';
 
-/// Connection-screen authentication, state-aware:
-///   * No auth configured  -> just the auth-mode picker.
-///   * Already signed in    -> "Signed in as the user" + Log out (no login form,
-///                             so we never re-run a login the server rejects).
-///   * Needs sign-in        -> inline username/password with Test + Sign in,
-///                             the same shape as the first-run (FTUE) flow.
+class ConnectionAuthTypeTile extends ConsumerWidget {
+  const ConnectionAuthTypeTile({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final authType = ref.watch(authTypeKeyProvider) ?? AuthType.none;
+    final isWeb = ref.watch(isWebProvider);
+    final authChoices = connectionAuthChoices(isWeb: isWeb);
+
+    Future<void> onAuthModeChanged(AuthType next) async {
+      if (next == authType) return;
+      if (next != AuthType.none) {
+        await showDialog<void>(
+          context: context,
+          builder: (_) => LoginCredentialsPopup(authType: next),
+          animationStyle: context.motionStyle,
+        );
+        return;
+      }
+      final confirmed = await confirmAction(
+        context,
+        title: context.l10n.confirmNoSignInTitle,
+        message: context.l10n.confirmNoSignInMessage,
+        action: context.l10n.clearSignInCredentials,
+      );
+      if (!confirmed || !context.mounted) return;
+      stayOnConnectionAfterIdentityChange();
+      await ref.read(backgroundDownloadControllerProvider).changeIdentity(
+        () async {
+          if (next == AuthType.none) {
+            final store = ref.read(authCredentialsStoreProvider.notifier);
+            await store.clearUiLoginTokens();
+            await store.clearSimpleLoginCookie();
+            await store.clearBasicCredentials();
+          }
+          // A deliberate mode change does not indicate session expiry.
+          ref.read(needsReauthProvider.notifier).set(false);
+          ref.read(authTypeKeyProvider.notifier).update(next);
+        },
+      );
+    }
+
+    return SettingsHighlightTarget(
+      id: 'authentication',
+      child: ListTile(
+        title: Text(context.l10n.authType),
+        subtitle: Text(authType.toLocale(context)),
+        onTap: () => showDialog(
+          context: context,
+          builder: (dialogContext) => RadioListPopup<AuthType>(
+            title: context.l10n.authType,
+            optionList: authChoices,
+            value: authType,
+            getOptionTitle: (option) => option.toLocale(dialogContext),
+            onChange: (option) {
+              Navigator.pop(dialogContext);
+              onAuthModeChanged(option);
+            },
+        ),
+          animationStyle: context.motionStyle,
+        ),
+      ),
+    );
+  }
+}
+
+class ConnectionAuthWebHint extends ConsumerWidget {
+  const ConnectionAuthWebHint({super.key, this.inCard = false});
+
+  final bool inCard;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isWeb = ref.watch(isWebProvider);
+    if (!isWeb ||
+        ref.watch(hostedWebProvider) ||
+        ref.watch(webSameOriginProvider)) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+            padding: inCard
+                ? const EdgeInsets.fromLTRB(16, 0, 16, 16)
+                : const EdgeInsets.fromLTRB(16, 4, 16, 4),
+            child: Text(
+              context.l10n.webUiLoginOnlyHint,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+    );
+  }
+}
+
 class InlineAuthSection extends HookConsumerWidget {
-  const InlineAuthSection({super.key});
+  const InlineAuthSection({super.key, this.accountMode = false});
+
+  /// Hides controls already shown by the Account card; shows only sign-in fields.
+  final bool accountMode;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
-    final authType = ref.watch(authTypeKeyProvider) ?? AuthType.none;
+    final hosted = ref.watch(hostedWebProvider);
+    final probeResult = ref.watch(hostedWebProbeResultProvider);
+    final storedAuthType = ref.watch(authTypeKeyProvider) ?? AuthType.none;
+    final authType = hosted
+        ? (probeResult == HostedProbeResult.hostedUiLogin ||
+                  storedAuthType == AuthType.uiLogin
+              ? AuthType.uiLogin
+              : AuthType.none)
+        : storedAuthType;
     final needsReauth = ref.watch(needsReauthProvider);
     final storedUsername = ref.watch(authUsernameProvider);
 
     final signedIn =
-        authType != AuthType.none &&
+        storedAuthType != AuthType.none &&
         ref.watch(hasStoredCredentialsProvider) &&
         !needsReauth;
-    final showAccountCodes =
-        authType == AuthType.uiLogin &&
-        ref.watch(settledAccountAccessProvider).capability !=
-            AccountCapability.unsupported;
+    final probeBaseUrl = resolveSignInBaseUrl(ref, watch: true);
+    final showAccountCodes = useShowAccountCodes(
+      ref,
+      baseUrl: probeBaseUrl,
+      authType: authType,
+    );
 
     final username = useTextEditingController(text: storedUsername ?? '');
     final password = useTextEditingController();
@@ -64,17 +165,9 @@ class InlineAuthSection extends HookConsumerWidget {
     final message = useState<String?>(null);
     final isError = useState(false);
 
-    // The server ROOT, not the API base: sign-in and the auth probe append
-    // their own paths (`/login.html`, `api/graphql`), so an `/api/v1` here
-    // posts Simple Login to `/api/v1/login.html` and 404s.
-    String resolvedBaseUrl() => Endpoints.baseApi(
-      baseUrl: ref.read(serverUrlProvider) ?? DBKeys.serverUrl.initial,
-      port: ref.read(serverPortProvider),
-      addPort: ref.read(serverPortToggleProvider).ifNull(),
-      appendApiToUrl: false,
-    );
+    // Use the server root: sign-in and probes append /login.html and api/graphql.
+    String resolvedBaseUrl() => resolveSignInBaseUrl(ref);
 
-    // Validate the entered credentials WITHOUT committing them.
     Future<void> testConnection() async {
       if (username.text.trim().isEmpty || password.text.isEmpty) {
         isError.value = true;
@@ -111,7 +204,6 @@ class InlineAuthSection extends HookConsumerWidget {
       }
     }
 
-    // Commit the credentials. On success the section flips to "Signed in".
     Future<void> signIn() async {
       if (username.text.trim().isEmpty || password.text.isEmpty) {
         isError.value = true;
@@ -127,6 +219,9 @@ class InlineAuthSection extends HookConsumerWidget {
           serverBaseUrl: resolvedBaseUrl(),
           username: username.text.trim(),
           password: password.text,
+          onAuthenticated: () {
+            if (context.mounted) TextInput.finishAutofillContext();
+          },
         );
         if (!context.mounted) return;
         password.clear();
@@ -185,29 +280,16 @@ class InlineAuthSection extends HookConsumerWidget {
       message.value = null;
     }
 
-    Future<void> onAuthModeChanged(AuthType? next) async {
-      if (next == null || next == authType) return;
-      stayOnConnectionAfterIdentityChange();
-      await ref.read(backgroundDownloadControllerProvider).changeIdentity(
-        () async {
-          if (next == AuthType.none) {
-            final store = ref.read(authCredentialsStoreProvider.notifier);
-            await store.clearUiLoginTokens();
-            await store.clearSimpleLoginCookie();
-            await store.clearBasicCredentials();
-          }
-          // No "Session expired" banner here. Nothing expired: the user just
-          // picked a different mode and is standing on the sign-in fields, so
-          // the banner only flashed across the top and then went away. A real
-          // expiry still raises it from the request paths that meet the 401.
-          ref.read(needsReauthProvider.notifier).set(false);
-          ref.read(authTypeKeyProvider.notifier).update(next);
-        },
-      );
-      if (!context.mounted) return;
+    useEffect(() {
       message.value = null;
       password.clear();
-    }
+      return null;
+    }, [authType]);
+
+    final showSignedIn = signedIn && !busy.value;
+
+    if (accountMode && showSignedIn) return const SizedBox.shrink();
+    if (hosted && authType == AuthType.none) return const SizedBox.shrink();
 
     Padding pad(Widget child) =>
         Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 4), child: child);
@@ -215,48 +297,22 @@ class InlineAuthSection extends HookConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SectionTitle(title: context.l10n.authentication),
-        pad(
-          // M3 DropdownMenu (not the legacy DropdownButtonFormField, whose menu
-          // anchors the selected item over the field and can open upward, wider
-          // than the field). Opens below, sized to the field. Keyed by authType
-          // so it re-seeds when the auth mode is changed elsewhere (e.g. logout).
-          DropdownMenu<AuthType>(
-            key: ValueKey(authType),
-            initialSelection: authType,
-            expandedInsets: EdgeInsets.zero,
-            requestFocusOnTap: false,
-            label: Text(context.l10n.authType),
-            leadingIcon: const Icon(Icons.security_rounded),
-            inputDecorationTheme: const InputDecorationTheme(
-              border: OutlineInputBorder(),
-            ),
-            dropdownMenuEntries: AuthType.values
-                .map(
-                  (t) =>
-                      DropdownMenuEntry(value: t, label: t.toLocale(context)),
-                )
-                .toList(),
-            onSelected: onAuthModeChanged,
-          ),
-        ),
+        if (!accountMode) ...[
+          SettingsGroupHeading(label: context.l10n.authentication, first: hosted),
+          if (!hosted) ...[
+            const SettingsGroupCard(children: [ConnectionAuthTypeTile()]),
+            const ConnectionAuthWebHint(),
+          ],
+        ],
         if (authType != AuthType.none) ...[
-          if (signedIn) ...[
+          if (showSignedIn) ...[
             ListTile(
-              leading: Icon(
-                Icons.check_circle_rounded,
-                color: theme.colorScheme.primary,
-              ),
               title: Text(context.l10n.connectionAuthSignedIn),
               subtitle: (storedUsername != null && storedUsername.isNotBlank)
                   ? Text(storedUsername)
                   : null,
             ),
             ListTile(
-              leading: Icon(
-                Icons.logout_rounded,
-                color: theme.colorScheme.error,
-              ),
               title: Text(
                 context.l10n.authLogout,
                 style: TextStyle(color: theme.colorScheme.error),
@@ -273,28 +329,48 @@ class InlineAuthSection extends HookConsumerWidget {
                   ),
                 ),
               ),
-            pad(
-              TextField(
-                controller: username,
-                autocorrect: false,
-                enableSuggestions: false,
-                decoration: InputDecoration(
-                  labelText: context.l10n.userName,
-                  border: const OutlineInputBorder(),
-                  prefixIcon: const Icon(Icons.person_rounded),
+            AbsorbPointer(
+              key: const ValueKey('inline_auth_fields'),
+              absorbing: busy.value,
+              child: AutofillGroup(
+                onDisposeAction: AutofillContextAction.cancel,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    pad(
+                      TextField(
+                        controller: username,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        textInputAction: TextInputAction.next,
+                        autofillHints: const [AutofillHints.username],
+                        decoration: InputDecoration(
+                          labelText: context.l10n.userName,
+                          border: const OutlineInputBorder(),
+                          prefixIcon: const Icon(FluentIcons.person_24_regular),
+                        ),
+                      ),
+                    ),
+                    pad(
+                      TextField(
+                        controller: password,
+                        obscureText: true,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        textInputAction: TextInputAction.done,
+                        autofillHints: const [AutofillHints.password],
+                        decoration: InputDecoration(
+                          labelText: context.l10n.password,
+                          border: const OutlineInputBorder(),
+                          prefixIcon: const Icon(
+                            FluentIcons.lock_closed_24_regular,
+                          ),
+                        ),
+                        onSubmitted: (_) => signIn(),
+                      ),
+                    ),
+                  ],
                 ),
-              ),
-            ),
-            pad(
-              TextField(
-                controller: password,
-                obscureText: true,
-                decoration: InputDecoration(
-                  labelText: context.l10n.password,
-                  border: const OutlineInputBorder(),
-                  prefixIcon: const Icon(Icons.lock_rounded),
-                ),
-                onSubmitted: (_) => signIn(),
               ),
             ),
             if (showAccountCodes)
@@ -305,7 +381,7 @@ class InlineAuthSection extends HookConsumerWidget {
                       onPressed: busy.value || testing.value
                           ? null
                           : () => openCodeDialog(AccountCodeMode.registration),
-                      child: Text(context.l10n.accountRegistrationTitle),
+                      child: Text(context.l10n.accountUseInviteCode),
                     ),
                     TextButton(
                       onPressed: busy.value || testing.value
@@ -337,11 +413,11 @@ class InlineAuthSection extends HookConsumerWidget {
                           : testConnection,
                       icon: testing.value
                           ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
+                              width: 18,
+                              height: 18,
+                              child: BusyCircularProgressIndicator(strokeWidth: 2),
                             )
-                          : const Icon(Icons.wifi_tethering_rounded),
+                          : const Icon(FluentIcons.wifi_1_24_regular),
                       label: Text(context.l10n.authTestConnection),
                     ),
                   ),
@@ -351,11 +427,11 @@ class InlineAuthSection extends HookConsumerWidget {
                       onPressed: (busy.value || testing.value) ? null : signIn,
                       icon: busy.value
                           ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
+                              width: 18,
+                              height: 18,
+                              child: BusyCircularProgressIndicator(strokeWidth: 2),
                             )
-                          : const Icon(Icons.login_rounded),
+                          : const Icon(FluentIcons.arrow_enter_20_regular),
                       label: Text(context.l10n.onboardingSignIn),
                     ),
                   ),

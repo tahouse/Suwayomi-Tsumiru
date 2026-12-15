@@ -10,6 +10,8 @@ import 'package:freezed_annotation/freezed_annotation.dart';
 
 import '../../../../constants/enum.dart';
 import '../../../../features/library/domain/library_search_query.dart';
+import '../../../../utils/extensions/custom_extensions.dart';
+import '../../../../utils/webui_meta/webui_meta_codec.dart';
 import 'graphql/__generated__/fragment.graphql.dart';
 
 part 'manga_model.freezed.dart';
@@ -19,46 +21,49 @@ typedef MangaDto = Fragment$MangaDto;
 
 typedef MangaBaseDto = Fragment$MangaBaseDto;
 
-/// A series' last read chapter carries only what reading progress needs.
-extension LastReadChapterProgress on Fragment$MangaDto$lastReadChapter {
-  /// Same rule as the full chapter's `hasReadingProgress`.
+extension LastReadChapterProgress on Fragment$MangaDto$user$lastReadChapter {
   bool get hasReadingProgress =>
-      isRead || lastPageRead > 0 || lastReadAt != '0';
+      user.isRead || user.lastPageRead > 0 || user.lastReadAt != '0';
 }
 
 extension MangaExtensions on MangaDto {
-  MangaMeta get metaData => MangaMeta.fromJson(
-      {for (final metaItem in meta) metaItem.key: metaItem.value});
+  MangaMeta get metaData => MangaMeta.fromJson({
+    for (final metaItem in meta) metaItem.key: metaItem.value,
+  });
 
-  /// Chapters finished. The server reports the total and the unread count, not
-  /// this, so it has to be derived.
-  int get readChapterCount => chapters.totalCount - unreadCount;
+  int get readChapterCount => chapters.totalCount - user.unreadCount;
 
-  /// Suwayomi's Local source has the fixed id "0". Its files already live on
-  /// the server, so server-download actions don't apply (Komikku hides them
-  /// for local/stub sources too — MangaScreen.kt gates on isLocalOrStub).
+  String? get webUiNotes =>
+      readWebUiValue({for (final m in meta) m.key: m.value}, 'notes');
+
+  String get displayCoverUrl => resolveDisplayCover(
+    thumbnailUrl: thumbnailUrl,
+    meta: meta.map((m) => (key: m.key, value: m.value)),
+  );
+
+  /// Version for the server cover cache key; null for custom covers, which key by URL or path.
+  String? get coverVersion =>
+      displayCoverUrl == thumbnailUrl ? thumbnailUrlLastFetched : null;
+
+  /// Suwayomi Local source ID "0" already holds server files, so server downloads do not apply.
   bool get isLocalSource => sourceId == '0';
 
-  /// Whether this manga matches [query] under the library search DSL. Used by
-  /// quick-search; the library list parses the query once instead (see
-  /// applyLibraryFilterSort).
+  /// Matches the library search DSL; list filtering should parse the query once.
   bool query([String? query]) =>
       LibrarySearchQuery.parse(query).matches(filterFields());
 
-  /// Flattened field view used by the library search DSL (see
-  /// [LibrarySearchQuery]). Resolves meta once so rating/tags come from the same
-  /// build as the rest of the fields. [trackerNames] maps tracker id → service
-  /// name so the `tracked:<service>` metatag can resolve; pass it empty (the
-  /// default) when only the bool `tracked:` form is needed.
+  /// [trackerNames] resolves `tracked:<service>`; an empty map supports only the boolean tracked: form.
   LibraryFilterFields filterFields([Map<int, String> trackerNames = const {}]) {
     final m = metaData;
     return LibraryFilterFields(
       title: title,
       author: author,
       artist: artist,
+      sourceId: sourceId,
+      description: description,
       genres: genre.toList(),
-      unreadCount: unreadCount,
-      downloadCount: downloadCount,
+      unreadCount: user.unreadCount,
+      downloadCount: user.downloadCount,
       rating: m.rating,
       userTags: m.userTags ?? const [],
       status: status.name,
@@ -90,6 +95,13 @@ abstract class MangaMeta with _$MangaMeta {
     @JsonKey(name: "flutter_readerOrientation")
     ReaderOrientation? readerOrientation,
     @JsonKey(name: "flutter_readerTapInvert") TapInvert? readerTapInvert,
+    @JsonKey(
+      name: "webUI_shouldOffsetDoubleSpreads",
+      fromJson: MangaMeta.fromJsonToBool,
+    )
+    bool? offsetDoublePages,
+    @JsonKey(name: "webUI_pageGap", fromJson: MangaMeta.fromJsonToPageGap)
+    int? pageGap,
     @JsonKey(name: "flutter_scanlator") String? scanlator,
     @JsonKey(name: "flutter_chapterListMode") ChapterListMode? chapterListMode,
     @JsonKey(name: "flutter_rating", fromJson: MangaMeta.fromJsonToInt)
@@ -101,9 +113,7 @@ abstract class MangaMeta with _$MangaMeta {
       fromJson: MangaMeta.fromJsonToStringList,
     )
     List<String>? preferredScanlators,
-    // Tsumiru-only chapter sort mode with no WebUI equivalent — see
-    // webui_chapter_sort_meta.dart, which handles webUI_sortBy/webUI_reverse
-    // separately (deliberately NOT part of this typed meta class).
+    // This Tsumiru-only sort flag is separate from webUI_sortBy/webUI_reverse.
     @JsonKey(
       name: "flutter_chapterSortIsAlphabetical",
       fromJson: MangaMeta.fromJsonToBool,
@@ -121,19 +131,20 @@ abstract class MangaMeta with _$MangaMeta {
   static int? fromJsonToInt(dynamic val) =>
       val is String ? int.tryParse(val) : null;
 
-  /// User tags are stored as a JSON string array in the (String-typed) meta
-  /// store. Bad/legacy values decode to null rather than throwing.
+  static int? fromJsonToPageGap(dynamic val) =>
+      val is String ? decodeWebUiIntOrNull(val) : null;
+
+  /// User tags are JSON arrays in string-valued meta; invalid values decode to null.
   static List<String>? fromJsonToStringList(dynamic val) {
     if (val is! String || val.isEmpty) return null;
     try {
       final decoded = jsonDecode(val);
-      return decoded is List
-          ? decoded.map((e) => e.toString()).toList()
-          : null;
+      return decoded is List ? decoded.map((e) => e.toString()).toList() : null;
     } catch (_) {
       return null;
     }
   }
+
   factory MangaMeta.fromJson(Map<String, dynamic> json) =>
       _$MangaMetaFromJson(json);
 }
@@ -151,23 +162,88 @@ extension MangaMetaPreferences on MangaMeta {
   }
 }
 
+/// Group key for chapters with no scanlator; displayed via l10n as "Unknown".
+const String kUnknownScanlatorGroup = '';
+
+String scanlatorGroupName(String? scanlator) =>
+    scanlator.isNotBlank ? scanlator! : kUnknownScanlatorGroup;
+
+bool isHiddenByScanlatorFilter({
+  required Iterable<({String key, String value})> meta,
+  required String? scanlator,
+}) {
+  List<String> preferred;
+  try {
+    preferred = MangaMeta.fromJson({
+      for (final m in meta)
+        if (m.key == MangaMetaKeys.preferredScanlators.key ||
+            m.key == MangaMetaKeys.scanlator.key)
+          m.key: m.value,
+    }).effectivePreferredScanlators;
+  } catch (_) {
+    return false;
+  }
+  if (preferred.isEmpty) return false;
+  return !preferred.contains(scanlatorGroupName(scanlator));
+}
+
+bool isVisibleInUpdates({
+  required String fetchedAt,
+  required String inLibraryAt,
+  required Iterable<({String key, String value})> meta,
+  required String? scanlator,
+}) =>
+    (int.tryParse(fetchedAt) ?? 0) > (int.tryParse(inLibraryAt) ?? 0) &&
+    !isHiddenByScanlatorFilter(meta: meta, scanlator: scanlator);
+
+/// Series with no categories belong to the default category.
+Set<int> mangaCategoryIds(MangaDto manga, int defaultCategoryId) {
+  final ids = {for (final c in manga.categories.nodes) c.id};
+  return ids.isEmpty ? {defaultCategoryId} : ids;
+}
+
+extension MangaBaseExtensions on MangaBaseDto {
+  String get displayCoverUrl => resolveDisplayCover(
+    thumbnailUrl: thumbnailUrl,
+    meta: meta.map((m) => (key: m.key, value: m.value)),
+  );
+
+  String? get coverVersion =>
+      displayCoverUrl == thumbnailUrl ? thumbnailUrlLastFetched : null;
+}
+
+/// Cover to draw: the custom link when set, else the server cover.
+String resolveDisplayCover({
+  required String? thumbnailUrl,
+  required Iterable<({String key, String value})> meta,
+}) {
+  for (final entry in meta) {
+    if (entry.key == MangaMetaKeys.customCover.key) {
+      final custom = entry.value.trim();
+      if (custom.isNotEmpty) return custom;
+      break;
+    }
+  }
+  return thumbnailUrl ?? '';
+}
+
 enum MangaMetaKeys {
+  customCover("tsumiru_customCover"),
   invertTap("flutter_readerNavigationLayoutInvert"),
   readerNavigationLayout("flutter_readerNavigationLayout"),
   readerMode("flutter_readerMode"),
   readerPadding("flutter_readerPadding"),
   readerOrientation("flutter_readerOrientation"),
   readerTapInvert("flutter_readerTapInvert"),
+  offsetDoublePages("webUI_shouldOffsetDoubleSpreads"),
+  pageGap("webUI_pageGap"),
   scanlator("flutter_scanlator"),
   chapterListMode("flutter_chapterListMode"),
   rating("flutter_rating"),
   tags("flutter_tags"),
   preferredScanlators("flutter_preferredScanlators"),
-  // Tsumiru-only chapter sort mode with no WebUI equivalent — see
-  // webui_chapter_sort_meta.dart, which deliberately does NOT route the
-  // webUI_sortBy/webUI_reverse keys through this enum (foreign namespace).
-  chapterSortAlphabetical("flutter_chapterSortIsAlphabetical"),
-  ;
+  // Keep this Tsumiru-only flag separate from the WebUI sort keys.
+  chapterSortAlphabetical("flutter_chapterSortIsAlphabetical");
 
   const MangaMetaKeys(this.key);
   final String key;

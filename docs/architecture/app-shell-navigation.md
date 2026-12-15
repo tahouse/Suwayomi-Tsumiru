@@ -9,7 +9,7 @@ App bootstrap, the `go_router` typed route tree, and the stateful navigation she
 | Path | Responsibility |
 |---|---|
 | `lib/main.dart` | Bootstrap: Hive init, auth migration, auth preload, `ProviderContainer` setup, `runApp` |
-| `lib/src/sorayomi.dart` | Root widget `Sorayomi`; wires `GraphQLProvider`, `MaterialApp.router`, theming, locale, `ReauthBannerHost` |
+| `lib/src/tsumiru_app.dart` | Root widget `TsumiruApp`; wires `GraphQLProvider`, `MaterialApp.router`, theming, locale, `ReauthBannerHost` |
 | `lib/src/routes/router_config.dart` | `@riverpod routerConfig` `GoRouter`; typed `ShellRoute`/`GoRoute` defs; `Routes` constants; navigator keys |
 | `lib/src/routes/router_config.g.dart` | Generated `$appRoutes` (build_runner) |
 | `lib/src/routes/sub_routes/*.dart` | `part` files, one per nav section |
@@ -26,11 +26,11 @@ App bootstrap, the `go_router` typed route tree, and the stateful navigation she
 4. `migrateBasicAuthCredentials` — one-shot legacy basic-auth → secure storage migration (non-fatal).
 5. `Future.wait([authCredentialsStoreProvider.future, credentialsProvider.future])` — both auth providers loaded **before first frame** (prevents tokenless image requests caching as 401s).
 6. `container.read(authCoordinatorProvider.notifier)` — eagerly construct so the proactive-refresh listener is live before any image request.
-7. `runApp(UncontrolledProviderScope(container, child: Sorayomi()))`.
+7. `runApp(UncontrolledProviderScope(container, child: TsumiruApp()))`.
 
 Initial location: `/library/0`.
 
-`Sorayomi.build()` wraps: `GraphQLProvider` → `MaterialApp.router` → `FToastBuilder` → `ReauthBannerHost`.
+`TsumiruApp.build()` wraps: `GraphQLProvider` → `MaterialApp.router` → `FToastBuilder` → `ReauthBannerHost`.
 
 ## Routing
 
@@ -56,11 +56,30 @@ Navigator keys: `rootNavigatorKey`, `_quickOpenNavigatorKey` (also `$parentNavig
 
 Navigation is always typed: `const FooRoute(...).go(context)` / `.push(context)` — no string-based navigation.
 
+In wide layouts the navigation and detail shells wrap only the content column in
+`Scaffold`. Banners and snackbars render there, right of the rail and below the top bar.
+
 ## Screen-size split
 
 - **Phone** (< 600): `SmallScreenNavigationBar` (M3 bottom bar), 5 items (History omitted — lives under More).
 - **Tablet** (≥ 600, `context.isTablet`): `BigScreenNavigationBar` (`NavigationRail`), 6 items incl. History.
 - **Desktop** (≥ 1200, `context.isDesktop`): rail is **extended** (256px) with logo + title in `leading`.
+
+## Desktop page frame
+
+`lib/src/widgets/desktop/desktop_page_frame.dart` supplies the shared page frame.
+`DesktopPageLayout.standard` adds a 16 px start (left in LTR) and top inset;
+`header` keeps the start inset and lets `DesktopPageHeader` add the 16 px gap
+below the header; `fullBleed` adds neither inset. Page-line helpers align content
+within these variants.
+
+Page scroll views reserve a global 14 px scrollbar gutter (10 px thumb plus
+4 px clearance). Full-bleed scroll views keep edge-to-edge backgrounds and apply
+the clearance to their content instead.
+
+`desktop_top_bar.dart` keeps search and actions on one row. Search has a shared
+200 px minimum and 320 px preferred width; icon actions form a group of 40 px
+buttons, with 10 px gaps between the search and action groups.
 
 ## Gotchas
 

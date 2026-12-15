@@ -11,11 +11,13 @@ import 'package:http/http.dart' as http;
 CacheManager createCoverCacheManager({String? serverOrigin}) =>
     _BrowserImageCacheManager(_ServerImageClient(serverOrigin));
 
+CacheManager createServerPageCacheManager() => DefaultCacheManager();
+
 class _ServerImageClient extends http.BaseClient {
   _ServerImageClient(this.serverOrigin);
 
   final String? serverOrigin;
-  final _server = BrowserClient()..withCredentials = true;
+  final _server = BrowserClient()..withCredentials = false;
   final _external = BrowserClient();
 
   @override
@@ -27,13 +29,6 @@ class _ServerImageClient extends http.BaseClient {
         uri.host.isNotEmpty &&
         uri.origin == serverOrigin;
     return (isServer ? _server : _external).send(request);
-  }
-
-  @override
-  void close() {
-    _server.close();
-    _external.close();
-    super.close();
   }
 }
 
@@ -48,9 +43,7 @@ class _BrowserImageCacheManager extends CacheManager {
 
   final http.Client client;
 
+  // Replaced managers may still have active loads; closing their client/store would fail them.
   @override
-  Future<void> dispose() async {
-    client.close();
-    await super.dispose();
-  }
+  Future<void> dispose() async {}
 }

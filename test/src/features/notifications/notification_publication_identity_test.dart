@@ -93,7 +93,9 @@ class _Client extends NotificationBackgroundClient {
           fetchedAt: 200,
           mangaTitle: 'A private title',
           thumbnailUrl: '/cover',
+          coverVersion: null,
           categoryIds: <int>{},
+          hiddenByScanlatorFilter: false,
         ),
       ],
       hasNextPage: false,
@@ -102,7 +104,7 @@ class _Client extends NotificationBackgroundClient {
   }
 
   @override
-  Future<List<int>?> fetchCover(String thumbnailUrl) async {
+  Future<List<int>?> fetchCover(String cover, {String? coverVersion}) async {
     await _delay('cover');
     return [1, 2, 3];
   }
@@ -136,6 +138,8 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    final previousPaths = PathProviderPlatform.instance;
+    addTearDown(() => PathProviderPlatform.instance = previousPaths);
     PathProviderPlatform.instance = _Directories(
       (await Directory.systemTemp.createTemp('notification-owner-')).path,
     );
@@ -146,7 +150,7 @@ void main() {
     await store.writeTokenRecord(_token('A'));
     if (!seed) {
       await store.writeWatermark(
-        _config('A').sessionFingerprint!,
+        _config('A'),
         const NewChapterWatermark(fetchedAt: 100),
       );
     }
@@ -158,7 +162,7 @@ void main() {
     await store.writeConfig(_config('B'));
     await store.writeTokenRecord(_token('B'));
     await store.writeWatermark(
-      _config('B').sessionFingerprint!,
+      _config('B'),
       const NewChapterWatermark(fetchedAt: 999),
     );
     await store.writeOutbox(
@@ -169,10 +173,12 @@ void main() {
       ),
     );
   });
-  for (final stage in ['seed', 'page', 'cover']) {
-    test(
-      'late A $stage cannot publish or overwrite B delivery state',
-      () async {
+  test(
+    'late runs and account changes cannot publish across sessions',
+    () async {
+      // A run that stalls at each stage, then the account switches to B: its
+      // late work must neither publish nor overwrite B's delivery state.
+      for (final stage in ['seed', 'page', 'cover']) {
         final store = await setupA(seed: stage == 'seed');
         final client = _Client(stage);
         final notifier = _Notifier();
@@ -186,20 +192,22 @@ void main() {
         await client.started.future;
         await switchToB();
         client.release.complete();
-        expect(await run, isTrue);
+        expect(await run, isTrue, reason: stage);
         final current = await NotificationStateStore.open();
-        expect(notifier.titles, isEmpty);
+        expect(notifier.titles, isEmpty, reason: stage);
         expect(
-          current.readWatermark(_config('B').sessionFingerprint!).fetchedAt,
+          current.readWatermark(_config('B')).fetchedAt,
           999,
+          reason: stage,
         );
-        expect(current.readOutbox()!.matchesConfig(_config('B')), isTrue);
-      },
-    );
-  }
-  test(
-    'account configuration waits for an admitted publication to finish',
-    () async {
+        expect(
+          current.readOutbox()!.matchesConfig(_config('B')),
+          isTrue,
+          reason: stage,
+        );
+      }
+
+      // An account configuration waits for an admitted publication to finish.
       final store = await setupA();
       final notifier = _Notifier()..release = Completer<void>();
       final run = runNewChapters(
@@ -220,7 +228,7 @@ void main() {
       final current = await NotificationStateStore.open();
       expect(notifier.titles, ['A private title']);
       expect(
-        current.readWatermark(_config('B').sessionFingerprint!).fetchedAt,
+        current.readWatermark(_config('B')).fetchedAt,
         999,
       );
       expect(current.readOutbox()!.matchesConfig(_config('B')), isTrue);

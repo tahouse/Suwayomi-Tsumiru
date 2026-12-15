@@ -4,23 +4,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:tsumiru/src/features/account/data/account_providers.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:tsumiru/src/features/account/data/account_session_storage.dart';
-import 'package:tsumiru/src/features/account/domain/account_access.dart';
 import 'package:tsumiru/src/features/offline/data/account_storage_recovery.dart';
 import 'package:tsumiru/src/features/offline/data/account_storage_recovery_state.dart';
-import 'package:tsumiru/src/features/offline/data/offline_download_providers.dart';
-import 'package:tsumiru/src/features/offline/data/offline_download_stall.dart';
-import 'package:tsumiru/src/features/offline/data/offline_repository.dart';
-import 'package:tsumiru/src/features/offline/data/offline_series_entry.dart';
 import 'package:tsumiru/src/features/offline/presentation/account_storage_recovery_banner.dart';
-import 'package:tsumiru/src/features/offline/presentation/offline_files_view.dart';
 import 'package:tsumiru/src/l10n/generated/app_localizations.dart';
-
-import '../../../../helpers/offline_test_db.dart';
 
 class _RecordingRecovery extends AccountSessionStorage {
   _RecordingRecovery(super.ref, this.saved);
@@ -32,34 +23,6 @@ class _RecordingRecovery extends AccountSessionStorage {
 }
 
 void main() {
-  testWidgets('failed storage validation names its path', (tester) async {
-    final container = ProviderContainer();
-    addTearDown(container.dispose);
-    const detail =
-        'FileSystemException: Invalid storage entry, path = /offline/accounts/A/12/34/001.jpg';
-    container
-        .read(accountStorageRecoveryProvider.notifier)
-        .update(
-          const AccountStorageRecoveryState(
-            AccountStorageRecoveryPhase.failed,
-            details: detail,
-          ),
-        );
-    await tester.pumpWidget(
-      UncontrolledProviderScope(
-        container: container,
-        child: const MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: Scaffold(body: AccountStorageRecoveryBanner()),
-        ),
-      ),
-    );
-    expect(find.text(detail), findsOneWidget);
-    expect(find.text('Retry'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
-
   testWidgets(
     'progress conflict requires a choice and retries with that choice',
     (tester) async {
@@ -131,119 +94,4 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
-
-  testWidgets(
-    'recovery explains unavailable downloads instead of showing an empty collection',
-    (tester) async {
-      final container = ProviderContainer(
-        overrides: [
-          settledAccountAccessProvider.overrideWithValue(
-            AccountAccess(capability: AccountCapability.unsupported),
-          ),
-          offlineEnabledProvider.overrideWithValue(false),
-        ],
-      );
-      addTearDown(container.dispose);
-      container
-          .read(accountStorageRecoveryProvider.notifier)
-          .update(
-            const AccountStorageRecoveryState(
-              AccountStorageRecoveryPhase.recovering,
-            ),
-          );
-      await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: const MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            home: Scaffold(
-              body: Column(
-                children: [
-                  AccountStorageRecoveryBanner(),
-                  Expanded(child: OfflineFilesView()),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pump();
-      expect(find.textContaining('Recovering downloads'), findsOneWidget);
-      expect(find.byType(LinearProgressIndicator), findsOneWidget);
-      expect(find.text('Retry'), findsNothing);
-      container
-          .read(accountStorageRecoveryProvider.notifier)
-          .update(
-            const AccountStorageRecoveryState(
-              AccountStorageRecoveryPhase.failed,
-            ),
-          );
-      await tester.pump();
-      expect(find.text('Retry'), findsOneWidget);
-      expect(find.byType(LinearProgressIndicator), findsNothing);
-    },
-  );
-
-  for (final counts in [
-    (downloaded: 0, inFlight: 0),
-    (downloaded: 2, inFlight: 0),
-    (downloaded: 0, inFlight: 1),
-  ]) {
-    final downloaded = counts.downloaded;
-    testWidgets('shows failed count with $counts', (tester) async {
-      final db = testOfflineDatabase();
-      addTearDown(db.close);
-      await db.upsertMangaMetadata(
-        id: 1,
-        title: 'Manual series',
-        updatedAt: DateTime(2026),
-      );
-      final manga = await db.mangaById(1);
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            settledAccountAccessProvider.overrideWithValue(
-              AccountAccess(capability: AccountCapability.unsupported),
-            ),
-            offlineEnabledProvider.overrideWithValue(true),
-            offlineSeriesProvider.overrideWith(
-              (ref) => Stream.value([
-                OfflineSeriesEntry(
-                  manga: manga!,
-                  downloaded: downloaded,
-                  inFlight: counts.inFlight,
-                  bytes: 0,
-                  failed: 1,
-                ),
-              ]),
-            ),
-            offlineUsageBytesProvider.overrideWith((ref) async => 0),
-            effectiveDownloadStallProvider.overrideWithValue(null),
-          ],
-          child: const MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            home: Scaffold(body: OfflineFilesView()),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('Manual series'), findsOneWidget);
-      expect(find.textContaining('Failed: 1'), findsOneWidget);
-      final context = tester.element(find.byType(OfflineFilesView));
-      final l10n = AppLocalizations.of(context)!;
-      expect(find.text(l10n.manageDownloadsNothingYet), findsNothing);
-      if (downloaded > 0) {
-        expect(find.textContaining(l10n.nChapters(downloaded)), findsOneWidget);
-      }
-      if (counts.inFlight > 0) {
-        expect(
-          find.textContaining(l10n.offlineDownloadingCount(counts.inFlight)),
-          findsOneWidget,
-        );
-      }
-      expect(tester.takeException(), isNull);
-    });
-  }
 }

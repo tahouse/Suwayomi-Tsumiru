@@ -4,12 +4,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../constants/enum.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../utils/motion/reduce_motion.dart';
+import '../../../../../widgets/organizer_heading.dart';
 import '../../../../tracking/data/tracker_repository.dart';
 import 'library_manga_badges.dart';
 import 'library_manga_display.dart';
@@ -17,9 +19,8 @@ import 'library_manga_filter.dart';
 import 'library_manga_group.dart';
 import 'library_manga_sort_tile.dart';
 
-/// Sort-key display order. Kept separate from the
-/// `MangaSort` enum declaration because that is persisted by index.
-const List<MangaSort> _sortDisplayOrder = [
+/// Display order is separate from MangaSort because enum indices are persisted.
+const List<MangaSort> librarySortDisplayOrder = [
   MangaSort.alphabetical,
   MangaSort.rating,
   MangaSort.totalChapters,
@@ -41,7 +42,7 @@ class LibraryMangaOrganizer extends ConsumerWidget {
     final hasTrackers =
         ref.watch(loggedInTrackersProvider).value?.isNotEmpty ?? false;
     return DefaultTabController(
-      length: 5,
+      length: 4,
       animationDuration: context.reduceMotion
           ? Duration.zero
           : kTabScrollDuration,
@@ -50,9 +51,7 @@ class LibraryMangaOrganizer extends ConsumerWidget {
   }
 }
 
-/// The organizer sizes itself to the ACTIVE tab's content (up to 72% of the
-/// screen, then scrolls), animating the height as you move between tabs — so
-/// the sheet is short for Group and taller for Sort instead of a fixed panel.
+/// Sizes to the active tab, capped at 72% of screen height.
 class _OrganizerBody extends StatelessWidget {
   const _OrganizerBody({required this.hasTrackers});
   final bool hasTrackers;
@@ -63,20 +62,15 @@ class _OrganizerBody extends StatelessWidget {
     final maxHeight = MediaQuery.sizeOf(context).height * 0.72;
     final tabs = <Widget>[
       const LibraryMangaFilter(),
-      // Sort — display order: Alphabetical, Total
-      // chapters, Last read, Last update, Unread, Latest chapter, Chapter fetch
-      // date, Date added, [Tracker score], Random. (Enum declaration order
-      // differs because prefs are stored by index.)
       ListView(
         shrinkWrap: true,
         children: [
-          for (final sortType in _sortDisplayOrder)
+          for (final sortType in librarySortDisplayOrder)
             if (sortType != MangaSort.trackerScore || hasTrackers)
               LibraryMangaSortTile(sortType: sortType),
         ],
       ),
-      const LibraryMangaDisplay(),
-      const LibraryMangaBadges(),
+      _DisplayTab(),
       const LibraryMangaGroup(),
     ];
     return SafeArea(
@@ -85,24 +79,16 @@ class _OrganizerBody extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           TabBar(
-            // Non-scrollable tabs: fill alignment keeps the selection underline
-            // aligned under every tab (the global theme defaults to
-            // TabAlignment.center for the scrollable category tabs).
+            // Fill alignment overrides the theme's centered alignment for scrollable tabs.
             tabAlignment: TabAlignment.fill,
             tabs: [
               Tab(text: context.l10n.filter),
               Tab(text: context.l10n.sort),
               Tab(text: context.l10n.display),
-              Tab(text: context.l10n.badges),
               Tab(text: context.l10n.group),
             ],
           ),
-          // Rebuild + animate the height whenever the active tab changes.
-          // Flexible, not a bare child: the 72% cap is measured against the
-          // whole screen, but the space actually handed to the sheet shrinks
-          // when something above it appears — the "Updating library" strip is
-          // a sibling of the page content. Without this the column overflows
-          // by whatever that strip costs.
+          // Flexible also respects space taken by siblings such as the updating banner.
           Flexible(
             child: AnimatedBuilder(
               animation: controller,
@@ -125,4 +111,31 @@ class _OrganizerBody extends StatelessWidget {
       ),
     );
   }
+}
+
+// One outer scrollable owns both nested display and badge lists.
+class _DisplayTab extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      shrinkWrap: true,
+      children: [
+        const LibraryMangaDisplay(scrollable: false),
+        OrganizerHeading(context.l10n.badges),
+        const LibraryMangaBadges(scrollable: false),
+      ],
+    );
+  }
+}
+
+class LibraryOrganizerButton extends StatelessWidget {
+  const LibraryOrganizerButton({super.key, required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    onPressed: onPressed,
+    icon: const Icon(FluentIcons.filter_24_regular),
+  );
 }

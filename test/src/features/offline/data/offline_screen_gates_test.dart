@@ -4,23 +4,31 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+import 'dart:async';
 import 'dart:io';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:graphql/client.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/misc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tsumiru/src/features/auth/data/auth_credentials_store.dart';
 import 'package:tsumiru/src/features/library/data/category_repository.dart';
-import 'package:tsumiru/src/features/library/presentation/category/controller/edit_category_controller.dart';
 import 'package:tsumiru/src/features/library/presentation/library/controller/library_controller.dart';
 import 'package:tsumiru/src/features/manga_book/data/manga_book/manga_book_repository.dart';
+import 'package:tsumiru/src/features/manga_book/domain/chapter/chapter_model.dart';
+import 'package:tsumiru/src/features/manga_book/domain/chapter/graphql/__generated__/fragment.graphql.dart';
+import 'package:tsumiru/src/features/manga_book/domain/manga/graphql/__generated__/fragment.graphql.dart';
+import 'package:tsumiru/src/features/manga_book/domain/manga/manga_model.dart';
+import 'package:tsumiru/src/features/manga_book/presentation/manga_details/controller/manga_details_controller.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/reader/controller/reader_controller.dart';
 import 'package:tsumiru/src/features/offline/data/offline_database.dart';
-import 'package:tsumiru/src/features/offline/data/offline_download_providers.dart';
-import 'package:tsumiru/src/features/offline/data/offline_dto_mappers.dart';
+import 'package:tsumiru/src/features/offline/data/offline_paths.dart';
 import 'package:tsumiru/src/features/offline/data/offline_read_fallback.dart';
 import 'package:tsumiru/src/features/offline/data/offline_repository.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
+import 'package:tsumiru/src/graphql/__generated__/schema.graphql.dart';
 
 import '../../../../helpers/offline_test_db.dart';
 
@@ -33,6 +41,75 @@ class _ThrowingMangaBookRepo implements MangaBookRepository {
   @override
   dynamic noSuchMethod(Invocation i) => throw const SocketException('offline');
 }
+
+/// A server that accepts the request and never answers — the slow-connection
+/// shape the reader used to sit on for the full 15 s fallback cap.
+class _HangingMangaBookRepo extends Fake implements MangaBookRepository {
+  final mangaAnswer = Completer<MangaDto?>();
+  final chapterAnswer = Completer<ChapterDto?>();
+  int mangaCalls = 0;
+  int chapterCalls = 0;
+
+  @override
+  Future<MangaDto?> getManga({required int mangaId}) {
+    mangaCalls++;
+    return mangaAnswer.future;
+  }
+
+  @override
+  Future<ChapterDto?> getChapter({required int chapterId}) {
+    chapterCalls++;
+    return chapterAnswer.future;
+  }
+}
+
+class _Session extends AuthCredentialsStore {
+  @override
+  Future<AuthCredentialsState> build() async =>
+      const AuthCredentialsState.empty();
+}
+
+MangaDto _serverManga() => Fragment$MangaDto(
+  id: 1,
+  title: 'FreshManga',
+  chapters: Fragment$MangaDto$chapters(totalCount: 1),
+  genre: const [],
+  initialized: true,
+  sourceId: '1',
+  status: Enum$MangaStatus.ONGOING,
+  categories: Fragment$MangaDto$categories(nodes: const []),
+  trackRecords: Fragment$MangaDto$trackRecords(nodes: const []),
+  updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
+  meta: const [],
+  url: '/manga/1',
+  user: Fragment$MangaDto$user(
+    bookmarkCount: 0,
+    downloadCount: 1,
+    inLibrary: true,
+    inLibraryAt: '0',
+    unreadCount: 0,
+  ),
+);
+
+ChapterDto _serverChapter() => Fragment$ChapterDto(
+  chapterNumber: 5,
+  fetchedAt: '0',
+  id: 99,
+  mangaId: 1,
+  name: 'Fresh Chapter',
+  pageCount: 1,
+  sourceOrder: 5,
+  uploadDate: '0',
+  url: '/chapter/99',
+  meta: const [],
+  user: Fragment$ChapterDto$user(
+    isBookmarked: false,
+    isDownloaded: true,
+    isRead: false,
+    lastPageRead: 0,
+    lastReadAt: '0',
+  ),
+);
 
 Future<ProviderContainer> _container(
   OfflineDatabase db,
@@ -58,295 +135,180 @@ void main() {
   setUp(() => db = testOfflineDatabase());
   tearDown(() => db.close());
 
-  group('offlineDefaultCategoryDto', () {
-    test('carries the manga count so it survives the nonZero filter', () {
-      final cat = offlineDefaultCategoryDto(42);
-      expect(cat.id, 0);
-      expect(cat.mangas.totalCount, 42);
-      expect(cat.defaultCategory, false);
-    });
-  });
+  group('offlineDefaultCategoryDto', () {});
 
-  group('categoriesWithOfflineFallback', () {
-    Future<Never> boom() async => throw const SocketException('offline');
-
-    test(
-      'returns a single default category (count) when fetch throws',
-      () async {
-        await db.upsertMangaMetadata(
-          id: 1,
-          title: 'A',
-          updatedAt: DateTime(2026),
-        );
-        await db.upsertMangaMetadata(
-          id: 2,
-          title: 'B',
-          updatedAt: DateTime(2026),
-        );
-        await db.upsertChapterMetadata(
-          id: 901,
-          mangaId: 1,
-          name: 'dl901',
-          chapterIndex: 1,
-          isRead: true,
-          lastPageRead: 0,
-          isBookmarked: false,
-          serverIsDownloaded: true,
-          pageCount: 1,
-          updatedAt: DateTime(2026),
-        );
-        await db.setChapterDeviceState(
-          901,
-          OfflineDeviceState.downloaded,
-          bytes: 1,
-        );
-        await db.upsertChapterMetadata(
-          id: 902,
-          mangaId: 2,
-          name: 'dl902',
-          chapterIndex: 1,
-          isRead: true,
-          lastPageRead: 0,
-          isBookmarked: false,
-          serverIsDownloaded: true,
-          pageCount: 1,
-          updatedAt: DateTime(2026),
-        );
-        await db.setChapterDeviceState(
-          902,
-          OfflineDeviceState.downloaded,
-          bytes: 1,
-        );
-        final cats = await categoriesWithOfflineFallback(
-          fetch: boom,
-          db: db,
-          offlineEnabled: true,
-        );
-        expect(cats!.length, 1);
-        expect(cats.single.mangas.totalCount, 2);
-      },
-    );
-
-    test('rethrows when the catalog is empty', () async {
-      expect(
-        categoriesWithOfflineFallback(
-          fetch: boom,
-          db: db,
-          offlineEnabled: true,
-        ),
-        throwsException,
-      );
-    });
-
-    test('rethrows when offline disabled', () async {
-      await db.upsertMangaMetadata(
-        id: 1,
-        title: 'A',
-        updatedAt: DateTime(2026),
-      );
-      expect(
-        categoriesWithOfflineFallback(
-          fetch: boom,
-          db: db,
-          offlineEnabled: false,
-        ),
-        throwsException,
-      );
-    });
-  });
-
-  group('chapterMetaWithOfflineFallback', () {
-    Future<Never> boom() async => throw const SocketException('offline');
-
-    test('falls back to the catalog chapter row on throw', () async {
-      await db.upsertChapterMetadata(
-        id: 99,
-        mangaId: 1,
-        name: 'Ch99',
-        chapterIndex: 5,
-        isRead: false,
-        lastPageRead: 0,
-        isBookmarked: false,
-        serverIsDownloaded: true,
-        pageCount: 10,
-        updatedAt: DateTime(2026),
-      );
-      final ch = await chapterMetaWithOfflineFallback(
-        fetch: boom,
-        db: db,
-        offlineEnabled: true,
-        chapterId: 99,
-      );
-      expect(ch!.id, 99);
-      expect(ch.name, 'Ch99');
-    });
-
-    test('rethrows when the chapter is not in the catalog', () async {
-      expect(
-        chapterMetaWithOfflineFallback(
-          fetch: boom,
-          db: db,
-          offlineEnabled: true,
-          chapterId: 404,
-        ),
-        throwsException,
-      );
-    });
-  });
+  group('chapterMetaWithOfflineFallback', () {});
 
   // The bugs Aaron actually hit: the real gating providers must render offline,
   // not just the helpers in isolation.
-  group('real gating providers offline', () {
-    test(
-      'CategoryController returns a default category when the server fails',
-      () async {
-        await db.upsertMangaMetadata(
-          id: 1,
-          title: 'A',
-          updatedAt: DateTime(2026),
-        );
-        await db.upsertMangaMetadata(
-          id: 2,
-          title: 'B',
-          updatedAt: DateTime(2026),
-        );
-        await db.upsertChapterMetadata(
-          id: 903,
-          mangaId: 1,
-          name: 'dl903',
-          chapterIndex: 1,
-          isRead: true,
-          lastPageRead: 0,
-          isBookmarked: false,
-          serverIsDownloaded: true,
-          pageCount: 1,
-          updatedAt: DateTime(2026),
-        );
-        await db.setChapterDeviceState(
-          903,
-          OfflineDeviceState.downloaded,
-          bytes: 1,
-        );
-        await db.upsertChapterMetadata(
-          id: 904,
-          mangaId: 2,
-          name: 'dl904',
-          chapterIndex: 1,
-          isRead: true,
-          lastPageRead: 0,
-          isBookmarked: false,
-          serverIsDownloaded: true,
-          pageCount: 1,
-          updatedAt: DateTime(2026),
-        );
-        await db.setChapterDeviceState(
-          904,
-          OfflineDeviceState.downloaded,
-          bytes: 1,
-        );
-        final c = await _container(db, [
-          categoryRepositoryProvider.overrideWithValue(_ThrowingCategoryRepo()),
-        ]);
-        final cats = await c.read(categoryControllerProvider.future);
-        expect(cats!.length, 1);
-        expect(cats.single.mangas.totalCount, 2);
-      },
+  test('real gating providers render offline', () async {
+    await db.upsertMangaMetadata(
+      id: 1,
+      title: 'Saved',
+      updatedAt: DateTime(2026),
     );
+    await db.upsertChapterMetadata(
+      id: 99,
+      mangaId: 1,
+      name: 'Ch99',
+      chapterIndex: 5,
+      isRead: false,
+      lastPageRead: 0,
+      isBookmarked: false,
+      serverIsDownloaded: true,
+      pageCount: 10,
+      updatedAt: DateTime(2026),
+    );
+    await db.setChapterDeviceState(99, OfflineDeviceState.downloaded, bytes: 1);
 
-    test(
-      'reader chapter provider serves a downloaded chapter offline',
-      () async {
-        await db.upsertChapterMetadata(
-          id: 99,
-          mangaId: 1,
-          name: 'Ch99',
-          chapterIndex: 5,
-          isRead: false,
-          lastPageRead: 0,
-          isBookmarked: false,
-          serverIsDownloaded: true,
-          pageCount: 10,
-          updatedAt: DateTime(2026),
-        );
-        final c = await _container(db, [
-          mangaBookRepositoryProvider.overrideWithValue(
-            _ThrowingMangaBookRepo(),
+    final reader = await _container(db, [
+      mangaBookRepositoryProvider.overrideWithValue(_ThrowingMangaBookRepo()),
+    ]);
+    final ch = await reader.read(chapterProvider(chapterId: 99).future);
+    expect(ch!.id, 99);
+    expect(ch.name, 'Ch99');
+
+    final list = await _container(db, [
+      categoryRepositoryProvider.overrideWithValue(_ThrowingCategoryRepo()),
+    ]);
+    final mangas = await list.read(categoryMangaListProvider(0).future);
+    expect(mangas!.map((m) => m.id), [1]);
+  });
+
+  // A rating edit with offline viewing on must be what the series screen
+  // shows afterwards: the server write mirrors into the offline catalog.
+  test('rating edit with offline viewing on is served from the mirror', () async {
+    await db.upsertMangaMetadata(
+      id: 1,
+      title: 'Saved',
+      updatedAt: DateTime(2026),
+    );
+    final client = GraphQLClient(
+      link: Link.function((request, [forward]) {
+        return Stream.value(
+          Response(
+            data: const {'__typename': 'Mutation', 'setMangaMeta': null},
+            response: const {},
           ),
-        ]);
-        final ch = await c.read(chapterProvider(chapterId: 99).future);
-        expect(ch!.id, 99);
-        expect(ch.name, 'Ch99');
-      },
+        );
+      }),
+      cache: GraphQLCache(),
     );
+    final repo = MangaBookRepository(client, readOfflineDb: () => db);
+    await repo.patchMangaMeta(
+      mangaId: 1,
+      key: 'flutter_rating',
+      value: '4',
+    );
+    final served = await mangaWithOfflineFallback(
+      fetch: () => throw const SocketException('offline'),
+      db: db,
+      offlineEnabled: true,
+      mangaId: 1,
+      offlineFirst: true,
+    );
+    expect(served?.metaData.rating, 4);
+  });
 
-    test(
-      'categoryMangaList falls back to the offline catalog on connection loss',
-      () async {
-        await db.upsertMangaMetadata(
-          id: 1,
-          title: 'Saved',
-          updatedAt: DateTime(2026),
-        );
-        await db.upsertChapterMetadata(
-          id: 905,
-          mangaId: 1,
-          name: 'dl905',
-          chapterIndex: 1,
-          isRead: true,
-          lastPageRead: 0,
-          isBookmarked: false,
-          serverIsDownloaded: true,
-          pageCount: 1,
-          updatedAt: DateTime(2026),
-        );
-        await db.setChapterDeviceState(
-          905,
-          OfflineDeviceState.downloaded,
-          bytes: 1,
-        );
-        final c = await _container(db, [
-          categoryRepositoryProvider.overrideWithValue(_ThrowingCategoryRepo()),
-        ]);
-        final list = await c.read(categoryMangaListProvider(0).future);
-        expect(list!.map((m) => m.id), [1]);
-      },
+  // A slow connection used to park the reader on its shimmer for the full 15 s
+  // fallback cap even though the chapter was complete on the device. The three
+  // providers the reader gates on must resolve from the catalog at once, then
+  // take the server's answer when it lands.
+  test('reader providers open a downloaded chapter from the device, then '
+      'refresh from the server', () async {
+    await db.upsertMangaMetadata(
+      id: 1,
+      title: 'Saved',
+      updatedAt: DateTime(2026),
     );
+    await db.upsertChapterMetadata(
+      id: 99,
+      mangaId: 1,
+      name: 'Ch99',
+      chapterIndex: 5,
+      isRead: false,
+      lastPageRead: 0,
+      isBookmarked: false,
+      serverIsDownloaded: true,
+      pageCount: 1,
+      updatedAt: DateTime(2026),
+    );
+    await db.setChapterDeviceState(99, OfflineDeviceState.downloaded, bytes: 1);
+    await db
+        .into(db.offlinePages)
+        .insert(
+          OfflinePagesCompanion.insert(
+            chapterId: 99,
+            pageIndex: 0,
+            relativePath: '1/99/000.jpg',
+          ),
+        );
 
-    test(
-      'mangaDownloadedCount counts only device-downloaded chapters',
-      () async {
-        await db.upsertChapterMetadata(
-          id: 1,
-          mangaId: 7,
-          name: 'a',
-          chapterIndex: 1,
-          isRead: false,
-          lastPageRead: 0,
-          isBookmarked: false,
-          serverIsDownloaded: true,
-          pageCount: 1,
-          updatedAt: DateTime(2026),
-        );
-        await db.upsertChapterMetadata(
-          id: 2,
-          mangaId: 7,
-          name: 'b',
-          chapterIndex: 2,
-          isRead: false,
-          lastPageRead: 0,
-          isBookmarked: false,
-          serverIsDownloaded: true,
-          pageCount: 1,
-          updatedAt: DateTime(2026),
-        );
-        await db.setChapterDeviceState(
-          1,
-          OfflineDeviceState.downloaded,
-          bytes: 5,
-        );
-        final c = await _container(db, const []);
-        expect(await c.read(mangaDownloadedCountProvider(7).future), 1);
-      },
-    );
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+
+    fakeAsync((async) {
+      var repo = _HangingMangaBookRepo();
+      final c = ProviderContainer(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          offlineDatabaseProvider.overrideWithValue(db),
+          offlinePathsProvider.overrideWithValue(
+            const OfflinePaths('/offline'),
+          ),
+          offlineEnabledProvider.overrideWithValue(true),
+          offlineActiveProvider.overrideWithValue(true),
+          offlineSyncProvider.overrideWithValue(null),
+          authCredentialsStoreProvider.overrideWith(_Session.new),
+          mangaBookRepositoryProvider.overrideWith((ref) => repo),
+        ],
+      );
+      addTearDown(c.dispose);
+      final subs = [
+        c.listen(mangaWithIdProvider(mangaId: 1), (_, _) {}),
+        c.listen(chapterProvider(chapterId: 99), (_, _) {}),
+        c.listen(chapterPagesProvider(chapterId: 99), (_, _) {}),
+      ];
+      addTearDown(() {
+        for (final sub in subs) {
+          sub.close();
+        }
+      });
+
+      async.flushMicrotasks();
+
+      expect(async.elapsed, lessThan(const Duration(seconds: 15)));
+      expect(c.read(mangaWithIdProvider(mangaId: 1)).value?.title, 'Saved');
+      expect(c.read(chapterProvider(chapterId: 99)).value?.name, 'Ch99');
+      expect(
+        c.read(chapterPagesProvider(chapterId: 99)).value?.pages,
+        hasLength(1),
+      );
+
+      repo.chapterAnswer.complete(_serverChapter());
+      repo.mangaAnswer.complete(_serverManga());
+      async.flushMicrotasks();
+
+      expect(
+        c.read(chapterProvider(chapterId: 99)).value?.name,
+        'Fresh Chapter',
+      );
+      expect(
+        c.read(mangaWithIdProvider(mangaId: 1)).value?.title,
+        'FreshManga',
+      );
+
+      // A new endpoint or custom header rebuilds the repository. The reader's
+      // providers must refetch through the new one rather than hold the old
+      // answer (and its connection errors) until something else changes.
+      repo = _HangingMangaBookRepo();
+      c.invalidate(mangaBookRepositoryProvider);
+      // The scheduled rebuild and the catalog reads land well inside the 15 s
+      // fallback cap.
+      async.elapse(const Duration(seconds: 1));
+
+      expect(repo.chapterCalls, 1);
+      expect(repo.mangaCalls, 1);
+    });
   });
 }

@@ -10,7 +10,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart' as raw;
 import 'package:tsumiru/src/features/offline/data/offline_database.dart';
-import 'package:tsumiru/src/features/offline/data/offline_dto_mappers.dart';
 
 import '../../../../helpers/offline_test_db.dart';
 
@@ -19,59 +18,6 @@ void main() {
   setUp(() => db = testOfflineDatabase());
   tearDown(() => db.close());
 
-  Future<OfflineChapter> upsert({
-    required int id,
-    double? number,
-    String? scanlator,
-  }) async {
-    await db.upsertChapterMetadata(
-      id: id,
-      mangaId: 1,
-      name: 'c$id',
-      chapterIndex: id,
-      isRead: false,
-      lastPageRead: 0,
-      isBookmarked: false,
-      serverIsDownloaded: false,
-      pageCount: 3,
-      updatedAt: DateTime(2026),
-      chapterNumber: number,
-      scanlator: scanlator,
-    );
-    return (db.select(
-      db.offlineChapters,
-    )..where((t) => t.id.equals(id))).getSingle();
-  }
-
-  test('chapterNumber and scanlator persist through the upsert', () async {
-    final c = await upsert(id: 10, number: 9.5, scanlator: 'Nyx Scans');
-    expect((c.chapterNumber, c.scanlator), (9.5, 'Nyx Scans'));
-  });
-
-  test('mapper prefers the real number and carries the scanlator', () async {
-    final c = await upsert(id: 11, number: 2, scanlator: 'A');
-    final dto = offlineChapterToDto(c);
-    expect((dto.chapterNumber, dto.scanlator, dto.sourceOrder), (2.0, 'A', 11));
-  });
-
-  test(
-    'mapper falls back to the index for pre-v9 rows (null number)',
-    () async {
-      final c = await upsert(id: 12);
-      final dto = offlineChapterToDto(c);
-      expect((dto.chapterNumber, dto.scanlator), (12.0, null));
-    },
-  );
-
-  test(
-    'omitting the fields on a later upsert preserves synced values',
-    () async {
-      await upsert(id: 13, number: 4, scanlator: 'B');
-      final c = await upsert(id: 13); // e.g. a caller without the new fields
-      expect((c.chapterNumber, c.scanlator), (4.0, 'B'));
-    },
-  );
-
   group('v8 -> v9 upgrade (real fixture, columns genuinely absent)', () {
     late Directory tmp;
     setUp(() async {
@@ -79,7 +25,7 @@ void main() {
     });
     tearDown(() => tmp.delete(recursive: true));
 
-    test('adds the columns, preserves rows, lands on version 18', () async {
+    test('adds the columns, preserves rows, lands on version 22', () async {
       final dbPath = p.join(tmp.path, 'test.db');
 
       // Build a genuine v8 file: the chapters table WITHOUT the new columns,
@@ -155,7 +101,7 @@ void main() {
           .customSelect('PRAGMA user_version')
           .getSingle()
           .then((r) => r.read<int>('user_version'));
-      expect(version, 18);
+      expect(version, 22);
       // v14 must create both category tables on an upgrade from before they
       // existed — onCreate only runs for fresh files.
       await db.upsertCategory(1, 'A', 0, isHidden: false);

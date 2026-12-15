@@ -1,48 +1,88 @@
-// lib/src/utils/theme/app_theme_builder.dart
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../constants/app_theme.dart';
 import 'app_color_scheme.dart';
 import 'brand.dart';
+import 'oklch_contrast.dart';
 import 'theme_tokens.dart';
 
-/// Single source of truth for app ThemeData. Named themes use brand tokens;
-/// custom uses ColorScheme.fromSeed. AMOLED applies only to dark.
+/// The [ColorScheme] a theme uses at [brightness]; Custom is seed-derived.
+ColorScheme schemeFor(
+  AppTheme theme,
+  Brightness brightness,
+  Color customSeed,
+) {
+  if (theme != AppTheme.custom) {
+    return schemeFromTokens(tokensFor(theme, brightness), brightness);
+  }
+  final seeded = ColorScheme.fromSeed(
+    seedColor: customSeed,
+    brightness: brightness,
+  );
+  if (brightness == Brightness.light) return seeded;
+  return seeded.copyWith(
+    primary: solveContrast(
+      seeded.primary,
+      seeded.surface,
+      contrastRatio(seeded.onSurfaceVariant, seeded.surface),
+      lighten: true,
+    ),
+    onPrimary: const Color(0xFF0A0A12),
+  );
+}
+
+/// Named themes use brand tokens; Custom is seed-derived. AMOLED affects dark mode only.
 ThemeData buildAppTheme({
   required AppTheme theme,
   required Brightness brightness,
   required Color customSeed,
   required bool amoled,
+  bool eink = false,
 }) {
+  if (eink) return _buildEinkTheme();
   final tokens = theme == AppTheme.custom ? null : tokensFor(theme, brightness);
-  ColorScheme scheme = theme == AppTheme.custom
-      ? ColorScheme.fromSeed(seedColor: customSeed, brightness: brightness)
-      : schemeFromTokens(tokens!, brightness);
+  ColorScheme scheme = schemeFor(theme, brightness, customSeed);
 
   if (brightness == Brightness.dark && amoled) {
     scheme = applyAmoled(scheme);
   }
 
-  // theme-kit's own light gradients and on-accent colour; the dark blocks and
-  // Custom keep the accent→accent2 gradient and its dark content colour.
+  final navFill =
+      tokens?.accentFill ??
+      (brightness == Brightness.dark
+          ? solveContrast(scheme.primary, scheme.onSurface, 7, lighten: false)
+          : null);
+
+  // Named light themes use their own gradients and on-accent colors.
   final brandColors = BrandColors(
     gradient: tokens?.grad ?? schemeBrandGradient(scheme),
     onGradient: tokens?.onAccent ?? const Color(0xFF0B0D1A),
     success: brandSuccessColor(brightness),
     neutral: theme == AppTheme.mono && brightness == Brightness.light,
+    navSelectedFill: navFill,
   );
 
   final primary = scheme.primary;
   final outline = scheme.outlineVariant;
-  // A lighter, more vibrant blue for text/outline actions (Uninstall, links…).
   final brightPrimary = brandBrightAccent(scheme);
 
   ButtonStyle filledLike() => ButtonStyle(
-    backgroundColor: WidgetStatePropertyAll(primary),
-    foregroundColor: WidgetStatePropertyAll(scheme.onPrimary),
+    backgroundColor: WidgetStateProperty.resolveWith(
+      (s) => s.contains(WidgetState.disabled)
+          ? scheme.onSurface.withValues(alpha: 0.12)
+          : primary,
+    ),
+    foregroundColor: WidgetStateProperty.resolveWith(
+      (s) => s.contains(WidgetState.disabled)
+          ? scheme.onSurface.withValues(alpha: 0.38)
+          : scheme.onPrimary,
+    ),
     shadowColor: WidgetStatePropertyAll(primary.withValues(alpha: 0.6)),
-    elevation: const WidgetStatePropertyAll(6),
+    elevation: WidgetStateProperty.resolveWith(
+      (s) => s.contains(WidgetState.disabled) ? 0 : 6,
+    ),
     shape: WidgetStatePropertyAll(
       RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
     ),
@@ -50,19 +90,18 @@ ThemeData buildAppTheme({
 
   return ThemeData(
     useMaterial3: true,
+    // Leave platform font fallback available for scripts Inter does not cover.
+    fontFamily: 'Inter',
     colorScheme: scheme,
     extensions: [brandColors],
     scaffoldBackgroundColor: scheme.surface,
-    // Left-aligned titles app-wide; flat surface app bar (no grey elevation).
     appBarTheme: AppBarTheme(
       centerTitle: false,
       backgroundColor: scheme.surface,
       surfaceTintColor: Colors.transparent,
       elevation: 0,
       scrolledUnderElevation: 0,
-      // Make the status-bar and bottom system-navigation-bar icons track the
-      // theme brightness. Without this the system nav-bar icons stayed light
-      // and went invisible on the light surface in light themes.
+      // Match system-bar icon brightness to the surface for contrast.
       systemOverlayStyle: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
         statusBarIconBrightness: brightness == Brightness.dark
@@ -78,41 +117,55 @@ ThemeData buildAppTheme({
         systemNavigationBarDividerColor: Colors.transparent,
       ),
     ),
+    actionIconTheme: ActionIconThemeData(
+      backButtonIconBuilder: (context) => Icon(
+        FluentIcons.arrow_left_24_regular,
+        semanticLabel: MaterialLocalizations.of(context).backButtonTooltip,
+      ),
+      closeButtonIconBuilder: (context) =>
+          const Icon(FluentIcons.dismiss_24_regular),
+    ),
     tabBarTheme: const TabBarThemeData(tabAlignment: TabAlignment.center),
-    // Bottom navigation: brand-tinted selected indicator + accent selection.
     navigationBarTheme: NavigationBarThemeData(
-      backgroundColor: scheme.surface,
+      backgroundColor: scheme.surfaceContainer,
       elevation: 0,
-      indicatorColor: primary.withValues(alpha: 0.22),
+      indicatorColor: navFill ?? scheme.secondaryContainer,
       iconTheme: WidgetStateProperty.resolveWith(
         (s) => IconThemeData(
           color: s.contains(WidgetState.selected)
-              ? primary
+              ? (navFill != null
+                    ? scheme.onSurface
+                    : scheme.onSecondaryContainer)
               : scheme.onSurfaceVariant,
         ),
       ),
-      labelTextStyle: WidgetStateProperty.resolveWith(
-        (s) => TextStyle(
+      labelTextStyle: WidgetStateProperty.resolveWith((s) {
+        final selected = s.contains(WidgetState.selected);
+        return TextStyle(
           fontSize: 12,
-          fontWeight: FontWeight.w600,
-          color: s.contains(WidgetState.selected)
-              ? primary
-              : scheme.onSurfaceVariant,
-        ),
-      ),
+          height: 1.33,
+          letterSpacing: 0.5,
+          overflow: TextOverflow.ellipsis,
+          fontWeight: selected && navFill != null
+              ? FontWeight.w700
+              : FontWeight.w500,
+          color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+        );
+      }),
     ),
     navigationRailTheme: NavigationRailThemeData(
       backgroundColor: scheme.surface,
-      indicatorColor: primary.withValues(alpha: 0.22),
-      selectedIconTheme: IconThemeData(color: primary),
+      indicatorColor: navFill ?? primary.withValues(alpha: 0.22),
+      selectedIconTheme: IconThemeData(
+        color: navFill != null ? scheme.onSurface : primary,
+      ),
       unselectedIconTheme: IconThemeData(color: scheme.onSurfaceVariant),
       selectedLabelTextStyle: TextStyle(
-        color: primary,
-        fontWeight: FontWeight.w600,
+        color: navFill != null ? scheme.onSurface : primary,
+        fontWeight: navFill != null ? FontWeight.w700 : FontWeight.w600,
       ),
       unselectedLabelTextStyle: TextStyle(color: scheme.onSurfaceVariant),
     ),
-    // Accent the leading icons of list rows (More/Settings etc.).
     listTileTheme: ListTileThemeData(
       iconColor: primary,
       selectedColor: primary,
@@ -128,7 +181,6 @@ ThemeData buildAppTheme({
     ),
     dividerTheme: DividerThemeData(color: outline, thickness: 1, space: 1),
     chipTheme: tokens?.accentBg != null
-        // Light: unselected chips are outlined, selected ones take the accent tint.
         ? ChipThemeData(
             backgroundColor: Colors.transparent,
             selectedColor: tokens!.accentBg,
@@ -190,8 +242,280 @@ ThemeData buildAppTheme({
     ),
     textButtonTheme: TextButtonThemeData(
       style: ButtonStyle(
-        foregroundColor: WidgetStatePropertyAll(brightPrimary),
+        foregroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.disabled)
+              ? scheme.onSurface.withValues(alpha: 0.38)
+              : brightPrimary,
+        ),
       ),
     ),
   );
 }
+
+ThemeData _buildEinkTheme() {
+  const white = Color(0xFFFFFFFF);
+  const black = Color(0xFF000000);
+  const grey = Color(0xFFD0D0D0);
+  const darkGrey = Color(0xFF333333);
+  const border = BorderSide(color: black);
+  final scheme = schemeFromTokens(einkTokens, Brightness.light).copyWith(
+    primaryContainer: grey,
+    onPrimaryContainer: black,
+    secondaryContainer: grey,
+    onSecondaryContainer: black,
+    tertiaryContainer: grey,
+    onTertiaryContainer: black,
+    errorContainer: grey,
+    onErrorContainer: black,
+    surfaceContainerHighest: grey,
+    outline: black,
+    outlineVariant: black,
+    surfaceTint: Colors.transparent,
+  );
+  final brandColors = BrandColors(
+    gradient: const LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: [black, black],
+    ),
+    onGradient: white,
+    success: brandSuccessColor(Brightness.light),
+    neutral: true,
+    flat: true,
+    navSelectedFill: grey,
+  );
+
+  ButtonStyle filledLike() => ButtonStyle(
+    backgroundColor: WidgetStateProperty.resolveWith(
+      (s) => s.contains(WidgetState.disabled) ? grey : scheme.primary,
+    ),
+    foregroundColor: WidgetStateProperty.resolveWith(
+      (s) => s.contains(WidgetState.disabled) ? darkGrey : scheme.onPrimary,
+    ),
+    shadowColor: const WidgetStatePropertyAll(Colors.transparent),
+    elevation: const WidgetStatePropertyAll(0),
+    shape: WidgetStatePropertyAll(
+      RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    ),
+  );
+
+  return ThemeData(
+    useMaterial3: true,
+    fontFamily: 'Inter',
+    colorScheme: scheme,
+    extensions: [brandColors],
+    scaffoldBackgroundColor: scheme.surface,
+    shadowColor: Colors.transparent,
+    appBarTheme: AppBarTheme(
+      centerTitle: false,
+      backgroundColor: scheme.surface,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      scrolledUnderElevation: 0,
+      systemOverlayStyle: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.dark,
+        statusBarBrightness: Brightness.light,
+        systemNavigationBarColor: scheme.surface,
+        systemNavigationBarIconBrightness: Brightness.dark,
+        systemNavigationBarDividerColor: Colors.transparent,
+      ),
+    ),
+    actionIconTheme: ActionIconThemeData(
+      backButtonIconBuilder: (context) => Icon(
+        FluentIcons.arrow_left_24_regular,
+        semanticLabel: MaterialLocalizations.of(context).backButtonTooltip,
+      ),
+      closeButtonIconBuilder: (context) =>
+          const Icon(FluentIcons.dismiss_24_regular),
+    ),
+    tabBarTheme: const TabBarThemeData(tabAlignment: TabAlignment.center),
+    navigationBarTheme: NavigationBarThemeData(
+      backgroundColor: scheme.surface,
+      elevation: 0,
+      shadowColor: Colors.transparent,
+      indicatorColor: grey,
+      iconTheme: WidgetStateProperty.resolveWith(
+        (s) => IconThemeData(
+          color: s.contains(WidgetState.selected)
+              ? scheme.onSurface
+              : scheme.onSurfaceVariant,
+        ),
+      ),
+      labelTextStyle: WidgetStateProperty.resolveWith((s) {
+        final selected = s.contains(WidgetState.selected);
+        return TextStyle(
+          fontSize: 12,
+          height: 1.33,
+          letterSpacing: 0.5,
+          overflow: TextOverflow.ellipsis,
+          fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+          color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+        );
+      }),
+    ),
+    navigationRailTheme: NavigationRailThemeData(
+      backgroundColor: scheme.surface,
+      indicatorColor: grey,
+      selectedIconTheme: IconThemeData(color: scheme.onSurface),
+      unselectedIconTheme: IconThemeData(color: scheme.onSurfaceVariant),
+      selectedLabelTextStyle: TextStyle(
+        color: scheme.onSurface,
+        fontWeight: FontWeight.w700,
+      ),
+      unselectedLabelTextStyle: TextStyle(color: scheme.onSurfaceVariant),
+    ),
+    listTileTheme: ListTileThemeData(
+      iconColor: scheme.primary,
+      selectedColor: scheme.primary,
+      selectedTileColor: grey,
+    ),
+    cardTheme: CardThemeData(
+      color: scheme.surface,
+      elevation: 0,
+      shadowColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: border,
+      ),
+    ),
+    dividerTheme: const DividerThemeData(color: black, thickness: 1, space: 1),
+    chipTheme: ChipThemeData(
+      backgroundColor: white,
+      selectedColor: grey,
+      side: WidgetStateBorderSide.resolveWith((_) => const BorderSide(color: black)),
+      labelStyle: const TextStyle(color: black),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.resolveWith((s) {
+        if (s.contains(WidgetState.disabled)) return darkGrey;
+        return s.contains(WidgetState.selected) ? white : black;
+      }),
+      trackColor: WidgetStateProperty.resolveWith((s) {
+        if (s.contains(WidgetState.disabled)) return grey;
+        return s.contains(WidgetState.selected) ? black : white;
+      }),
+      trackOutlineColor: WidgetStateProperty.resolveWith(
+        (s) => s.contains(WidgetState.disabled) ? darkGrey : black,
+      ),
+    ),
+    sliderTheme: const SliderThemeData(
+      activeTrackColor: black,
+      inactiveTrackColor: grey,
+      thumbColor: black,
+      overlayColor: grey,
+    ),
+    progressIndicatorTheme: const ProgressIndicatorThemeData(color: black),
+    floatingActionButtonTheme: FloatingActionButtonThemeData(
+      backgroundColor: scheme.primary,
+      foregroundColor: scheme.onPrimary,
+      elevation: 0,
+      focusElevation: 0,
+      hoverElevation: 0,
+      disabledElevation: 0,
+      highlightElevation: 0,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+    ),
+    filledButtonTheme: FilledButtonThemeData(style: filledLike()),
+    elevatedButtonTheme: ElevatedButtonThemeData(style: filledLike()),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: ButtonStyle(
+        foregroundColor: const WidgetStatePropertyAll(black),
+        side: const WidgetStatePropertyAll(border),
+        shape: WidgetStatePropertyAll(
+          RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        ),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: ButtonStyle(
+        foregroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.disabled)
+              ? darkGrey
+              : scheme.primary,
+        ),
+      ),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: white,
+      barrierColor: Colors.transparent,
+      elevation: 0,
+      shadowColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: border,
+      ),
+    ),
+    bottomSheetTheme: const BottomSheetThemeData(
+      backgroundColor: white,
+      modalBarrierColor: Colors.transparent,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        side: border,
+      ),
+    ),
+    drawerTheme: const DrawerThemeData(
+      backgroundColor: white,
+      scrimColor: Colors.transparent,
+      elevation: 0,
+      shape: RoundedRectangleBorder(side: border),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: white,
+      elevation: 0,
+      shadowColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: border,
+      ),
+    ),
+    menuTheme: MenuThemeData(
+      style: MenuStyle(
+        backgroundColor: const WidgetStatePropertyAll(white),
+        elevation: const WidgetStatePropertyAll(0),
+        shadowColor: const WidgetStatePropertyAll(Colors.transparent),
+        side: WidgetStateBorderSide.resolveWith((_) => border),
+        shape: const WidgetStatePropertyAll(
+          RoundedRectangleBorder(
+            borderRadius: BorderRadius.all(Radius.circular(12)),
+            side: border,
+          ),
+        ),
+      ),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      backgroundColor: white,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: border,
+      ),
+      contentTextStyle: const TextStyle(color: black),
+      actionTextColor: black,
+      disabledActionTextColor: darkGrey,
+    ),
+  );
+}
+
+ScrollbarThemeData wideScreenScrollbarTheme(ColorScheme scheme) =>
+    ScrollbarThemeData(
+      thumbVisibility: const WidgetStatePropertyAll(true),
+      trackVisibility: const WidgetStatePropertyAll(false),
+      thickness: WidgetStateProperty.resolveWith(
+        (states) =>
+            states.contains(WidgetState.hovered) ||
+                states.contains(WidgetState.dragged)
+            ? 10
+            : 8,
+      ),
+      radius: const Radius.circular(4),
+      thumbColor: WidgetStateProperty.resolveWith(
+        (states) =>
+            states.contains(WidgetState.hovered) ||
+                states.contains(WidgetState.dragged)
+            ? scheme.primary
+            : scheme.onSurface.withValues(alpha: 0.22),
+      ),
+    );

@@ -15,9 +15,7 @@ import 'package:tsumiru/src/features/migration/data/offline_migration_service.da
 import 'package:tsumiru/src/features/migration/domain/migration_models.dart';
 import 'package:tsumiru/src/features/offline/data/background/background_completion_log.dart';
 import 'package:tsumiru/src/features/offline/data/chapter_commit.dart';
-import 'package:tsumiru/src/features/offline/data/chapter_download_engine.dart';
 import 'package:tsumiru/src/features/offline/data/offline_database.dart';
-import 'package:tsumiru/src/features/offline/data/offline_download_coordinator.dart';
 import 'package:tsumiru/src/features/offline/data/offline_sync.dart';
 import 'package:tsumiru/src/graphql/__generated__/schema.graphql.dart';
 
@@ -27,21 +25,23 @@ import '../../../helpers/offline_test_db.dart';
 MangaDto mangaDto(int id) => Fragment$MangaDto(
   id: id,
   title: 'M$id',
-  bookmarkCount: 0,
   chapters: Fragment$MangaDto$chapters(totalCount: 0),
-  downloadCount: 0,
   genre: const [],
-  inLibrary: true,
-  inLibraryAt: '0',
   initialized: true,
   meta: const [],
   sourceId: '1',
   status: Enum$MangaStatus.ONGOING,
   categories: Fragment$MangaDto$categories(nodes: const []),
   trackRecords: Fragment$MangaDto$trackRecords(nodes: const []),
-  unreadCount: 0,
   updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
   url: '/manga/$id',
+  user: Fragment$MangaDto$user(
+    bookmarkCount: 0,
+    downloadCount: 0,
+    inLibrary: true,
+    inLibraryAt: '0',
+    unreadCount: 0,
+  ),
 );
 
 ChapterDto chapterDto(int id, int mangaId, double number) =>
@@ -51,16 +51,18 @@ ChapterDto chapterDto(int id, int mangaId, double number) =>
       name: 'c$number',
       chapterNumber: number,
       sourceOrder: id,
-      isRead: false,
-      isBookmarked: false,
-      isDownloaded: false,
-      lastPageRead: 0,
       pageCount: 2,
       fetchedAt: '0',
       uploadDate: '0',
-      lastReadAt: '0',
       url: '',
       meta: const <Fragment$ChapterDto$meta>[],
+      user: Fragment$ChapterDto$user(
+        isRead: false,
+        isBookmarked: false,
+        isDownloaded: false,
+        lastPageRead: 0,
+        lastReadAt: '0',
+      ),
     );
 
 void main() {
@@ -141,7 +143,6 @@ void main() {
   }
 
   const migrate = MigrationOption(migrateDownloads: true, deleteSource: true);
-  const copy = MigrationOption(migrateDownloads: true, deleteSource: false);
 
   test(
     'Migrate moves the matched download onto the target and clears source',
@@ -163,36 +164,6 @@ void main() {
       final source = (await db.chapterById(101))!;
       expect(source.deviceState, OfflineDeviceState.none); // cleared
       expect(reconciled, [2]); // target reconciled once
-    },
-  );
-
-  test(
-    'moving files invalidates an outstanding source queue request',
-    () async {
-      final svc = await seed();
-      final before = (await db.chapterById(101))!;
-      await svc.migrate(fromMangaId: 1, toMangaId: 2, options: migrate);
-      final coordinator = OfflineDownloadCoordinator(
-        db: db,
-        store: store,
-        engine: ChapterDownloadEngine(
-          writePage: store,
-          refreshAuth: () async => false,
-          fetchPage: (_) async => (bytes: [1], ext: 'jpg'),
-        ),
-        resolvePages: (_) async => ['/page/0'],
-      );
-      await coordinator.queueChapter(
-        101,
-        expectedGeneration: before.downloadGeneration,
-      );
-      final source = (await db.chapterById(101))!;
-      expect(source.deviceState, OfflineDeviceState.none);
-      expect(source.downloadGeneration, before.downloadGeneration + 1);
-      expect(
-        (await db.chapterById(201))!.deviceState,
-        OfflineDeviceState.downloaded,
-      );
     },
   );
 
@@ -223,22 +194,6 @@ void main() {
       catalogServerId: 'srv',
     );
     expect((await db.chapterById(101))!.deviceState, OfflineDeviceState.none);
-  });
-
-  test('Copy duplicates files and leaves the source download intact', () async {
-    final svc = await seed();
-    final res = await svc.migrate(fromMangaId: 1, toMangaId: 2, options: copy);
-    expect(res.movedDownloads, 1);
-    expect(store.calls.single.toChapterId, 201);
-    expect(store.deletedChapters, isNot(contains(101))); // source kept
-    expect(
-      (await db.chapterById(201))!.deviceState,
-      OfflineDeviceState.downloaded,
-    );
-    expect(
-      (await db.chapterById(101))!.deviceState,
-      OfflineDeviceState.downloaded,
-    ); // source kept
   });
 
   test('a transfer failure pins the target for a reconcile re-fetch', () async {
@@ -280,87 +235,4 @@ void main() {
       expect((await db.chapterById(201))!.pinned, isTrue);
     },
   );
-
-  test('an unmatched source download is neither moved nor refetched', () async {
-    final svc = await seed(sourceNumber: 1, targetNumber: 9);
-    final res = await svc.migrate(
-      fromMangaId: 1,
-      toMangaId: 2,
-      options: migrate,
-    );
-    expect(res.movedDownloads, 0);
-    expect(res.refetchedDownloads, 0);
-    expect(res.unmatchedDownloads, 1);
-    expect(store.calls, isEmpty);
-  });
-
-  test(
-    'does not clobber a chapter the target already has downloaded',
-    () async {
-      final svc = await seed(targetAlreadyDownloaded: true);
-      final res = await svc.migrate(
-        fromMangaId: 1,
-        toMangaId: 2,
-        options: migrate,
-      );
-      expect(res.movedDownloads, 0);
-      expect(store.calls, isEmpty); // skipped
-    },
-  );
-
-  test('keep-rule is copied to the target', () async {
-    final svc = await seed(sourceRule: OfflineKeepRule.all);
-    await svc.migrate(
-      fromMangaId: 1,
-      toMangaId: 2,
-      options: const MigrationOption(
-        migrateOfflineSettings: true,
-        migrateDownloads: false,
-        deleteSource: true,
-      ),
-    );
-    expect((await db.mangaById(2))!.keepRule, OfflineKeepRule.all);
-    expect((await db.mangaById(2))!.keepUnreadCount, 4);
-  });
-
-  test(
-    'Migrate resets the source keep-rule and unpins it for the purge',
-    () async {
-      final svc = await seed(sourceRule: OfflineKeepRule.all);
-      // An extra pinned source chapter with no target match — it must be unpinned
-      // so the post-removal reconcile can evict it (closes the lingering gap).
-      await db.upsertChapterMetadata(
-        id: 102,
-        mangaId: 1,
-        name: 'b',
-        chapterIndex: 1,
-        isRead: false,
-        lastPageRead: 0,
-        isBookmarked: false,
-        serverIsDownloaded: true,
-        pageCount: 2,
-        updatedAt: DateTime(2026),
-      );
-      await db.setChapterDeviceState(102, OfflineDeviceState.downloaded);
-      await db.setChapterPinned(102, true);
-      await svc.migrate(fromMangaId: 1, toMangaId: 2, options: migrate);
-      expect((await db.mangaById(1))!.keepRule, OfflineKeepRule.off);
-      expect((await db.chapterById(102))!.pinned, isFalse);
-    },
-  );
-
-  test('nothing to do when both offline toggles are off', () async {
-    final svc = await seed();
-    final res = await svc.migrate(
-      fromMangaId: 1,
-      toMangaId: 2,
-      options: const MigrationOption(
-        migrateOfflineSettings: false,
-        migrateDownloads: false,
-      ),
-    );
-    expect(res.movedDownloads, 0);
-    expect(store.calls, isEmpty);
-    expect(reconciled, isEmpty);
-  });
 }

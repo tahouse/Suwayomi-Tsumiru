@@ -11,7 +11,6 @@ import 'graphql/__generated__/fragment.graphql.dart';
 
 typedef ChapterDto = Fragment$ChapterDto;
 
-// Matches Komikku's formatter: up to 3 decimals, trailing zeros dropped.
 final _chapterNumberFormat = NumberFormat('#.###', 'en_US');
 
 typedef ChapterWithMangaDto = Fragment$ChapterWithMangaDto;
@@ -27,8 +26,9 @@ extension ChapterExtension on Fragment$ChapterDto {
       _chapterNumberFormat.format(chapterNumber);
 
   bool get hasReadingProgress =>
-      isRead || lastPageRead > 0 || lastReadAt != '0';
+      user.isRead || user.lastPageRead > 0 || user.lastReadAt != '0';
 
-  Map<String, String> get metaData =>
-      {for (final metaItem in meta) metaItem.key: metaItem.value};
+  Map<String, String> get metaData => {
+    for (final metaItem in meta) metaItem.key: metaItem.value,
+  };
 }

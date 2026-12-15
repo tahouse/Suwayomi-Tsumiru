@@ -6,14 +6,14 @@
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cached_network_image_platform_interface/cached_network_image_platform_interface.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../constants/app_sizes.dart';
-import '../constants/endpoints.dart';
 import '../constants/enum.dart';
 import '../features/auth/data/auth_coordinator.dart';
 import '../features/auth/data/auth_credentials_store.dart';
@@ -24,12 +24,18 @@ import '../features/settings/presentation/server/widget/client/server_port_tile/
 import '../features/settings/presentation/server/widget/client/server_url_tile/server_url_tile.dart';
 import '../features/settings/presentation/server/widget/credential_popup/credentials_popup.dart';
 import '../global_providers/global_providers.dart';
+import '../utils/cover_decode_image.dart';
 import '../utils/extensions/custom_extensions.dart';
 import '../utils/hooks/debounced_hook.dart';
 import '../utils/misc/app_utils.dart';
 import '../utils/motion/reduce_motion.dart';
+import '../utils/network/server_file_url.dart';
+import '../utils/network/server_image_cache_url.dart';
+import '../utils/texture_limit.dart';
 import 'cover_cache/cover_cache.dart';
 import 'custom_circular_progress_indicator.dart';
+
+export '../utils/network/server_file_url.dart';
 
 Future<bool> reloadServerImage({
   required Iterable<String> cacheKeys,
@@ -50,58 +56,21 @@ Future<bool> reloadServerImage({
   return isCurrentSession();
 }
 
-final _trailingSlashes = RegExp(r'/+$');
-final _leadingSlashes = RegExp(r'^/+');
+final failedReaderPageReloadsProvider = Provider<Set<Future<void> Function()>>(
+  (ref) => {},
+);
 
-/// Absolute URL for a server-relative image or page [path].
-///
-/// Suwayomi hands these out root-relative and already carrying the `/api/v1`
-/// prefix, so [appendApiToUrl] only applies when the path has none. A doubled
-/// prefix or slash misses the route and falls through to the WebUI SPA, which
-/// answers 200 with index.html — a bad join shows up as a broken image rather
-/// than an HTTP error.
-///
-/// Returns `''` for a blank [path]; callers must skip the request instead of
-/// passing the result on.
-String serverFileUrl({
-  required String path,
-  required String? baseUrl,
-  required int? port,
-  required bool addPort,
-  required bool appendApiToUrl,
-}) {
-  if (path.isEmpty) return '';
-  // Already absolute: a downloaded page (`file://`) or a fully-qualified URL.
-  if (path.startsWith('http://') ||
-      path.startsWith('https://') ||
-      path.startsWith('file://')) {
-    return path;
-  }
-
-  // Only let the caller's `appendApiToUrl` add the prefix when the server did
-  // not already put one on the path.
-  final hasApiPrefix = path.startsWith('/api/') || path.startsWith('api/');
-  final origin = Endpoints.baseApi(
-    baseUrl: baseUrl,
-    port: port,
-    addPort: addPort,
-    appendApiToUrl: appendApiToUrl && !hasApiPrefix,
-  );
-
-  final root = origin.replaceAll(_trailingSlashes, '');
-  final relative = path.replaceAll(_leadingSlashes, '');
-  return '$root/$relative';
+Future<void> retryFailedReaderPages(WidgetRef ref) async {
+  await Future.wait([
+    for (final reload in {...ref.read(failedReaderPageReloadsProvider)})
+      reload(),
+  ]);
 }
 
-/// Whether image requests carry the ui_login token in their URL rather than
-/// in an `Authorization` header. Only on the web, where this hasn't been
-/// verified against a cross-origin server (the header makes the browser send
-/// a CORS preflight). Elsewhere a URL token ends up in reverse-proxy access
-/// logs and in the image cache's URL bookkeeping, a header doesn't.
+/// Web uses URL tokens to avoid CORS preflights; native uses headers to keep tokens out of logs/cache keys.
 const bool kImageTokenInUrl = kIsWeb;
 
-/// [headers] with the ui_login `Authorization` header added, unless the token
-/// rides the URL on this platform (see [kImageTokenInUrl]).
+/// Add Authorization unless this platform carries tokens in image URLs.
 Map<String, String>? withUiLoginImageAuth(
   Map<String, String>? headers,
   String? token,
@@ -110,15 +79,10 @@ Map<String, String>? withUiLoginImageAuth(
   return {...?headers, 'Authorization': 'Bearer $token'};
 }
 
-/// [url] with the ui_login token appended when it rides the URL on this
-/// platform (see [kImageTokenInUrl]).
 String uiLoginImageUrl(String url, String? token) =>
     kImageTokenInUrl ? appendUiLoginToken(url, token) : url;
 
-/// [fetchUrl] as an external browser can open it. A browser can't be handed a
-/// header, so a ui_login token has to ride the URL: the one place the app
-/// still puts it there off the web. It stays in the browser's history, valid
-/// for the access token's lifetime (5 minutes by default).
+/// External browsers require URL tokens; the token remains in history until expiry.
 String serverImageBrowserUrl(WidgetRef ref, String fetchUrl) {
   if (kImageTokenInUrl ||
       ref.read(authTypeKeyProvider) != AuthType.uiLogin) {
@@ -130,8 +94,7 @@ String serverImageBrowserUrl(WidgetRef ref, String fetchUrl) {
   );
 }
 
-/// [appendUiLoginToken] for web addresses only: a local `file:` page would
-/// hand the token to the OS opener.
+/// Only web addresses may receive tokens; file URLs must never pass credentials to an OS opener.
 String appendUiLoginTokenToWebUrl(String url, String? token) {
   final scheme = Uri.tryParse(url)?.scheme;
   return scheme == 'http' || scheme == 'https'
@@ -139,17 +102,44 @@ String appendUiLoginTokenToWebUrl(String url, String? token) {
       : url;
 }
 
-/// Appends the ui_login access token to [url] as a query parameter, which the
-/// server accepts as a fallback for clients that can't send a header: the web
-/// build's images, and a page opened in an external browser. The delimiter
-/// comes from the parsed URI, since page URLs can already carry a query
-/// string.
+/// Add the token query parameter accepted by Suwayomi when clients cannot send headers.
 String appendUiLoginToken(String url, String? token) {
   if (url.isEmpty || token == null || token.isEmpty) return url;
   final hasQuery = Uri.tryParse(url)?.hasQuery ?? url.contains('?');
   final separator = hasQuery ? '&' : '?';
   return '$url${separator}token=${Uri.encodeQueryComponent(token)}';
 }
+
+/// Fades an image in over [placeholder] without loosening the constraints it
+/// gets. AnimatedSwitcher's default layout is a loose Stack, which would let an
+/// unsized Image shrink to its own shape inside a fixed tile.
+ImageFrameBuilder coverFadeFrameBuilder(
+  Duration duration,
+  WidgetBuilder placeholder, {
+  bool Function()? hasShownFrame,
+  VoidCallback? onFrameShown,
+}) => (context, child, frame, wasSynchronouslyLoaded) {
+  if (wasSynchronouslyLoaded) {
+    onFrameShown?.call();
+    return child;
+  }
+  final showImage = frame != null || (hasShownFrame?.call() ?? false);
+  if (frame != null) onFrameShown?.call();
+  return AnimatedSwitcher(
+    duration: duration,
+    layoutBuilder: (current, previous) => Stack(
+      fit: StackFit.passthrough,
+      alignment: Alignment.center,
+      children: [...previous, ?current],
+    ),
+    child: showImage
+        ? child
+        : KeyedSubtree(
+            key: const ValueKey('loading'),
+            child: placeholder(context),
+          ),
+  );
+};
 
 class ServerImage extends HookConsumerWidget {
   const ServerImage({
@@ -166,56 +156,80 @@ class ServerImage extends HookConsumerWidget {
     this.cropBorders = false,
     this.memCacheWidth,
     this.memCacheHeight,
+    this.decodeToCover = false,
+    this.fallbackImageUrl,
+    this.coverVersion,
+    this.fallbackCoverVersion,
   });
 
-  /// When set, the page is rendered straight off disk (downloaded chapter,
-  /// offline reading) instead of fetched from the server. The network path is
-  /// left untouched when this is null.
   final String? localFilePath;
 
   final String imageUrl;
+
+  final String? fallbackImageUrl;
+  final String? coverVersion;
+
+  /// Version for [fallbackImageUrl]; the primary [coverVersion] is null for custom covers.
+  final String? fallbackCoverVersion;
   final Size? size;
   final BoxFit? fit;
   final bool appendApiToUrl;
   final Widget Function(BuildContext, String, DownloadProgress)?
   progressIndicatorBuilder;
-  // Wraps the decoded image. Only invoked once the image has loaded (never for
-  // the placeholder), so callers can measure the real rendered page here.
+  // Invoked only after loading, so callers can measure the rendered image.
   final Widget Function(BuildContext, ImageProvider)? imageBuilder;
   final Widget Function(Widget child)? wrapper;
   final bool showReloadButton;
 
-  /// Trim solid page borders before display. Routes the
-  /// page through [CroppedImageProvider] so crop composes with rotate/split/
-  /// double via the existing [imageBuilder]. No-op on web.
+  /// Crop before the imageBuilder transform; no-op on web.
   final bool cropBorders;
 
-  /// Decode the image at this pixel size instead of the source's native
-  /// resolution. Long-strip webtoon pages are ~800×15000 source; decoding at
-  /// the actual on-screen width shrinks the GPU texture the compositor samples
-  /// every frame (the #196 high-GPU-while-scrolling cost). Aspect is preserved
-  /// when only one dimension is given. Callers pass display-px = logical × DPR.
+  /// Display-pixel decode size (logical × DPR); one dimension preserves aspect ratio.
   final int? memCacheWidth;
   final int? memCacheHeight;
 
-  /// Wrap [base] so it decodes at [memCacheWidth]/[memCacheHeight] (display px)
-  /// instead of the source's native resolution. Returns [base] unchanged when
-  /// no cap is set. Used for the offline/crop provider paths; the network path
-  /// takes memCache* directly on [CachedNetworkImage].
-  ImageProvider _capDecode(ImageProvider base, int? width, int? height) =>
-      (width == null && height == null)
+  /// With both [memCacheWidth] and [memCacheHeight], decode just large enough
+  /// to cover that box (see [CoverDecodeImage]) instead of capping one side.
+  /// For images drawn with [BoxFit.cover] whose shape may differ from the box.
+  final bool decodeToCover;
+
+  Widget _loadingWidget(BuildContext context, String url, Widget fallback) =>
+      progressIndicatorBuilder?.call(
+        context,
+        url,
+        DownloadProgress(url, null, 0),
+      ) ??
+      fallback;
+
+  ImageProvider _capDecode(ImageProvider base, int? width, int? height) {
+    final capped = (width == null && height == null)
       ? base
       : ResizeImage(base, width: width, height: height);
+    return TextureLimitedImageProvider(capped);
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final key = useState(UniqueKey());
-    // Debounce the decode resolution. Reader modes tie memCache* to the window
-    // size; a desktop window resize changes it every frame, which would evict
-    // and re-decode the page each frame — flashing its placeholder ("black")
-    // until the drag stops. Holding the last decode size lets the current bitmap
-    // stretch smoothly, then re-decodes once when the size settles. Static
-    // memCache* (thumbnails/covers) never changes, so this is a no-op there.
+    final loadedCoverKey = useRef<Object?>(null);
+    final failed = useRef(false);
+    final reload = useRef<Future<void> Function()?>(null);
+    final reloads =
+        showReloadButton &&
+            imageUrl.isNotEmpty &&
+            localFilePath == null &&
+            !imageUrl.startsWith('file:')
+        ? ref.watch(failedReaderPageReloadsProvider)
+        : null;
+    useEffect(() {
+      Future<void> retry() async {
+        if (failed.value) await reload.value?.call();
+      }
+
+      reloads?.add(retry);
+      return () => reloads?.remove(retry);
+    }, [reloads, showReloadButton]);
+    // Debounce window-driven decode sizes to avoid eviction/re-decoding on every resize frame.
     final int? cacheWidth = useSettled(
       memCacheWidth,
       const Duration(milliseconds: 250),
@@ -225,15 +239,7 @@ class ServerImage extends HookConsumerWidget {
       const Duration(milliseconds: 250),
     );
 
-    // Renders a crop provider through the same imageBuilder/wrapper contract as
-    // the normal paths (imageBuilder fires immediately with the provider, like
-    // the offline branch; consumers show the frame once it decodes).
-    //
-    // No `_capDecode`/`ResizeImage` wrap here, unlike the other paths below:
-    // `CroppedImageProvider` takes the decode cap directly (targetWidth/
-    // targetHeight passed in at the call sites) and applies it itself, since
-    // wrapping it in `ResizeImage` would silently do nothing for the cropped
-    // branch (see the provider's own doc comment).
+    // CroppedImageProvider applies its own decode cap; wrapping it in ResizeImage has no effect.
     Widget renderCrop(ImageProvider provider) {
       if (imageBuilder != null) {
         return AppUtils.wrapOn(wrapper, imageBuilder!(context, provider));
@@ -245,12 +251,17 @@ class ServerImage extends HookConsumerWidget {
           width: size?.width,
           height: size?.height,
           fit: fit ?? BoxFit.cover,
-          frameBuilder: (ctx, child, frame, wasSync) =>
-              frame != null ? child : const CenterSorayomiShimmerIndicator(),
+          frameBuilder: (ctx, child, frame, wasSync) => frame != null
+              ? child
+              : _loadingWidget(
+                  ctx,
+                  imageUrl,
+                  const CenterTsumiruShimmerIndicator(),
+                ),
           errorBuilder: (ctx, error, stack) => AppUtils.wrapOn(
             wrapper,
             Icon(
-              Icons.broken_image_rounded,
+              FluentIcons.image_off_24_regular,
               color: ctx.theme.colorScheme.onSurfaceVariant,
             ),
           ),
@@ -260,12 +271,7 @@ class ServerImage extends HookConsumerWidget {
 
     final wantCrop = cropBorders && !kIsWeb;
 
-    // Offline: render the downloaded page from disk. Triggered either by an
-    // explicit localFilePath or by a `file://` imageUrl (the offline reader
-    // serves downloaded chapters as file URIs). Returned BEFORE any auth /
-    // server provider reads, so local pages never subscribe to token rotation
-    // (no rebuild storms) and need no network. Both inputs are immutable per
-    // widget instance, so this branch is consistent across rebuilds.
+    // Resolve local pages before auth/provider reads so offline images need no network or token subscriptions.
     final localPath =
         localFilePath ??
         (imageUrl.startsWith('file:')
@@ -301,7 +307,7 @@ class ServerImage extends HookConsumerWidget {
           errorBuilder: (context, error, stackTrace) => AppUtils.wrapOn(
             wrapper,
             Icon(
-              Icons.broken_image_rounded,
+              FluentIcons.image_off_24_regular,
               color: context.theme.colorScheme.onSurfaceVariant,
             ),
           ),
@@ -309,20 +315,17 @@ class ServerImage extends HookConsumerWidget {
       );
     }
 
-    // Callers pass "" for entries with no image (a source restored from the
-    // offline catalog, a null thumbnailUrl). Fetching it would hit the bare
-    // origin, which answers with the WebUI's index.html.
+    // An empty image path hits the origin's WebUI HTML instead of an image.
     if (imageUrl.isEmpty) {
       return AppUtils.wrapOn(
         wrapper,
         Icon(
-          Icons.broken_image_rounded,
+          FluentIcons.image_off_24_regular,
           color: context.theme.colorScheme.onSurfaceVariant,
         ),
       );
     }
 
-    // Providers
     final authType = ref.watch(authTypeKeyProvider);
     final basicToken = ref.watch(credentialsProvider).value;
 
@@ -344,52 +347,72 @@ class ServerImage extends HookConsumerWidget {
     final credentials = ref.read(authCredentialsStoreProvider).value;
     final uiAccessTokenSnapshot = credentials?.uiAccessToken;
 
+    final serverUrl = ref.watch(serverUrlProvider);
+    final serverPort = ref.watch(serverPortProvider);
+    final serverAddPort = ref.watch(serverPortToggleProvider).ifNull();
+    final external = isExternalImageUrl(
+      imageUrl: imageUrl,
+      baseUrl: serverUrl,
+      port: serverPort,
+      addPort: serverAddPort,
+    );
+
     final baseApi = serverFileUrl(
       path: imageUrl,
-      baseUrl: ref.watch(serverUrlProvider),
-      port: ref.watch(serverPortProvider),
-      addPort: ref.watch(serverPortToggleProvider).ifNull(),
+      baseUrl: serverUrl,
+      port: serverPort,
+      addPort: serverAddPort,
       appendApiToUrl: appendApiToUrl,
     );
 
-    final cacheKey = accountImageCacheKey(
-      baseApi,
+    // External covers cache under their own URL and carry no server credentials.
+    final serverCacheKey = accountImageCacheKey(
+      serverImageCacheUrl(
+        path: imageUrl,
+        activeBaseUrl: serverUrl,
+        stableBaseUrl: ref.watch(serverExternalUrlProvider),
+        port: serverPort,
+        addPort: serverAddPort,
+        appendApiToUrl: appendApiToUrl,
+      ),
       authType: authType,
       store: ref.read(authCredentialsStoreProvider.notifier),
       credentials: credentials,
+      coverVersion: coverVersion,
     );
+    final cacheKey = external ? baseApi : serverCacheKey;
 
     Map<String, String>? httpHeaders;
-    if (authType == AuthType.basic && basicToken != null) {
+    final requestAuthType = external ? null : authType;
+    if (requestAuthType == AuthType.basic && basicToken != null) {
       httpHeaders = {"Authorization": basicToken};
-    } else if (authType == AuthType.simpleLogin) {
+    } else if (requestAuthType == AuthType.simpleLogin) {
       httpHeaders = simpleCookieHeader;
     }
     final customHeaders =
         ref.watch(customHttpHeadersProvider).value ?? const {};
-    if (customHeaders.isNotEmpty) {
+    if (!external && customHeaders.isNotEmpty) {
       httpHeaders = applyCustomHeaders(
         Map<String, String>.from(httpHeaders ?? const {}),
         customHeaders,
       );
     }
 
-    final uiToken = authType == AuthType.uiLogin ? uiAccessTokenSnapshot : null;
+    final uiToken = !external && authType == AuthType.uiLogin
+        ? uiAccessTokenSnapshot
+        : null;
     httpHeaders = withUiLoginImageAuth(httpHeaders, uiToken);
     final fetchUrl = uiLoginImageUrl(baseApi, uiToken);
 
-    // Native covers use durable storage separate from the page cache.
-    // Web covers and pages share the credential-aware memory cache.
-    final cacheManager = isCoverImagePath(imageUrl)
+    final cover = isCoverImagePath(imageUrl) || external;
+    final cacheManager = cover
         ? ref.watch(coverCacheManagerProvider)
         : ref.watch(serverPageCacheManagerProvider);
 
-    // Covers re-decode from disk within a few frames after any cache clear
-    // (tab switch under pressure, background trim). Delaying the shimmer
-    // hides those near-instant reloads while real network loads still show one.
-    final defaultIndicator = isCoverImagePath(imageUrl)
+    // Delay shimmer so quick cache re-decodes do not flash a placeholder.
+    final defaultIndicator = cover
         ? const DelayedShimmer()
-        : const CenterSorayomiShimmerIndicator();
+        : const CenterTsumiruShimmerIndicator();
     finalProgressIndicatorBuilder(
       BuildContext context,
       String url,
@@ -407,7 +430,58 @@ class ServerImage extends HookConsumerWidget {
         !reloadStore.sessionChanging &&
         reloadStore.sessionEpoch == reloadEpoch;
 
+    reload.value = () async {
+      final ready = await reloadServerImage(
+        cacheKeys: {cacheKey},
+        isCurrentSession: canReload,
+        evict: cacheManager.removeFile,
+        refresh: () async {
+          await ref
+              .read(authCoordinatorProvider.notifier)
+              .refreshUiAccessTokenIfDue(
+                gqlClient: ref.read(unauthenticatedGraphQlClientProvider),
+                trigger: 'image-reload',
+              );
+        },
+      );
+      if (ready && canReload()) {
+        failed.value = false;
+        key.value = UniqueKey();
+      }
+    };
+
     Widget errorWidget(BuildContext context, String error, stackTrace) {
+      failed.value = true;
+      // Covers warmed before versioned keys existed sit under the unversioned
+      // key, so a failed versioned fetch draws that entry instead of an error.
+      if (coverVersion != null && !external) {
+        return AppUtils.wrapOn(
+          wrapper,
+          ServerImage(
+            imageUrl: imageUrl,
+            size: size,
+            fit: fit,
+            memCacheWidth: cacheWidth,
+            memCacheHeight: cacheHeight,
+            decodeToCover: decodeToCover,
+          ),
+        );
+      }
+      final fallback = fallbackImageUrl;
+      if (fallback != null && fallback.isNotEmpty && fallback != imageUrl) {
+        return AppUtils.wrapOn(
+          wrapper,
+          ServerImage(
+            imageUrl: fallback,
+            size: size,
+            fit: fit,
+            memCacheWidth: cacheWidth,
+            memCacheHeight: cacheHeight,
+            decodeToCover: decodeToCover,
+            coverVersion: fallbackCoverVersion ?? coverVersion,
+          ),
+        );
+      }
       if (showReloadButton) {
         return AppUtils.wrapOn(
           wrapper,
@@ -419,29 +493,12 @@ class ServerImage extends HookConsumerWidget {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Icon(
-                    Icons.broken_image_rounded,
+                    FluentIcons.image_off_24_regular,
                     color: context.theme.colorScheme.onSurfaceVariant,
                   ),
                   const Gap(32),
                   TextButton(
-                    onPressed: () async {
-                      final ready = await reloadServerImage(
-                        cacheKeys: {cacheKey},
-                        isCurrentSession: canReload,
-                        evict: cacheManager.removeFile,
-                        refresh: () async {
-                          await ref
-                              .read(authCoordinatorProvider.notifier)
-                              .refreshUiAccessTokenIfDue(
-                                gqlClient: ref.read(
-                                  unauthenticatedGraphQlClientProvider,
-                                ),
-                                trigger: 'image-reload',
-                              );
-                        },
-                      );
-                      if (ready && canReload()) key.value = UniqueKey();
-                    },
+                    onPressed: () => reload.value?.call(),
                     child: Text(context.l10n.reload),
                   ),
                 ],
@@ -453,11 +510,50 @@ class ServerImage extends HookConsumerWidget {
         return AppUtils.wrapOn(
           wrapper,
           Icon(
-            Icons.broken_image_rounded,
+            FluentIcons.image_off_24_regular,
             color: context.theme.colorScheme.onSurfaceVariant,
           ),
         );
       }
+    }
+
+    // Some cover hosts send no CORS headers, so byte fetches fail on web.
+    if (external && kIsWeb) {
+      if (imageBuilder != null) {
+        return AppUtils.wrapOn(
+          wrapper,
+          imageBuilder!(
+            context,
+            NetworkImage(
+              fetchUrl,
+              webHtmlElementStrategy: WebHtmlElementStrategy.prefer,
+            ),
+          ),
+        );
+      }
+      return AppUtils.wrapOn(
+        wrapper,
+        Image.network(
+          fetchUrl,
+          key: key.value,
+          width: size?.width,
+          height: size?.height,
+          fit: fit ?? BoxFit.cover,
+          webHtmlElementStrategy: WebHtmlElementStrategy.prefer,
+          frameBuilder: (ctx, child, frame, wasSync) => frame != null
+              ? child
+              : _loadingWidget(ctx, fetchUrl, defaultIndicator),
+          errorBuilder: (ctx, error, stack) => errorWidget(ctx, '', stack),
+        ),
+      );
+    }
+
+    if (imageBuilder != null && ref.watch(textureLimitProvider).isLoading) {
+      return finalProgressIndicatorBuilder(
+        context,
+        fetchUrl,
+        DownloadProgress(fetchUrl, null, 0),
+      );
     }
 
     if (wantCrop) {
@@ -473,10 +569,31 @@ class ServerImage extends HookConsumerWidget {
       );
     }
 
-    // cached_network_image hands `imageBuilder` the RAW provider, so its
-    // memCache* is ignored whenever an imageBuilder is set (multichapter /
-    // infinity / paged all set one). Inject the decode cap into the caller's
-    // builder instead, and only pass memCache* to the plain-render path.
+    if (imageBuilder != null && ref.watch(textureLimitProvider).value != null) {
+      final provider = _capDecode(
+        CachedNetworkImageProvider(
+          fetchUrl,
+          cacheKey: cacheKey,
+          cacheManager: cacheManager,
+          headers: httpHeaders,
+        ),
+        cacheWidth,
+        cacheHeight,
+      );
+      return AppUtils.wrapOn(
+        wrapper,
+        Image(
+          key: key.value,
+          image: provider,
+          frameBuilder: (ctx, child, frame, wasSync) => frame == null
+              ? _loadingWidget(ctx, fetchUrl, defaultIndicator)
+              : imageBuilder!(ctx, provider),
+          errorBuilder: (ctx, error, stack) => errorWidget(ctx, '', stack),
+        ),
+      );
+    }
+
+    // cached_network_image passes imageBuilder a raw provider, so inject its decode cap here.
     final imageBuilderCapped = imageBuilder == null
         ? null
         : (BuildContext ctx, ImageProvider provider) =>
@@ -485,25 +602,76 @@ class ServerImage extends HookConsumerWidget {
     final fadeDuration = context.reduceMotion
         ? Duration.zero
         : const Duration(milliseconds: 150);
-    return CachedNetworkImage(
-      key: key.value,
-      imageUrl: fetchUrl,
-      cacheKey: cacheKey,
-      height: size?.height,
-      cacheManager: cacheManager,
-      httpHeaders: httpHeaders,
-      width: size?.width,
-      fit: fit ?? BoxFit.cover,
-      // Package defaults linger the placeholder a full second after the image
-      // is ready. Zero shows the image at once (octo_image completes it inline).
-      fadeOutDuration: fadeDuration,
-      fadeInDuration: fadeDuration,
-      memCacheWidth: imageBuilder == null ? cacheWidth : null,
-      memCacheHeight: imageBuilder == null ? cacheHeight : null,
-      imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet,
-      progressIndicatorBuilder: finalProgressIndicatorBuilder,
-      imageBuilder: imageBuilderCapped,
-      errorWidget: errorWidget,
+
+    // cached_network_image can only cap one side or stretch to both, so cover
+    // decoding goes through an Image with the cover-sized provider instead.
+    if (decodeToCover &&
+        imageBuilder == null &&
+        cacheWidth != null &&
+        cacheHeight != null) {
+      final imageKey = (key.value, cacheKey);
+      final provider = TextureLimitedImageProvider(
+        CoverDecodeImage(
+          CachedNetworkImageProvider(
+            fetchUrl,
+            cacheKey: cacheKey,
+            cacheManager: cacheManager,
+            headers: httpHeaders,
+            // Like the CachedNetworkImage path below: HtmlImage on web would
+            // skip the headers, the cache manager and the cover decode.
+            imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet,
+          ),
+          width: cacheWidth,
+          height: cacheHeight,
+        ),
+      );
+      return KeyedSubtree(
+        key: ValueKey(cacheManager),
+        child: Image(
+          key: ValueKey(imageKey),
+          image: provider,
+          gaplessPlayback: true,
+          width: size?.width,
+          height: size?.height,
+          fit: fit ?? BoxFit.cover,
+          frameBuilder: coverFadeFrameBuilder(
+            fadeDuration,
+            (ctx) => finalProgressIndicatorBuilder(
+              ctx,
+              fetchUrl,
+              DownloadProgress(fetchUrl, null, 0),
+            ),
+            hasShownFrame: () => loadedCoverKey.value == imageKey,
+            onFrameShown: () => loadedCoverKey.value = imageKey,
+          ),
+          errorBuilder: (ctx, error, stack) => errorWidget(ctx, '', stack),
+        ),
+      );
+    }
+    // Changing managers must invalidate the widget load even if the cache key is unchanged.
+    return KeyedSubtree(
+      key: ValueKey(cacheManager),
+      child: CachedNetworkImage(
+        key: key.value,
+        imageUrl: fetchUrl,
+        cacheKey: cacheKey,
+        height: size?.height,
+        cacheManager: cacheManager,
+        httpHeaders: httpHeaders,
+        width: size?.width,
+        fit: fit ?? BoxFit.cover,
+        // Zero bypasses the package's extra second of placeholder after decoding.
+        fadeOutDuration: fadeDuration,
+        fadeInDuration: fadeDuration,
+        memCacheWidth: imageBuilder == null ? cacheWidth : null,
+        memCacheHeight: imageBuilder == null ? cacheHeight : null,
+        imageRenderMethodForWeb: external && kIsWeb
+            ? ImageRenderMethodForWeb.HtmlImage
+            : ImageRenderMethodForWeb.HttpGet,
+        progressIndicatorBuilder: finalProgressIndicatorBuilder,
+        imageBuilder: imageBuilderCapped,
+        errorWidget: errorWidget,
+      ),
     );
   }
 }
@@ -530,13 +698,13 @@ class ServerImageWithCpi extends StatelessWidget {
           children: [
             const Padding(
               padding: EdgeInsets.all(4.0),
-              child: CircularProgressIndicator(strokeWidth: 2),
+              child: BusyCircularProgressIndicator(strokeWidth: 2),
             ),
             ServerImage(
               imageUrl: url,
               size: innerSize,
               progressIndicatorBuilder: (context, url, progress) =>
-                  const CenterSorayomiShimmerIndicator(),
+                  const CenterTsumiruShimmerIndicator(),
             ),
           ],
         ),
@@ -547,10 +715,7 @@ class ServerImageWithCpi extends StatelessWidget {
   }
 }
 
-/// The fetch URL, cache key and auth headers [ServerImage] would use for
-/// [imageUrl] — so a caller that needs the raw bytes (e.g. the crop-borders
-/// path) hits the SAME cache entry with the SAME auth instead of re-deriving.
-/// [localPath] is set for offline/`file://` pages (bytes come from disk).
+/// Share ServerImage URL/cache key/auth; localPath marks offline or file-URI bytes.
 ({
   String fetchUrl,
   String cacheKey,
@@ -561,6 +726,7 @@ serverImageRequest(
   WidgetRef ref,
   String imageUrl, {
   bool appendApiToUrl = false,
+  String? coverVersion,
 }) {
   final localPath = imageUrl.startsWith('file:')
       ? Uri.parse(imageUrl).toFilePath()
@@ -578,13 +744,31 @@ serverImageRequest(
   final basicToken = ref.read(credentialsProvider).value;
   final creds = ref.read(authCredentialsStoreProvider).value;
 
+  final serverUrl = ref.read(serverUrlProvider);
+  final serverPort = ref.read(serverPortProvider);
+  final serverAddPort = ref.read(serverPortToggleProvider).ifNull();
+
   final rawUrl = serverFileUrl(
     path: imageUrl,
-    baseUrl: ref.read(serverUrlProvider),
-    port: ref.read(serverPortProvider),
-    addPort: ref.read(serverPortToggleProvider).ifNull(),
+    baseUrl: serverUrl,
+    port: serverPort,
+    addPort: serverAddPort,
     appendApiToUrl: appendApiToUrl,
   );
+
+  if (isExternalImageUrl(
+    imageUrl: imageUrl,
+    baseUrl: serverUrl,
+    port: serverPort,
+    addPort: serverAddPort,
+  )) {
+    return (
+      fetchUrl: rawUrl,
+      cacheKey: rawUrl,
+      headers: null,
+      localPath: null,
+    );
+  }
 
   Map<String, String>? headers;
   if (authType == AuthType.basic && basicToken != null) {
@@ -604,10 +788,18 @@ serverImageRequest(
   headers = withUiLoginImageAuth(headers, uiToken);
   final fetchUrl = uiLoginImageUrl(rawUrl, uiToken);
   final cacheKey = accountImageCacheKey(
-    rawUrl,
+    serverImageCacheUrl(
+      path: imageUrl,
+      activeBaseUrl: serverUrl,
+      stableBaseUrl: ref.read(serverExternalUrlProvider),
+      port: serverPort,
+      addPort: serverAddPort,
+      appendApiToUrl: appendApiToUrl,
+    ),
     authType: authType,
     store: ref.read(authCredentialsStoreProvider.notifier),
     credentials: creds,
+    coverVersion: coverVersion,
   );
   return (
     fetchUrl: fetchUrl,
@@ -617,32 +809,54 @@ serverImageRequest(
   );
 }
 
-/// The [ImageProvider] matching what [ServerImage] renders for [imageUrl] —
-/// same URL, cacheKey and auth, but WITHOUT the widget's memCache* decode cap,
-/// so a prefetch through this decodes native-res into its own cache entry.
-/// Callers use it to learn page dimensions (and warm the network cache) ahead
-/// of the viewport; mirrors the provider selection in [ServerImage.build];
-/// reads creds non-reactively (ref.read).
+/// Matching provider without a decode cap; prefetches native resolution and reads credentials non-reactively.
 ImageProvider serverPageImageProvider(
   WidgetRef ref,
   String imageUrl, {
   bool appendApiToUrl = false,
+  String? coverVersion,
 }) {
   final request = serverImageRequest(
     ref,
     imageUrl,
     appendApiToUrl: appendApiToUrl,
+    coverVersion: coverVersion,
   );
   if (request.localPath != null) {
-    return offlineImageProvider(request.localPath!);
+    return TextureLimitedImageProvider(offlineImageProvider(request.localPath!));
   }
-  return CachedNetworkImageProvider(
+  final external = isExternalImageUrl(
+    imageUrl: imageUrl,
+    baseUrl: ref.read(serverUrlProvider),
+    port: ref.read(serverPortProvider),
+    addPort: ref.read(serverPortToggleProvider).ifNull(),
+  );
+  if (external && kIsWeb) {
+    return NetworkImage(
+      request.fetchUrl,
+      webHtmlElementStrategy: WebHtmlElementStrategy.prefer,
+    );
+  }
+  return TextureLimitedNetworkImageProvider(
     request.fetchUrl,
     cacheKey: request.cacheKey,
-    cacheManager: isCoverImagePath(imageUrl)
+    cacheManager: isCoverImagePath(imageUrl) || external
         ? ref.read(coverCacheManagerProvider)
         : ref.read(serverPageCacheManagerProvider),
     headers: request.headers,
-    imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet,
+    imageRenderMethodForWeb: external && kIsWeb
+        ? ImageRenderMethodForWeb.HtmlImage
+        : ImageRenderMethodForWeb.HttpGet,
   );
+}
+
+Future<String> serverPageFilePath(WidgetRef ref, String imageUrl) async {
+  final request = serverImageRequest(ref, imageUrl);
+  if (request.localPath != null) return request.localPath!;
+  final file = await ref.read(serverPageCacheManagerProvider).getSingleFile(
+    request.fetchUrl,
+    key: request.cacheKey,
+    headers: request.headers,
+  );
+  return file.path;
 }

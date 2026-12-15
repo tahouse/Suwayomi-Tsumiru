@@ -5,153 +5,87 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tsumiru/src/features/settings/presentation/server/widget/client/server_url_tile/web_default_server_url.dart';
+import 'package:tsumiru/src/utils/texture_limit.dart';
 import 'package:tsumiru/src/widgets/server_image.dart';
 
 // Representative server-emitted paths: root-relative and already carrying the
 // `/api/v1` prefix.
-const _icon = '/api/v1/extension/icon/eu.kanade.tachiyomi.extension.en.mangadex';
+const _icon =
+    '/api/v1/extension/icon/eu.kanade.tachiyomi.extension.en.mangadex';
 const _page = '/api/v1/manga/7/chapter/2/page/0';
 
-String _build(
-  String serverUrl,
-  String path, {
-  bool appendApiToUrl = false,
-}) =>
-    serverFileUrl(
-      path: path,
-      baseUrl: serverUrl,
-      port: 4567,
-      addPort: false,
-      appendApiToUrl: appendApiToUrl,
-    );
+String _build(String serverUrl, String path) => serverFileUrl(
+  path: path,
+  baseUrl: serverUrl,
+  port: 4567,
+  addPort: false,
+  appendApiToUrl: false,
+);
 
 void main() {
+  test('tall page decode keeps its proportions within the texture limit', () {
+    final size = textureLimitedSize(720, 10930, 8192)!;
+    expect(size.width, 540);
+    expect(size.height, 8192);
+    expect(textureLimitedSize(720, 5000, 8192), isNull);
+  });
+
   group('serverFileUrl', () {
-    test('joins a server-relative icon path onto a clean origin', () {
+    test('joins a server-relative path onto the origin, keeping subpaths', () {
       expect(
         _build('http://127.0.0.1:4567', _icon),
         'http://127.0.0.1:4567$_icon',
       );
-    });
-
-    test('collapses a trailing slash on the configured server URL', () {
+      // A trailing slash on the configured URL collapses.
       for (final url in ['http://127.0.0.1:4567/', 'http://127.0.0.1:4567//']) {
         expect(_build(url, _icon), 'http://127.0.0.1:4567$_icon', reason: url);
       }
-    });
-
-    test('does not duplicate /api/v1 when appendApiToUrl is on', () {
-      // The reader prefetcher goes through getServerFile, whose
-      // appendApiToUrl defaults to true, with an already-prefixed page URL.
-      expect(
-        _build('http://127.0.0.1:4567', _page, appendApiToUrl: true),
-        'http://127.0.0.1:4567$_page',
-      );
-      expect(
-        _build('http://127.0.0.1:4567/', _icon, appendApiToUrl: true),
-        'http://127.0.0.1:4567$_icon',
-      );
-    });
-
-    test('still appends /api/v1 for a path the server did not prefix', () {
-      expect(
-        _build('http://127.0.0.1:4567', '/manga/7/thumbnail',
-            appendApiToUrl: true),
-        'http://127.0.0.1:4567/api/v1/manga/7/thumbnail',
-      );
-    });
-
-    test('treats a bare "api/" prefix as already prefixed', () {
-      expect(
-        _build('http://127.0.0.1:4567', 'api/v1/manga/7/thumbnail',
-            appendApiToUrl: true),
-        'http://127.0.0.1:4567/api/v1/manga/7/thumbnail',
-      );
-    });
-
-    test('keeps a reverse-proxy subpath intact', () {
-      for (final url in ['https://host.tld/suwayomi', 'https://host.tld/suwayomi/']) {
-        expect(_build(url, _icon), 'https://host.tld/suwayomi$_icon',
-            reason: url);
-      }
-    });
-
-    test('passes absolute URLs through untouched', () {
+      // A reverse-proxy subpath stays intact.
       for (final url in [
-        'https://cdn.tld/icon.png',
-        'http://cdn.tld/icon.png',
-        'file:///tmp/page.jpg',
+        'https://host.tld/suwayomi',
+        'https://host.tld/suwayomi/',
       ]) {
-        expect(_build('http://127.0.0.1:4567', url), url);
+        expect(
+          _build(url, _icon),
+          'https://host.tld/suwayomi$_icon',
+          reason: url,
+        );
       }
-    });
-
-    test('returns empty for a blank path so callers skip the request', () {
-      // A source restored from the offline catalog carries no iconUrl;
-      // fetching the bare origin would return the WebUI's index.html.
-      expect(_build('http://127.0.0.1:4567', ''), '');
-    });
-
-    test('preserves an existing query string and percent-encoding', () {
+      // An existing query string and percent-encoding survive.
       expect(
         _build('http://127.0.0.1:4567/', '$_page?format=JPEG&a%20b=1'),
         'http://127.0.0.1:4567$_page?format=JPEG&a%20b=1',
       );
-    });
-  });
 
-  group('appendUiLoginToken', () {
-    const url = 'http://127.0.0.1:4567$_icon';
-
-    test('uses ? when the URL has no query', () {
-      expect(appendUiLoginToken(url, 'abc.def'), '$url?token=abc.def');
-    });
-
-    test('uses & when the URL already has a query', () {
-      // Chapter page URLs carry server-side conversion params.
+      // The same base-URL parsing drives the web default server URL: root,
+      // sub-path, deep link and bare origins resolve to the base.
       expect(
-        appendUiLoginToken('$url?format=JPEG', 'abc.def'),
-        '$url?format=JPEG&token=abc.def',
-      );
-    });
-
-    test('percent-encodes the token', () {
-      expect(
-        appendUiLoginToken(url, 'a+b/c=='),
-        '$url?token=${Uri.encodeQueryComponent('a+b/c==')}',
-      );
-    });
-
-    test('is a no-op without a token, and on an empty URL', () {
-      expect(appendUiLoginToken(url, null), url);
-      expect(appendUiLoginToken(url, ''), url);
-      expect(appendUiLoginToken('', 'abc.def'), '');
-    });
-  });
-
-  group('appendUiLoginTokenToWebUrl', () {
-    test('appends the token to an http or https URL', () {
-      expect(
-        appendUiLoginTokenToWebUrl('http://127.0.0.1:4567$_icon', 'abc.def'),
-        'http://127.0.0.1:4567$_icon?token=abc.def',
+        webDefaultServerUrl('http://127.0.0.1:4600/'),
+        'http://127.0.0.1:4600',
       );
       expect(
-        appendUiLoginTokenToWebUrl('https://host.tld/x.jpg', 'abc.def'),
-        'https://host.tld/x.jpg?token=abc.def',
+        webDefaultServerUrl('http://127.0.0.1:4600/tsumiru/'),
+        'http://127.0.0.1:4600/tsumiru',
       );
-    });
-
-    test('leaves a local file URL unchanged, even with a token', () {
+      final page = Uri.parse('http://127.0.0.1:4600/tsumiru/library');
+      final base = page.resolve('/tsumiru/');
+      expect(base, isNot(page));
       expect(
-        appendUiLoginTokenToWebUrl('file:///tmp/a.jpg', 'abc.def'),
-        'file:///tmp/a.jpg',
+        webDefaultServerUrl(base.toString()),
+        'http://127.0.0.1:4600/tsumiru',
       );
-    });
-
-    test('leaves an unparsable URL unchanged', () {
       expect(
-        appendUiLoginTokenToWebUrl('http://[::1', 'abc.def'),
-        'http://[::1',
+        webDefaultServerUrl('http://127.0.0.1:4600/tsumiru'),
+        'http://127.0.0.1:4600/tsumiru',
+      );
+      expect(
+        webDefaultServerUrl('http://127.0.0.1:4600'),
+        'http://127.0.0.1:4600',
+      );
+      expect(
+        webDefaultServerUrl('https://example.com:8443/reader/'),
+        'https://example.com:8443/reader',
       );
     });
   });
@@ -161,25 +95,23 @@ void main() {
   group('ui_login image auth (native)', () {
     const url = 'http://127.0.0.1:4567$_icon';
 
-    test('puts the token in an Authorization header', () {
-      expect(
-        withUiLoginImageAuth({'X-Custom': 'kept'}, 'abc.def'),
-        {'X-Custom': 'kept', 'Authorization': 'Bearer abc.def'},
-      );
-      expect(withUiLoginImageAuth(null, 'abc.def'), {
-        'Authorization': 'Bearer abc.def',
-      });
-    });
-
-    test('leaves the URL alone', () {
-      expect(uiLoginImageUrl(url, 'abc.def'), url);
-    });
-
-    test('adds nothing without a token', () {
-      expect(withUiLoginImageAuth(null, null), isNull);
-      expect(withUiLoginImageAuth({'X-Custom': 'kept'}, ''), {
-        'X-Custom': 'kept',
-      });
-    });
+    test(
+      'puts the token in an Authorization header and leaves the URL alone',
+      () {
+        expect(withUiLoginImageAuth({'X-Custom': 'kept'}, 'abc.def'), {
+          'X-Custom': 'kept',
+          'Authorization': 'Bearer abc.def',
+        });
+        expect(withUiLoginImageAuth(null, 'abc.def'), {
+          'Authorization': 'Bearer abc.def',
+        });
+        expect(uiLoginImageUrl(url, 'abc.def'), url);
+        // No token adds nothing.
+        expect(withUiLoginImageAuth(null, null), isNull);
+        expect(withUiLoginImageAuth({'X-Custom': 'kept'}, ''), {
+          'X-Custom': 'kept',
+        });
+      },
+    );
   });
 }

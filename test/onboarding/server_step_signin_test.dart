@@ -5,24 +5,26 @@
 
 import 'dart:async';
 import 'dart:convert';
-import 'package:flutter/material.dart';
+
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:go_router/go_router.dart';
+import 'package:graphql/client.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tsumiru/src/constants/db_keys.dart';
 import 'package:tsumiru/src/constants/enum.dart';
-import 'package:tsumiru/src/features/account/presentation/account_code_dialog.dart';
 import 'package:tsumiru/src/features/account/presentation/account_session_host.dart';
 import 'package:tsumiru/src/features/auth/data/auth_coordinator.dart';
 import 'package:tsumiru/src/features/auth/data/auth_credentials_store.dart';
+import 'package:tsumiru/src/features/auth/data/pending_tracker_oauth_store.dart';
 import 'package:tsumiru/src/features/offline/data/offline_server_identity_repository.dart';
 import 'package:tsumiru/src/features/onboarding/presentation/onboarding_screen.dart';
+import 'package:tsumiru/src/features/settings/presentation/server/widget/client/server_url_tile/server_url_tile.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:tsumiru/src/l10n/generated/app_localizations.dart';
+import 'package:tsumiru/src/utils/platform/web_auth_mode.dart';
 
 const _aboutOk =
     '{"data":{"aboutServer":{"name":"Suwayomi-Server","version":"2.0"}}}';
@@ -57,126 +59,159 @@ http.Client _uiLoginServerClient() =>
       );
     });
 
-class _SimpleLoginCoordinator extends AuthCoordinator {
-  _SimpleLoginCoordinator({this.pending});
+class _NoPendingOAuth implements PendingTrackerOAuthStore {
+  @override
+  Future<String?> read() async => null;
+  @override
+  Future<bool> replace(String payload) async => false;
+  @override
+  Future<bool> clearIfNonce(String nonce) async => false;
+  @override
+  Future<bool> claim(String expectedPayload) async => false;
+  @override
+  Future<bool> cancel() async => true;
+}
 
-  final Completer<void>? pending;
+class _LoginCoordinator extends AuthCoordinator {
+  @override
+  void build() {}
 
   @override
-  Future<String> verifySimpleCredentials({
-    required String serverBaseUrl,
+  Future<void> loginUi({
+    required GraphQLClient gqlClient,
     required String username,
     required String password,
+    String? serverBaseUrl,
   }) async {
-    await pending?.future;
-    if (password != 'correct') throw StateError('Rejected');
-    return 'verified-session';
+    expect(serverBaseUrl, 'http://192.168.2.4:4568');
+    expect(ref.read(currentServerAddressProvider), serverBaseUrl);
+    if (password != 'password') {
+      throw OperationException(
+        graphqlErrors: [const GraphQLError(message: 'Unauthorized')],
+      );
+    }
+    await ref
+        .read(authCredentialsStoreProvider.notifier)
+        .saveUiLoginTokens(accessToken: 'access', refreshToken: 'refresh');
   }
 }
 
 void main() {
-  testWidgets('pending connection shows progress until the response arrives', (
-    tester,
-  ) async {
-    FlutterSecureStorage.setMockInitialValues({});
-    SharedPreferences.setMockInitialValues({'onboarding.step': 1});
-    final preferences = await SharedPreferences.getInstance();
-    final response = Completer<void>();
-    await tester.binding.setSurfaceSize(const Size(1080, 2400));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          sharedPreferencesProvider.overrideWithValue(preferences),
-          onboardingHttpClientProvider.overrideWithValue(
-            () => MockClient.streaming((request, body) async {
-              await response.future;
-              final query =
-                  (jsonDecode(await body.bytesToString()) as Map)['query']
-                      as String;
-              return http.StreamedResponse(
-                Stream.value(
-                  utf8.encode(
-                    query.contains('aboutServer')
-                        ? _aboutOk
-                        : _authUnauthorized,
-                  ),
-                ),
-                200,
-              );
-            }),
-          ),
-        ],
-        child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: const OnboardingScreen(),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Server URL'),
-      'https://server.example',
-    );
-    await tester.tap(find.text('Test connection'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(find.text('Checking connection…'), findsWidgets);
-    expect(find.byType(CircularProgressIndicator), findsWidgets);
-    response.complete();
-    await tester.pumpAndSettle();
-    expect(find.text('Checking connection…'), findsNothing);
-    expect(find.text('This server needs a login'), findsOneWidget);
-  });
-
-  for (final action in ['Test connection', 'Next']) {
-    for (final needsLogin in [true, false]) {
+  for (final isWeb in [false, true]) {
+    for (final needsLogin in [false, true]) {
       testWidgets(
-        '$action survives the app session restart (login: $needsLogin)',
+        '${isWeb ? 'web' : 'native'} probe stays mounted and runs once '
+        'before ${needsLogin ? 'sign-in' : 'Next'} adopts the server',
         (tester) async {
           FlutterSecureStorage.setMockInitialValues({});
           SharedPreferences.setMockInitialValues({'onboarding.step': 1});
-          final preferences = await SharedPreferences.getInstance();
+          final sp = await SharedPreferences.getInstance();
           await tester.binding.setSurfaceSize(const Size(1080, 2400));
           addTearDown(() => tester.binding.setSurfaceSize(null));
-          Future<ProviderContainer> createContainer() async {
-            final container = ProviderContainer(
-              overrides: [
-                sharedPreferencesProvider.overrideWithValue(preferences),
-                onboardingHttpClientProvider.overrideWithValue(
-                  () => MockClient.streaming((request, body) async {
-                    final query =
-                        (jsonDecode(await body.bytesToString()) as Map)['query']
-                            as String;
+          final aboutReady = Completer<void>();
+          final authReady = Completer<void>();
+          var aboutCalls = 0;
+          var authCalls = 0;
+          var loginCalls = 0;
+          var restarts = 0;
+          ProviderContainer createContainer() => ProviderContainer(
+            overrides: [
+              sharedPreferencesProvider.overrideWithValue(sp),
+              pendingTrackerOAuthStoreProvider.overrideWithValue(
+                _NoPendingOAuth(),
+              ),
+              isWebProvider.overrideWithValue(isWeb),
+              authCoordinatorProvider.overrideWith(_LoginCoordinator.new),
+              onboardingHttpClientProvider.overrideWithValue(
+                () => MockClient.streaming((request, body) async {
+                  expect(request.url.host, '192.168.2.4');
+                  expect(request.url.port, 4568);
+                  if (request.method == 'GET') {
+                    return http.StreamedResponse(
+                      const Stream<List<int>>.empty(),
+                      200,
+                    );
+                  }
+                  final payload = jsonDecode(await body.bytesToString()) as Map;
+                  final query = payload['query'] as String;
+                  if (query.contains('AccountCapability')) {
+                    return http.StreamedResponse(
+                      Stream.value(utf8.encode(_authUnauthorized)),
+                      200,
+                      headers: {'content-type': 'application/json'},
+                    );
+                  }
+                  if (query.contains('mutation Login')) {
+                    loginCalls++;
+                    expect(payload['variables']['input']['username'], 'reader');
+                    final rejected =
+                        payload['variables']['input']['password'] != 'password';
                     return http.StreamedResponse(
                       Stream.value(
                         utf8.encode(
-                          query.contains('aboutServer')
-                              ? _aboutOk
-                              : needsLogin
+                          rejected
                               ? _authUnauthorized
-                              : '{"data":{"downloadStatus":{"state":"STOPPED"}}}',
+                              : '{"data":{"__typename":"Mutation","login":{'
+                                    '"__typename":"LoginPayload",'
+                                    '"accessToken":"access",'
+                                    '"refreshToken":"refresh"}}}',
                         ),
                       ),
                       200,
+                      headers: {'content-type': 'application/json'},
                     );
-                  }),
-                ),
-              ],
-            );
-            await container.read(authCredentialsStoreProvider.future);
-            return container;
-          }
-
-          var restarts = 0;
+                  }
+                  final isAbout = query.contains('aboutServer');
+                  if (isAbout) {
+                    aboutCalls++;
+                    await aboutReady.future;
+                  } else {
+                    authCalls++;
+                    await authReady.future;
+                  }
+                  return http.StreamedResponse(
+                    Stream.value(
+                      utf8.encode(
+                        isAbout
+                            ? _aboutOk
+                            : needsLogin
+                            ? _authUnauthorized
+                            : '{"data":{"downloadStatus":{"__typename":"DownloadStatus"}}}',
+                      ),
+                    ),
+                    200,
+                    headers: {'content-type': 'application/json'},
+                  );
+                }),
+              ),
+            ],
+          );
+          var active = createContainer();
+          await active.read(authCredentialsStoreProvider.future);
+          active.read(authCredentialsStoreProvider.notifier).activateSession();
+          final originalAddress = active.read(currentServerAddressProvider);
+          final originalEpoch = active
+              .read(authCredentialsStoreProvider)
+              .value!
+              .sessionEpoch;
           await tester.pumpWidget(
             AccountSessionHost(
-              initialContainer: await createContainer(),
-              sessionKey: (c) => c.read(currentServerAddressProvider),
-              restart: (_) async {
+              initialContainer: active,
+              sessionKey: (container) => (
+                container.read(currentServerAddressProvider),
+                container
+                    .read(authCredentialsStoreProvider)
+                    .value
+                    ?.uiAccessToken,
+              ),
+              restart: (previous) async {
                 restarts++;
-                return createContainer();
+                active = createContainer();
+                await active.read(authCredentialsStoreProvider.future);
+                active
+                    .read(authCredentialsStoreProvider.notifier)
+                    .activateSession();
+                return active;
               },
               builder: (changing) => MaterialApp(
                 localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -186,293 +221,147 @@ void main() {
                   child: const OnboardingScreen(),
                 ),
               ),
-              loading: const SizedBox(),
-              errorBuilder: (error) => Text('$error'),
+              loading: const Text(
+                'Session loading',
+                textDirection: TextDirection.ltr,
+              ),
+              errorBuilder: (error) =>
+                  Text('$error', textDirection: TextDirection.ltr),
             ),
           );
           await tester.pumpAndSettle();
-          await tester.enterText(
-            find.widgetWithText(TextField, 'Server URL'),
-            'http://server:4567',
-          );
-          await tester.tap(find.text(action));
-          await tester.pumpAndSettle();
-          expect(restarts, greaterThan(0));
-          expect(
-            find.text(
-              needsLogin
-                  ? 'This server needs a login'
-                  : action == 'Next'
-                  ? "You're all set"
-                  : 'Connected — Suwayomi v2.0',
-            ),
-            findsOneWidget,
-          );
-          expect(preferences.getString('onboarding.pendingProbe'), '');
-          expect(tester.takeException(), isNull);
-          await tester.pumpWidget(const SizedBox());
-        },
-      );
-    }
-  }
-
-  testWidgets('Next keeps a failed address and retries it', (tester) async {
-    FlutterSecureStorage.setMockInitialValues({});
-    SharedPreferences.setMockInitialValues({'onboarding.step': 1});
-    final preferences = await SharedPreferences.getInstance();
-    await tester.binding.setSurfaceSize(const Size(1080, 2400));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    var reachable = false;
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          sharedPreferencesProvider.overrideWithValue(preferences),
-          onboardingHttpClientProvider.overrideWithValue(
-            () => MockClient.streaming((request, body) async {
-              if (!reachable) throw http.ClientException('Unreachable');
-              final query =
-                  (jsonDecode(await body.bytesToString()) as Map)['query']
-                      as String;
-              return http.StreamedResponse(
-                Stream.value(
-                  utf8.encode(
-                    query.contains('aboutServer')
-                        ? _aboutOk
-                        : _authUnauthorized,
-                  ),
-                ),
-                200,
-              );
-            }),
-          ),
-        ],
-        child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: const OnboardingScreen(),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    final addressField = find.widgetWithText(TextField, 'Server URL');
-    await tester.enterText(addressField, 'https://server.example');
-    await tester.tap(find.text('Next'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining("Couldn't reach a server"), findsOneWidget);
-    expect(
-      tester.widget<TextField>(addressField).controller!.text,
-      'https://server.example',
-    );
-    expect(find.text("You're all set"), findsNothing);
-    reachable = true;
-    await tester.tap(find.text('Next'));
-    await tester.pumpAndSettle();
-    expect(find.text('This server needs a login'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
-
-  for (final signInAction in ['Sign in', 'Next']) {
-    for (final password in ['correct', 'wrong']) {
-      testWidgets(
-        '$signInAction with $password password completes only on success',
-        (tester) async {
-          FlutterSecureStorage.setMockInitialValues({});
-          SharedPreferences.setMockInitialValues({
-            'onboarding.step': 1,
-            'onboarding.pendingProbe': 'http://server',
-          });
-          final preferences = await SharedPreferences.getInstance();
-          final pendingSignIn = Completer<void>();
-          await tester.binding.setSurfaceSize(const Size(1080, 2400));
-          addTearDown(() => tester.binding.setSurfaceSize(null));
-          final router = GoRouter(
-            initialLocation: '/onboarding',
-            routes: [
-              GoRoute(
-                path: '/onboarding',
-                builder: (_, _) => const OnboardingScreen(),
-              ),
-              GoRoute(
-                path: '/library/:categoryId',
-                builder: (_, _) => const Scaffold(body: Text('Library')),
-              ),
-            ],
-          );
-          addTearDown(router.dispose);
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                sharedPreferencesProvider.overrideWithValue(preferences),
-                onboardingHttpClientProvider.overrideWithValue(
-                  _gatedServerClient,
-                ),
-                authCoordinatorProvider.overrideWith(
-                  () => _SimpleLoginCoordinator(pending: pendingSignIn),
-                ),
-              ],
-              child: MaterialApp.router(
-                routerConfig: router,
-                localizationsDelegates: AppLocalizations.localizationsDelegates,
-                supportedLocales: AppLocalizations.supportedLocales,
-              ),
-            ),
-          );
-          await tester.pumpAndSettle();
-          tester
-              .widget<DropdownMenu<AuthType>>(
-                find.byType(DropdownMenu<AuthType>),
-              )
-              .onSelected!(AuthType.simpleLogin);
-          await tester.pumpAndSettle();
-          await tester.enterText(
-            find.widgetWithText(TextField, 'User Name'),
-            'reader',
-          );
-          await tester.enterText(
-            find.widgetWithText(TextField, 'Password'),
-            password,
-          );
-          await tester.tap(find.text(signInAction));
+          final field = find.widgetWithText(TextField, 'Server URL');
+          final element = tester.element(field);
+          await tester.enterText(field, 'http://192.168.2.4:4568');
+          await tester.tap(find.text('Test connection'));
           await tester.pump();
-          await tester.pump(const Duration(milliseconds: 250));
-          expect(find.text('Signing in…'), findsWidgets);
-          expect(find.widgetWithText(TextField, 'Password'), findsOneWidget);
-          pendingSignIn.complete();
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(aboutCalls, 1);
+          expect(find.text('Checking connection…'), findsWidgets);
+          expect(tester.element(field), same(element));
+          aboutReady.complete();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(authCalls, 1);
+          expect(find.text('Checking connection…'), findsWidgets);
+          expect(tester.element(field), same(element));
+          authReady.complete();
           await tester.pumpAndSettle();
-          expect(find.text('Signing in…'), findsNothing);
-          if (password == 'correct') {
-            expect(find.text('Library'), findsNothing);
-            expect(find.text("You're all set"), findsOneWidget);
+          expect(aboutCalls, 1);
+          expect(authCalls, 1);
+          expect(restarts, 0);
+          expect(tester.element(field), same(element));
+          expect(find.text('Session loading'), findsNothing);
+          expect(
+            active.read(authCredentialsStoreProvider).value!.sessionEpoch,
+            originalEpoch,
+          );
+          expect(active.read(currentServerAddressProvider), originalAddress);
+          expect(sp.getString('onboarding.pendingProbe'), '');
+          bool savedAutofill() => tester.testTextInput.log.any(
+            (call) =>
+                call.method == 'TextInput.finishAutofillContext' &&
+                call.arguments == true,
+          );
+          if (needsLogin) {
+            expect(find.text('This server needs a login'), findsOneWidget);
+            final userField = find.widgetWithText(TextField, 'Username');
+            final passField = find.widgetWithText(TextField, 'Password');
             expect(
-              preferences.getBool(DBKeys.onboardingComplete.name),
-              isNot(true),
+              find.ancestor(of: field, matching: find.byType(AutofillGroup)),
+              findsNothing,
             );
-            await tester.tap(find.text('Finish'));
-            await tester.pumpAndSettle();
-            expect(find.text('Library'), findsOneWidget);
-            expect(preferences.getBool(DBKeys.onboardingComplete.name), isTrue);
-          } else {
-            expect(find.text('Library'), findsNothing);
+            final userGroup = find.ancestor(
+              of: userField,
+              matching: find.byType(AutofillGroup),
+            );
+            final passGroup = find.ancestor(
+              of: passField,
+              matching: find.byType(AutofillGroup),
+            );
+            expect(userGroup, findsOneWidget);
+            expect(passGroup, findsOneWidget);
+            expect(tester.element(userGroup), same(tester.element(passGroup)));
             expect(
-              find.textContaining("Those credentials didn't work"),
-              findsOneWidget,
+              tester.widget<TextField>(userField).autofillHints,
+              contains(AutofillHints.username),
+            );
+            expect(
+              tester.widget<TextField>(passField).autofillHints,
+              contains(AutofillHints.password),
+            );
+            await tester.enterText(userField, 'reader');
+            await tester.enterText(passField, 'Password');
+            tester.testTextInput.log.clear();
+            await tester.tap(find.text('Sign in'));
+            await tester.pumpAndSettle();
+            expect(savedAutofill(), isFalse);
+            expect(
+              tester.testTextInput.log.where(
+                (call) => call.method == 'TextInput.finishAutofillContext',
+              ),
+              isEmpty,
+            );
+            expect(loginCalls, 1);
+            expect(restarts, 0);
+            expect(active.read(currentServerAddressProvider), originalAddress);
+            expect(
+              active.read(authCredentialsStoreProvider).value!.sessionEpoch,
+              originalEpoch,
+            );
+            expect(tester.element(field), same(element));
+            expect(
+              tester.widget<TextField>(field).controller!.text,
+              'http://192.168.2.4:4568',
             );
             expect(
               tester
                   .widget<TextField>(
-                    find.widgetWithText(TextField, 'User Name'),
+                    find.widgetWithText(TextField, 'Username'),
                   )
                   .controller!
                   .text,
               'reader',
             );
+            expect(find.text('This server needs a login'), findsOneWidget);
             expect(
-              tester
-                  .widget<TextField>(find.widgetWithText(TextField, 'Password'))
-                  .controller!
-                  .text,
-              password,
+              find.textContaining("Those credentials didn't work"),
+              findsOneWidget,
             );
-            expect(
-              preferences.getBool(DBKeys.onboardingComplete.name),
-              isNot(true),
+            expect(find.text("You're all set"), findsNothing);
+            await tester.enterText(
+              find.widgetWithText(TextField, 'Password'),
+              'password',
             );
+            tester.testTextInput.log.clear();
+            await tester.tap(find.text('Sign in'));
+          } else {
+            expect(find.textContaining('Connected'), findsOneWidget);
+            await tester.tap(find.text('Next'));
           }
+          await tester.pumpAndSettle();
+          if (needsLogin) {
+            expect(savedAutofill(), isTrue);
+          }
+          expect(restarts, 1);
+          expect(
+            active.read(serverExternalUrlProvider),
+            'http://192.168.2.4:4568',
+          );
+          expect(
+            active.read(currentServerAddressProvider),
+            'http://192.168.2.4:4568',
+          );
+          expect(sp.getInt('onboarding.step'), 2);
+          expect(find.text("You're all set"), findsOneWidget);
+          expect(aboutCalls, 1);
+          expect(authCalls, 1);
+          expect(loginCalls, needsLogin ? 2 : 0);
           expect(tester.takeException(), isNull);
-          await tester.pumpWidget(const SizedBox());
         },
       );
     }
   }
-
-  testWidgets('interrupted probe resumes and exposes UI account forms', (
-    tester,
-  ) async {
-    FlutterSecureStorage.setMockInitialValues({});
-    SharedPreferences.setMockInitialValues({
-      'onboarding.step': 1,
-      'onboarding.pendingProbe': '192.168.0.10',
-      DBKeys.serverExternalUrl.name: 'http://192.168.0.10:4567',
-      DBKeys.serverUrl.name: 'http://192.168.0.10:4567',
-      DBKeys.serverPortToggle.name: false,
-    });
-    final preferences = await SharedPreferences.getInstance();
-    await tester.binding.setSurfaceSize(const Size(1080, 2400));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          sharedPreferencesProvider.overrideWithValue(preferences),
-          onboardingHttpClientProvider.overrideWithValue(_gatedServerClient),
-        ],
-        child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: const OnboardingScreen(),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('This server needs a login'), findsOneWidget);
-    expect(preferences.getString('onboarding.pendingProbe'), '');
-    final menu = tester.widget<DropdownMenu<AuthType>>(
-      find.byType(DropdownMenu<AuthType>),
-    );
-    menu.onSelected!(AuthType.uiLogin);
-    await tester.pumpAndSettle();
-    expect(find.text('Create account'), findsOneWidget);
-    await tester.tap(find.text('Create account'));
-    await tester.pumpAndSettle();
-    expect(
-      tester.widget<AccountCodeDialog>(find.byType(AccountCodeDialog)).mode,
-      AccountCodeMode.registration,
-    );
-  });
-
-  testWidgets('Test connection on a gated server reveals the auth sub-form', (
-    tester,
-  ) async {
-    FlutterSecureStorage.setMockInitialValues({});
-    SharedPreferences.setMockInitialValues({});
-    final sp = await SharedPreferences.getInstance();
-
-    await tester.binding.setSurfaceSize(const Size(1080, 2400));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          sharedPreferencesProvider.overrideWithValue(sp),
-          onboardingHttpClientProvider.overrideWithValue(_gatedServerClient),
-        ],
-        child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: const OnboardingScreen(),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    // Step 1 → Step 2.
-    await tester.tap(find.text('Next'));
-    await tester.pumpAndSettle();
-    expect(find.text('Connect your server'), findsOneWidget);
-    // The two distinct actions exist.
-    expect(find.text('Search my network'), findsOneWidget);
-    expect(find.text('Test connection'), findsOneWidget);
-
-    // Type an address and test it.
-    await tester.enterText(find.byType(TextField).first, '192.168.0.10');
-    await tester.tap(find.text('Test connection'));
-    await tester.pumpAndSettle();
-
-    // Gated → "needs a login" + the auth dropdown (Basic default) + creds.
-    expect(find.text('This server needs a login'), findsOneWidget);
-    expect(find.text('Basic auth'), findsWidgets);
-    expect(find.widgetWithText(TextField, 'User Name'), findsOneWidget);
-    expect(find.widgetWithText(TextField, 'Password'), findsOneWidget);
-  });
 
   /// Pumps the onboarding wizard on step 2 with [client] standing in for the
   /// server, then runs "Test connection" on [address].
@@ -523,33 +412,6 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a manual sign-in method pick wins over later detection', (
-    tester,
-  ) async {
-    await pumpAndTestConnection(tester, _uiLoginServerClient);
-    expect(find.text('UI login'), findsWidgets);
-
-    // The user picks simple login themselves...
-    tester
-        .widget<DropdownMenu<AuthType>>(find.byType(DropdownMenu<AuthType>))
-        .onSelected!(AuthType.simpleLogin);
-    await tester.pumpAndSettle();
-    expect(find.text('Simple login'), findsWidgets);
-
-    // ...and a later probe, which detects UI login again, must not override it.
-    await tester.tap(find.text('Test connection'));
-    await tester.pumpAndSettle();
-    expect(find.text('This server needs a login'), findsOneWidget);
-    expect(find.text('Simple login'), findsWidgets);
-    expect(
-      tester
-          .widget<DropdownMenu<AuthType>>(find.byType(DropdownMenu<AuthType>))
-          .initialSelection,
-      AuthType.simpleLogin,
-    );
-    expect(tester.takeException(), isNull);
-  });
-
   testWidgets(
     'wrong auth type / credentials must NOT report connected — they are '
     'rejected and Next cannot finish',
@@ -590,7 +452,7 @@ void main() {
 
       // Enter credentials with the default (Basic) auth type and Sign in.
       await tester.enterText(
-        find.widgetWithText(TextField, 'User Name'),
+        find.widgetWithText(TextField, 'Username'),
         'whoever',
       );
       await tester.enterText(

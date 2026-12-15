@@ -4,21 +4,24 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../../../../constants/db_keys.dart';
 import '../../../../../../constants/endpoints.dart';
 import '../../../../../../constants/enum.dart';
+import '../../../../../../features/account/data/signed_out.dart';
 import '../../../../../../features/auth/data/auth_coordinator.dart';
 import '../../../../../../features/auth/data/auth_credentials_store.dart';
-import '../../../../../../features/auth/data/basic_auth_migration.dart';
+import '../../../../../../features/auth/data/credential_snapshot.dart';
 import '../../../../../../features/auth/data/secure_credentials_provider.dart';
 import '../../../../../../features/auth/presentation/auth_failure_text.dart';
 import '../../../../../../features/auth/presentation/sign_in_action.dart';
+import '../../../../../../global_providers/global_providers.dart';
 import '../../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../../widgets/popup_widgets/pop_button.dart';
 import '../client/server_port_tile/server_port_tile.dart';
@@ -26,35 +29,35 @@ import '../client/server_url_tile/server_url_tile.dart';
 
 part 'credentials_popup.g.dart';
 
-// keepAlive, like AuthCredentialsStore: main() preloads it so images, links
-// and background work can read `.value` synchronously. Auto-disposed, the
-// preload was dropped at once, those reads saw null, and the first watch
-// rebuilt the GraphQL client under requests already on their way.
+// Keep alive so preloaded credentials remain available to synchronous request builders.
 @Riverpod(keepAlive: true)
 class Credentials extends _$Credentials {
   @override
-  Future<String?> build() async =>
-      ref.read(secureStorageProvider).read(key: kBasicCredentialsSecureKey);
+  Future<String?> build() async {
+    final prefs = ref.read(sharedPreferencesProvider);
+    final vault = credentialSnapshot(ref.read(secureStorageProvider), prefs);
+    await vault.ensureLoaded(prefs);
+    return vault[kBasicCredentialsKey];
+  }
 
-  /// [forEpoch]: discards/undoes the write if a switch bumps [AuthCredentialsStore.serverEpoch]
-  /// meanwhile. Omit for a clear (set null).
+  /// [forEpoch] discards or undoes writes across a server switch; omit when clearing.
   Future<void> set(String? value, {int? forEpoch}) async {
     await ref.read(authCredentialsStoreProvider.notifier).replaceCredentials((
       epoch,
     ) async {
       await future;
-      final storage = ref.read(secureStorageProvider);
       final credentials = ref.read(authCredentialsStoreProvider.notifier);
       if (epoch != credentials.serverEpoch) return;
-      if (value == null) {
-        state = const AsyncData(null);
-        await storage.delete(key: kBasicCredentialsSecureKey);
+      final prefs = ref.read(sharedPreferencesProvider);
+      final vault = credentialSnapshot(ref.read(secureStorageProvider), prefs);
+      await vault.update({kBasicCredentialsKey: value}, prefs);
+      if (epoch != credentials.serverEpoch) {
+        // A server switch must not retain the previous server's Basic credential.
+        await vault.update({kBasicCredentialsKey: null}, prefs);
         return;
       }
-      await storage.write(key: kBasicCredentialsSecureKey, value: value);
-      if (epoch != credentials.serverEpoch) {
-        await storage.delete(key: kBasicCredentialsSecureKey);
-        return;
+      if (value != null) {
+        await ref.read(signedOutProvider.notifier).set(false);
       }
       state = AsyncData(value);
     }, forEpoch: forEpoch);
@@ -77,8 +80,6 @@ class CredentialsPopup extends HookConsumerWidget {
       saving.value = true;
       error.value = null;
       try {
-        // Verified before it is stored. Saving blind reported a successful
-        // sign-in for a mistyped password and then 401'd every request.
         await performSignIn(
           ref,
           authType: AuthType.basic,
@@ -90,6 +91,9 @@ class CredentialsPopup extends HookConsumerWidget {
           ),
           username: username.text,
           password: password.text,
+          onAuthenticated: () {
+            if (context.mounted) TextInput.finishAutofillContext();
+          },
         );
         if (context.mounted) Navigator.pop(context);
       } catch (e) {
@@ -104,40 +108,49 @@ class CredentialsPopup extends HookConsumerWidget {
       title: Text(context.l10n.credentials),
       content: Form(
         key: formKey,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextFormField(
-              controller: username,
-              validator: (value) =>
-                  value.isBlank ? (context.l10n.errorUserName) : null,
-              textInputAction: TextInputAction.next,
-              decoration: InputDecoration(
-                hintText: context.l10n.userName,
-                border: const OutlineInputBorder(),
+        child: AutofillGroup(
+          onDisposeAction: AutofillContextAction.cancel,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: username,
+                autocorrect: false,
+                enableSuggestions: false,
+                autofillHints: const [AutofillHints.username],
+                validator: (value) =>
+                    value.isBlank ? (context.l10n.errorUserName) : null,
+                textInputAction: TextInputAction.next,
+                decoration: InputDecoration(
+                  hintText: context.l10n.userName,
+                  border: const OutlineInputBorder(),
+                ),
               ),
-            ),
-            const Gap(4),
-            TextFormField(
-              controller: password,
-              validator: (value) =>
-                  value.isBlank ? (context.l10n.errorPassword) : null,
-              obscureText: true,
-              textInputAction: TextInputAction.done,
-              onFieldSubmitted: (_) => doSave(),
-              decoration: InputDecoration(
-                hintText: context.l10n.password,
-                border: const OutlineInputBorder(),
+              const Gap(4),
+              TextFormField(
+                controller: password,
+                autocorrect: false,
+                enableSuggestions: false,
+                autofillHints: const [AutofillHints.password],
+                validator: (value) =>
+                    value.isBlank ? (context.l10n.errorPassword) : null,
+                obscureText: true,
+                textInputAction: TextInputAction.done,
+                onFieldSubmitted: (_) => doSave(),
+                decoration: InputDecoration(
+                  hintText: context.l10n.password,
+                  border: const OutlineInputBorder(),
+                ),
               ),
-            ),
-            if (error.value != null) ...[
-              const Gap(8),
-              Text(
-                error.value!,
-                style: TextStyle(color: context.theme.colorScheme.error),
-              ),
+              if (error.value != null) ...[
+                const Gap(8),
+                Text(
+                  error.value!,
+                  style: TextStyle(color: context.theme.colorScheme.error),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
       actions: [

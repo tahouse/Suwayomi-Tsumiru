@@ -4,27 +4,29 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../constants/navigation_bar_data.dart';
 
-/// Wraps a nav icon in whatever badge its tab has earned.
-///
-/// Downloads carries a dot when downloading is paused with work still waiting.
-/// Browse carries a count of extensions with updates, which are otherwise only
-/// discoverable by opening the tab and noticing a section (Mihon and Komikku
-/// badge the same tab, `HomeScreen.kt`).
 Widget badgedNavIcon(
   Widget icon,
   NavigationBarData data,
   bool downloadsPaused,
   int extensionUpdates,
+  int newChapters,
 ) {
-  if (data.icon == Icons.download_outlined && downloadsPaused) {
+  if (data.icon == FluentIcons.arrow_download_24_regular && downloadsPaused) {
     return Badge(child: icon);
   }
-  if (data.icon == Icons.explore_outlined && extensionUpdates > 0) {
+  if (data.icon == FluentIcons.compass_northwest_24_regular && extensionUpdates > 0) {
     return Badge(label: Text('$extensionUpdates'), child: icon);
+  }
+  if (data.motion == NavMotion.updates && newChapters > 0) {
+    return Badge(
+      label: Text(newChapters > 99 ? '99+' : '$newChapters'),
+      child: icon,
+    );
   }
   return icon;
 }

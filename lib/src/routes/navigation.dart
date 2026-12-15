@@ -5,12 +5,30 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import 'package:flutter/widgets.dart';
+import 'package:go_router/go_router.dart';
 
 import 'router_config.dart';
 
-/// Global search is a top-level route, so it covers the shell and its bottom
-/// nav. It has to be pushed: `go` replaces the stack, leaving nothing to go
-/// back to and no way off the screen but killing the app (#350). Routed
-/// through here so no caller has to know that.
-void openGlobalSearch(BuildContext context, {String? query}) =>
-    GlobalSearchRoute(query: query).push(context);
+/// A detail page pushed over the reader would stack a second detail shell.
+Future<T?> pushDetailPage<T extends Object?>(
+  BuildContext context,
+  String location,
+) {
+  final router = GoRouter.of(context);
+  final top = router.routerDelegate.currentConfiguration.last;
+  if (top.route.path == Routes.reader) {
+    if (top is ImperativeRouteMatch) top.complete();
+    return router.pushReplacement<T>(location);
+  }
+  return router.push<T>(location);
+}
+
+/// Push global search so replacing the stack cannot discard its return route.
+void openGlobalSearch(
+  BuildContext context, {
+  String? query,
+  bool fromSuggestion = false,
+}) => pushDetailPage(
+  context,
+  GlobalSearchRoute(query: query, fromSuggestion: fromSuggestion).location,
+);

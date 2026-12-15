@@ -6,54 +6,53 @@
 
 import 'dart:math';
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter/services.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../constants/app_sizes.dart';
 import '../../../constants/enum.dart';
 import '../../../constants/gen/assets.gen.dart';
 import '../../../features/manga_book/domain/manga/manga_model.dart';
-import '../../../features/manga_book/presentation/manga_thumbnail_viewer/manga_thumbnail_viewer.dart';
+import '../../../features/manga_book/presentation/manga_thumbnail_viewer/cover_viewer.dart';
 import '../../../utils/extensions/custom_extensions.dart';
-import '../../../utils/motion/reduce_motion.dart';
 import '../../../utils/theme/brand.dart';
 import '../../custom_circular_progress_indicator.dart';
 import '../../server_image.dart';
+import '../../web_route_link.dart';
 import '../providers/manga_cover_providers.dart';
 import '../widgets/continue_reading_button.dart';
 import '../widgets/manga_badges.dart';
 
-/// The 2:3 "book" ratio a uniform cover cell uses — also what the freeform
-/// styles reserve until the real cover ratio is known.
 const double _kBookAspectRatio = 2 / 3;
 
-/// Freeform cover height clamp, as a multiple of the tile width: a ceiling so a
-/// long-strip cover can't run off the screen, and a floor so a freak wide cover
-/// can't collapse the tile.
+/// Height/width bounds prevent long-strip overflow and extremely wide cover collapse.
 const double _kFreeformMinHeightFactor = 1.0;
 const double _kFreeformMaxHeightFactor = 10 / 3;
 
-/// Comfortable-grid title metrics (Komikku's values): 12sp over an 18px line,
-/// 4dp of padding all round.
 const double _kTitleFontSize = 12;
 const double _kTitleLineFactor = 1.5;
 const double _kTitlePadding = 4;
 
-/// Share of a uniform cell the title block may never exceed, so the cell can't
-/// overflow at extreme text scales.
+/// Cap title share to prevent overflow at extreme text scales.
 const double _kMaxTitleShare = .45;
 
-/// Height of a [maxLines]-line title block at the current platform text scale.
 double _titleBlockHeight(BuildContext context, int maxLines) =>
     MediaQuery.textScalerOf(context).scale(_kTitleFontSize) *
-            _kTitleLineFactor *
-            maxLines +
-        _kTitlePadding * 2;
+        _kTitleLineFactor *
+        maxLines +
+    _kTitlePadding * 2;
 
-class MangaCoverGridTile extends StatelessWidget {
+int _coverDecodeBucket(double logicalExtent, double dpr) {
+  final px = (logicalExtent * dpr).ceil().clamp(1, 1 << 16);
+  return (((px + 63) ~/ 64) * 64).clamp(64, 1 << 16);
+}
+
+class MangaCoverGridTile extends StatefulWidget {
   const MangaCoverGridTile({
     super.key,
-    required this.manga,
+    this.manga,
     this.onPressed,
     this.onLongPress,
     this.onContinueReading,
@@ -63,135 +62,195 @@ class MangaCoverGridTile extends StatelessWidget {
     this.showCountBadges = false,
     this.showDarkOverlay = true,
     this.selected = false,
+    this.showSelectedCheck = true,
     this.gridStyle = LibraryGridStyle.uniform,
     this.outlineOnCovers = false,
     this.limitTitleLines = true,
+    this.highlighted = false,
+    this.linkLocation,
+    this.coverUrlOverride,
+    this.coverVersionOverride,
+    this.fallbackImageUrlOverride,
+    this.fallbackCoverVersionOverride,
+    this.titleOverride,
+    this.badgeCountOverride,
+    this.subtitle,
+    this.subtitleSuffix,
+    this.dimmed = false,
   });
-  final MangaDto manga;
+  final MangaDto? manga;
   final VoidCallback? onPressed;
   final VoidCallback? onLongPress;
 
-  /// When non-null, a play button is overlaid on the cover that opens the next
-  /// unread chapter. The library list supplies this only when the toggle is on
-  /// and a target chapter exists.
+  final String? coverUrlOverride;
+  final String? coverVersionOverride;
+  final String? fallbackImageUrlOverride;
+  final String? fallbackCoverVersionOverride;
+  final String? titleOverride;
+  final int? badgeCountOverride;
+  final String? subtitle;
+  final Widget? subtitleSuffix;
+  final bool dimmed;
+
+  /// Non-null adds a button opening the next unread chapter.
   final VoidCallback? onContinueReading;
   final bool showCountBadges;
   final bool showTitle;
 
-  /// Comfortable grid: the title renders under the cover on the theme surface
-  /// instead of overlaid on the art ([showTitle] is ignored for the overlay).
+  /// Draw the title below the cover; showTitle does not control this title.
   final bool titleBelow;
   final bool showBadges;
   final bool showDarkOverlay;
 
-  /// Multi-select highlight: a primary-tinted border + check on the
-  /// library selection.
   final bool selected;
+  final bool showSelectedCheck;
 
-  /// Cover geometry. [LibraryGridStyle.uniform] (the default, and what Browse
-  /// uses) fills the cell it is given; the freeform styles size the tile from
-  /// the cover art instead — see [_cover].
+  /// Uniform fills the cell; freeform styles derive height from the cover art.
   final LibraryGridStyle gridStyle;
 
-  /// A hairline border around the cover so pale art still reads as a card.
-  /// Passed in rather than read from [outlineOnCoversProvider] so this shared
-  /// tile stays usable outside the library. The selection border wins while
-  /// [selected].
+  /// The selected border takes precedence over this cover outline.
   final bool outlineOnCovers;
 
-  /// Cap the below-cover title at two ellipsized lines. When false it takes the
-  /// whole title slot (see [_kMaxTitleShare]).
+  /// False uses the whole available title slot instead of a two-line cap.
   final bool limitTitleLines;
 
-  bool get _overlayTitle => showTitle && !titleBelow;
+  /// Let an embedding row drive the same highlight as cover hover/focus.
+  final bool highlighted;
+
+  final String? linkLocation;
+
+  @override
+  State<MangaCoverGridTile> createState() => _MangaCoverGridTileState();
+}
+
+class _MangaCoverGridTileState extends State<MangaCoverGridTile> {
+  var _hovered = false;
+  var _focused = false;
+  var _pointerFocused = false;
+  late final _focusNode = FocusNode(onKeyEvent: _onKeyEvent);
+
+  @override
+  void initState() {
+    super.initState();
+    FocusManager.instance.addHighlightModeListener(_onHighlightModeChanged);
+  }
+
+  @override
+  void dispose() {
+    FocusManager.instance.removeHighlightModeListener(_onHighlightModeChanged);
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  void _onHighlightModeChanged(FocusHighlightMode mode) {
+    if (_focused) setState(() {});
+  }
+
+  KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    if (_pointerFocused && event is KeyDownEvent) {
+      setState(() => _pointerFocused = false);
+    }
+    return KeyEventResult.ignored;
+  }
+
+  bool get _overlayTitle => widget.showTitle && !widget.titleBelow;
+
+  String? get _coverUrl =>
+      widget.coverUrlOverride ?? widget.manga?.displayCoverUrl;
+
+  String get _title => widget.titleOverride ?? widget.manga?.title ?? '';
+
+  bool get _keyboardFocused =>
+      _focused &&
+      !_pointerFocused &&
+      FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
 
   @override
   Widget build(BuildContext context) {
-    final freeform = gridStyle.isFreeform;
-    final card = _card(context, outline: outlineOnCovers, freeform: freeform);
-    return InkResponse(
-      onTap: onPressed ??
-          () => Navigator.push(
-                context,
-                PageRouteBuilder(
-                  fullscreenDialog: true,
-                  opaque: false,
-                  pageBuilder: (context, _, _) => MangaThumbnailViewer(
-                    imageUrl: manga.thumbnailUrl ?? "",
-                  ),
-                  transitionsBuilder:
-                      (context, animation, secondaryAnimation, child) {
-                    if (context.reduceMotion) {
-                      return ReducedRouteTransition(
-                        animation: animation,
-                        child: child,
-                      );
-                    }
-
-                    const begin = Offset(-1.0, 0.0);
-                    const end = Offset.zero;
-                    const curve = Curves.ease;
-
-                    final tween = Tween(begin: begin, end: end);
-                    final curvedAnimation = CurvedAnimation(
-                      parent: animation,
-                      curve: curve,
-                    );
-
-                    return SlideTransition(
-                      position: tween.animate(curvedAnimation),
-                      child: child,
-                    );
-                  },
-                ),
-              ),
-      onLongPress: onLongPress,
-      child: freeform
-          // The tile's height comes from the cover, so nothing may stretch.
-          // Non-uniform bottom-aligns: the aligned grid stretches a row's tiles
-          // to its tallest, so `end` gives the flush baseline.
-          ? Column(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: gridStyle == LibraryGridStyle.nonUniform
-                  ? MainAxisAlignment.end
-                  : MainAxisAlignment.start,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                card,
-                if (titleBelow)
-                  _TitleBlock(
-                    title: manga.title,
-                    limitLines: limitTitleLines,
-                  ),
-              ],
-            )
-          : titleBelow
-              // Uniform + title below: the cover flexes and the title takes a
-              // fixed block, so every cover in a row ends up the same height.
-              ? LayoutBuilder(
-                  builder: (context, constraints) {
-                    final twoLines = _titleBlockHeight(context, 2);
-                    final cap = constraints.hasBoundedHeight
-                        ? constraints.maxHeight * _kMaxTitleShare
-                        : twoLines;
-                    final blockHeight =
-                        limitTitleLines ? min(twoLines, cap) : cap;
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(child: card),
-                        SizedBox(
-                          height: blockHeight,
-                          child: _TitleBlock(
-                            title: manga.title,
-                            limitLines: limitTitleLines,
-                          ),
+    final freeform = widget.gridStyle.isFreeform;
+    final card = _card(
+      context,
+      outline: widget.outlineOnCovers,
+      freeform: freeform,
+    );
+    return WebRouteLink(
+      location: widget.linkLocation,
+      builder: (context, openInNewTab) => InkResponse(
+        focusNode: _focusNode,
+        hoverColor: Colors.transparent,
+        highlightColor: Colors.transparent,
+        splashColor: Colors.transparent,
+        focusColor: Colors.transparent,
+        onTapDown: (_) => setState(() => _pointerFocused = true),
+        onHover: (hovered) => setState(() => _hovered = hovered),
+        onFocusChange: (focused) => setState(() {
+          _focused = focused;
+          if (!focused) _pointerFocused = false;
+        }),
+        onTap: () {
+          _focusNode.requestFocus();
+          if (widget.onPressed != null) {
+            WebRouteLink.handleTap(openInNewTab, widget.onPressed!);
+          } else if (widget.manga != null) {
+            openCoverViewer(context, widget.manga!);
+          }
+          // Manga-less cards always set onPressed, so there is no default tap.
+        },
+        onLongPress: widget.onLongPress,
+        child: freeform
+            // Avoid vertical stretch; bottom-align variable covers within each aligned-grid row.
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment:
+                    widget.gridStyle == LibraryGridStyle.nonUniform
+                    ? MainAxisAlignment.end
+                    : MainAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  card,
+                  if (widget.titleBelow)
+                    _TitleBlock(
+                      title: _title,
+                      limitLines: widget.limitTitleLines,
+                      subtitle: widget.subtitle,
+                      subtitleSuffix: widget.subtitleSuffix,
+                      dimmed: widget.dimmed,
+                    ),
+                ],
+              )
+            : widget.titleBelow
+            ? LayoutBuilder(
+                builder: (context, constraints) {
+                  final textLines = _titleBlockHeight(
+                    context,
+                    widget.subtitle == null ? 2 : 3,
+                  );
+                  final cap = constraints.hasBoundedHeight
+                      ? constraints.maxHeight * _kMaxTitleShare
+                      : textLines;
+                  final blockHeight = widget.limitTitleLines
+                      ? min(textLines, cap)
+                      : cap;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(child: card),
+                      SizedBox(
+                        height: blockHeight,
+                        child: _TitleBlock(
+                          title: _title,
+                          limitLines: widget.limitTitleLines,
+                          subtitle: widget.subtitle,
+                          subtitleSuffix: widget.subtitleSuffix,
+                          dimmed: widget.dimmed,
                         ),
-                      ],
-                    );
-                  },
-                )
-              : card,
+                      ),
+                    ],
+                  );
+                },
+              )
+            : card,
+      ),
     );
   }
 
@@ -204,24 +263,27 @@ class MangaCoverGridTile extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: KBorderRadius.r12.radius,
-        side: selected
+        side: widget.selected
             ? BorderSide(color: context.theme.colorScheme.primary, width: 3)
+            : _hovered || _keyboardFocused || widget.highlighted
+            ? BorderSide(color: context.theme.colorScheme.primary, width: 2)
             : outline
-                ? BorderSide(
-                    color: context.theme.colorScheme.outlineVariant,
-                    width: 1,
-                  )
-                : BorderSide.none,
+            ? BorderSide(
+                color: context.theme.colorScheme.outlineVariant,
+                width: 1,
+              )
+            : BorderSide.none,
       ),
-      // A flat Stack, not a GridTile: GridTile lays its child out with
-      // Positioned.fill, which leaves the Stack nothing to size itself from —
-      // and the freeform styles need it to size to the cover.
+      // GridTile uses Positioned.fill; a freeform Stack must size itself from the cover.
       child: Stack(
-        // Uniform passes the cell's tight constraints straight to the cover;
-        // freeform loosens them so the cover's clamped height sizes the stack.
         fit: freeform ? StackFit.loose : StackFit.passthrough,
         children: [
-          _cover(context, freeform: freeform),
+          widget.dimmed
+              ? Opacity(
+                  opacity: .55,
+                  child: _cover(context, freeform: freeform),
+                )
+              : _cover(context, freeform: freeform),
           if (_overlayTitle)
             Positioned(
               left: 0,
@@ -229,85 +291,108 @@ class MangaCoverGridTile extends StatelessWidget {
               bottom: 0,
               child: _overlayTitleBar(context),
             ),
-          if (showBadges)
+          if (widget.badgeCountOverride != null &&
+              widget.badgeCountOverride! > 0)
+            Positioned(
+              top: 8,
+              left: 8,
+              child: _CountBadge(count: widget.badgeCountOverride!),
+            )
+          else if (widget.showBadges && widget.manga != null)
             Positioned(
               top: 0,
               left: 0,
               right: 0,
               child: MangaBadgesRow(
-                manga: manga,
-                showCountBadges: showCountBadges,
+                manga: widget.manga!,
+                showCountBadges: widget.showCountBadges,
               ),
             ),
-          if (selected)
+          if (widget.selected && widget.showSelectedCheck)
             Positioned(
               top: 4,
               right: 4,
-              child: Icon(
-                Icons.check_circle_rounded,
-                color: context.theme.colorScheme.primary,
-                shadows: const [Shadow(blurRadius: 4)],
-              ),
+              child: BrandColors.of(context).flat
+                  ? DecoratedBox(
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: context.theme.colorScheme.surface,
+                      ),
+                      child: Icon(
+                        FluentIcons.checkmark_circle_24_filled,
+                        color: context.theme.colorScheme.primary,
+                      ),
+                    )
+                  : Icon(
+                      FluentIcons.checkmark_circle_24_filled,
+                      color: context.theme.colorScheme.primary,
+                      shadows: const [Shadow(blurRadius: 4)],
+                    ),
             ),
-          // No title to flow beside (cover-only, title-below, or the
-          // descriptive-list cover): overlay the button on the cover corner.
-          // With an overlaid title, the button lives in the footer row
-          // instead so it can't cover the text.
-          if (onContinueReading != null && !selected && !_overlayTitle)
+          // Overlay only without an overlaid title; otherwise share the footer to avoid covering text.
+          if (widget.onContinueReading != null &&
+              !widget.selected &&
+              !_overlayTitle)
             Positioned(
               right: 6,
               bottom: 6,
-              child: ContinueReadingButton(onPressed: onContinueReading!),
+              child: ContinueReadingButton(
+                onPressed: widget.onContinueReading!,
+              ),
             ),
-          if (showBadges)
+          if (widget.showBadges && widget.manga != null)
             Positioned(
               left: 0,
               right: 0,
               bottom: 0,
-              child: _CoverReadProgressBar(manga: manga),
+              child: _CoverReadProgressBar(manga: widget.manga!),
             ),
         ],
       ),
     );
   }
 
-  Widget _overlayTitleBar(BuildContext context) => ListTile(
-        contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-        dense: true,
-        title: Text(
-          manga.title,
-          overflow: TextOverflow.ellipsis,
-          maxLines: 2,
-          // Drawn on the cover art, not the theme surface: always white over
-          // the black scrim, shadowed for light covers (Komikku's
-          // CoverTextOverlay values).
-          style: const TextStyle(
-            color: OnImage.text,
-            fontSize: 12,
-            height: 1.5,
-            shadows: [Shadow(color: OnImage.shadow, blurRadius: 4)],
-          ),
+  Widget _overlayTitleBar(BuildContext context) {
+    final flat = BrandColors.of(context).flat;
+    final tile = ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+      dense: true,
+      title: Text(
+        _title,
+        overflow: TextOverflow.ellipsis,
+        maxLines: 2,
+        // Over the cover: white on a scrim, or black on a white bar in flat mode.
+        style: TextStyle(
+          color: flat ? Colors.black : OnImage.text,
+          fontSize: 12,
+          height: 1.5,
+          shadows: flat
+              ? null
+              : const [Shadow(color: OnImage.shadow, blurRadius: 4)],
         ),
-        // The button shares the footer row: the title takes the remaining
-        // width, so it can never sit under the button.
-        trailing: onContinueReading != null
-            ? ContinueReadingButton(
-                onPressed: onContinueReading!,
-                size: 28,
-                iconSize: 16,
-              )
-            : null,
-      );
+      ),
+    trailing: widget.onContinueReading != null
+        ? ContinueReadingButton(
+            onPressed: widget.onContinueReading!,
+            size: 28,
+            iconSize: 16,
+          )
+        : null,
+    );
+    if (!flat) return tile;
+    final outline = context.theme.colorScheme.outline;
+    final border = Border(top: BorderSide(color: outline));
+    return Material(color: Colors.white, shape: border, child: tile);
+  }
 
   Widget _cover(BuildContext context, {required bool freeform}) {
-    if (manga.thumbnailUrl.isBlank) {
+    final coverUrl = _coverUrl;
+    if (coverUrl.isBlank) {
       final fallback = ImageIcon(
         AssetImage(Assets.icons.darkIcon.path),
         size: context.height * .2,
       );
       return freeform
-          // No art to measure: reserve the book ratio so the tile lines up with
-          // its neighbours instead of claiming a screen-relative slab.
           ? AspectRatio(
               aspectRatio: _kBookAspectRatio,
               child: FittedBox(fit: BoxFit.scaleDown, child: fallback),
@@ -315,47 +400,52 @@ class MangaCoverGridTile extends StatelessWidget {
           : SizedBox(height: context.height * .3, child: fallback);
     }
 
+    final flat = BrandColors.of(context).flat;
     final Widget image = Container(
       foregroundDecoration: BoxDecoration(
-        border: Border.all(
-          width: 0,
-          color: context.theme.canvasColor,
-        ),
-        boxShadow: showDarkOverlay
+        border: Border.all(width: 0, color: context.theme.canvasColor),
+        boxShadow: widget.showDarkOverlay && !flat
             ? [
                 BoxShadow(
                   color: context.theme.canvasColor.withValues(alpha: .5),
-                )
+                ),
               ]
             : null,
-        // Theme-independent scrim (Komikku: transparent → 67% black over the
-        // bottom third) — the title always reads white-on-dark in both light
-        // and dark mode.
-        gradient: _overlayTitle
+        gradient: _overlayTitle && !flat
             ? const LinearGradient(
                 begin: Alignment(0, 1 / 3),
                 end: Alignment.bottomCenter,
-                colors: [
-                  Colors.transparent,
-                  OnImage.scrim,
-                ],
+                colors: [Colors.transparent, OnImage.scrim],
               )
             : null,
       ),
-      // Decode at tile size, not source size: full-res covers overflow
-      // Flutter's decoded-image budget after a few dozen tiles, so every tab
-      // switch re-decoded (and re-shimmered) the whole grid.
+      // Decode at tile size to keep full-resolution covers from exhausting the image-cache budget.
       child: LayoutBuilder(
         builder: (context, constraints) => ServerImage(
-          imageUrl: manga.thumbnailUrl ?? "",
+          imageUrl: coverUrl ?? "",
+          fallbackImageUrl:
+              widget.fallbackImageUrlOverride ?? widget.manga?.thumbnailUrl,
+          coverVersion:
+              widget.coverVersionOverride ?? widget.manga?.coverVersion,
+          fallbackCoverVersion:
+              widget.fallbackCoverVersionOverride ??
+              widget.manga?.thumbnailUrlLastFetched,
           memCacheWidth: constraints.hasBoundedWidth
-              ? (constraints.maxWidth *
-                      MediaQuery.devicePixelRatioOf(context))
-                  .round()
-                  .clamp(1, 1 << 16)
+              ? _coverDecodeBucket(
+                  constraints.maxWidth,
+                  MediaQuery.devicePixelRatioOf(context),
+                )
               : null,
-          // A freeform tile is only as tall as its cover, so a screen-relative
-          // shimmer would make the grid lurch once the art lands.
+          // A uniform tile crops the cover to its own shape, so decode enough of
+          // it to cover both sides; capping the width alone blurs wide covers.
+          memCacheHeight: !freeform && constraints.hasBoundedHeight
+              ? _coverDecodeBucket(
+                  constraints.maxHeight,
+                  MediaQuery.devicePixelRatioOf(context),
+                )
+              : null,
+          decodeToCover: !freeform,
+          // Match shimmer to cover geometry so decoded art does not shift the grid.
           progressIndicatorBuilder: freeform
               ? (context, url, progress) => const _FreeformCoverPlaceholder()
               : null,
@@ -364,14 +454,14 @@ class MangaCoverGridTile extends StatelessWidget {
     );
     if (!freeform) return image;
 
-    // The stack loosened both axes, so pin the width back to the column width;
-    // only the height is allowed to follow the art.
+    // Loosen height only; preserve the column width.
     return SizedBox(
       width: double.infinity,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final width =
-              constraints.maxWidth.isFinite ? constraints.maxWidth : 0.0;
+          final width = constraints.maxWidth.isFinite
+              ? constraints.maxWidth
+              : 0.0;
           return ConstrainedBox(
             constraints: BoxConstraints(
               minHeight: width * _kFreeformMinHeightFactor,
@@ -385,83 +475,148 @@ class MangaCoverGridTile extends StatelessWidget {
   }
 }
 
-/// The comfortable-grid title drawn under the cover, on the theme surface.
-///
-/// With [limitLines] on it is a two-line ellipsized block. With it off it wraps
-/// in full wherever the tile can grow; in a fixed-height uniform cell the line
-/// cap comes from the granted height instead, so the text stops on a line
-/// boundary.
+/// Uncapped titles wrap in growing tiles; uniform tiles cap at a whole-line boundary.
 class _TitleBlock extends StatelessWidget {
-  const _TitleBlock({required this.title, required this.limitLines});
+  const _TitleBlock({
+    required this.title,
+    required this.limitLines,
+    this.subtitle,
+    this.subtitleSuffix,
+    this.dimmed = false,
+  });
 
   final String title;
   final bool limitLines;
+  final String? subtitle;
+  final Widget? subtitleSuffix;
+  final bool dimmed;
 
   static const _style = TextStyle(
     fontSize: _kTitleFontSize,
     height: _kTitleLineFactor,
   );
 
-  /// Skia collapses `ellipsis + maxLines: null` to one line, so uncapped text
-  /// has to ask to wrap rather than to ellipsize.
-  static Widget _text(String title, int? maxLines) => Text(
-        title,
-        maxLines: maxLines,
-        softWrap: true,
-        overflow:
-            maxLines == null ? TextOverflow.clip : TextOverflow.ellipsis,
-        style: _style,
-      );
+  /// Skia ellipsis with null maxLines collapses to one line; uncapped text must wrap.
+  static Widget _text(String title, int? maxLines, [Color? color]) => Text(
+    title,
+    maxLines: maxLines,
+    softWrap: true,
+    overflow: maxLines == null ? TextOverflow.clip : TextOverflow.ellipsis,
+    style: color == null ? _style : _style.copyWith(color: color),
+  );
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.all(_kTitlePadding),
-      child: limitLines
-          ? _text(title, 2)
+    final scheme = context.theme.colorScheme;
+    final dimmedColor = readDimColor(context);
+    Widget titleWidget({bool flex = false}) {
+      final uncapped = limitLines
+          ? _text(title, 2, dimmed ? dimmedColor : null)
           : LayoutBuilder(
               builder: (context, constraints) {
                 if (!constraints.hasBoundedHeight) {
-                  // Self-sizing tile: let the whole title through.
-                  return _text(title, null);
+                  return _text(title, null, dimmed ? dimmedColor : null);
                 }
                 final lineHeight =
                     MediaQuery.textScalerOf(context).scale(_kTitleFontSize) *
-                        _kTitleLineFactor;
+                    _kTitleLineFactor;
                 return _text(
                   title,
                   max(1, (constraints.maxHeight / lineHeight).floor()),
+                  dimmed ? dimmedColor : null,
                 );
               },
+            );
+      // Flexible keeps the title bounded by the capped block.
+      return flex ? Flexible(child: uncapped) : uncapped;
+    }
+
+    Row subtitleRow() => Row(
+      children: [
+        Flexible(
+          child: Text(
+            subtitle!,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: _style.copyWith(
+              color: dimmed ? dimmedColor : scheme.onSurfaceVariant,
             ),
+          ),
+        ),
+        ?subtitleSuffix,
+      ],
+    );
+    if (subtitle == null) {
+      return Padding(
+        padding: const EdgeInsets.all(_kTitlePadding),
+        child: titleWidget(),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.all(_kTitlePadding),
+      child: LayoutBuilder(
+        builder: (context, constraints) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            titleWidget(flex: constraints.hasBoundedHeight),
+            subtitleRow(),
+          ],
+        ),
+      ),
     );
   }
 }
 
-/// Holds the 2:3 book ratio while the real cover ratio is unknown, so a
-/// freeform tile barely moves once the art decodes.
+class _CountBadge extends StatelessWidget {
+  const _CountBadge({required this.count});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.theme.colorScheme;
+    return Container(
+      constraints: const BoxConstraints(minWidth: 22, minHeight: 20),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: scheme.primary,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        '$count',
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          color: scheme.onPrimary,
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          height: 1,
+        ),
+      ),
+    );
+  }
+}
+
 class _FreeformCoverPlaceholder extends StatelessWidget {
   const _FreeformCoverPlaceholder();
 
   @override
   Widget build(BuildContext context) => const AspectRatio(
-        aspectRatio: _kBookAspectRatio,
-        child: Center(child: SorayomiShimmerIndicator()),
-      );
+    aspectRatio: _kBookAspectRatio,
+    child: Center(child: TsumiruShimmerIndicator()),
+  );
 }
 
-/// Fraction (0..1] of a series that's been read, or null when there's nothing
-/// to show (no chapters, or none read yet). Clamps defensively so odd counts
-/// (unread > total) never produce an out-of-range or negative bar.
-double? coverReadFraction({required int totalChapters, required int unreadCount}) {
+/// Read fraction in (0,1], or null for no chapters/read progress; inconsistent counts are clamped.
+double? coverReadFraction({
+  required int totalChapters,
+  required int unreadCount,
+}) {
   if (totalChapters <= 0) return null;
   final read = (totalChapters - unreadCount).clamp(0, totalChapters);
   return read <= 0 ? null : read / totalChapters;
 }
 
-/// Thin read-progress bar along the bottom edge of a library cover, gated on the
-/// per-user toggle. Percent read is derived client-side from the manga's own
-/// counts, so it needs no server call.
 class _CoverReadProgressBar extends ConsumerWidget {
   const _CoverReadProgressBar({required this.manga});
 
@@ -474,14 +629,18 @@ class _CoverReadProgressBar extends ConsumerWidget {
     }
     final fraction = coverReadFraction(
       totalChapters: manga.chapters.totalCount,
-      unreadCount: manga.unreadCount.getValueOnNullOrNegative(),
+      unreadCount: manga.user.unreadCount.getValueOnNullOrNegative(),
     );
     if (fraction == null) return const SizedBox.shrink();
+    final cs = context.theme.colorScheme;
+    final flat = BrandColors.of(context).flat;
     return LinearProgressIndicator(
       value: fraction,
       minHeight: 3,
-      backgroundColor: Colors.black.withValues(alpha: 0.35),
-      valueColor: AlwaysStoppedAnimation(context.theme.colorScheme.primary),
+      backgroundColor: flat
+          ? cs.surfaceContainerHighest
+          : Colors.black.withValues(alpha: 0.35),
+      valueColor: AlwaysStoppedAnimation(cs.primary),
     );
   }
 }

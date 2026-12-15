@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphql/client.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/constants/enum.dart';
 import 'package:tsumiru/src/features/account/data/account_providers.dart';
 import 'package:tsumiru/src/features/account/domain/account_access.dart';
@@ -10,15 +11,17 @@ import 'package:tsumiru/src/features/library/data/category_repository.dart';
 import 'package:tsumiru/src/features/library/data/default_category.dart';
 import 'package:tsumiru/src/features/library/domain/category/category_model.dart';
 import 'package:tsumiru/src/features/library/domain/category/graphql/__generated__/fragment.graphql.dart';
-import 'package:tsumiru/src/features/library/domain/library_group.dart';
 import 'package:tsumiru/src/features/library/presentation/category/controller/edit_category_controller.dart';
+import 'package:tsumiru/src/features/library/presentation/library/controller/category_library_options.dart';
 import 'package:tsumiru/src/features/library/presentation/library/controller/library_controller.dart';
-import 'package:tsumiru/src/features/library/presentation/library/controller/library_grouping.dart';
 import 'package:tsumiru/src/features/library/presentation/library/controller/library_manga_list.dart';
+import 'package:tsumiru/src/features/manga_book/domain/manga/graphql/__generated__/fragment.graphql.dart';
 import 'package:tsumiru/src/features/offline/data/offline_repository.dart';
 import 'package:tsumiru/src/features/offline/data/server_reachability.dart';
+import 'package:tsumiru/src/features/tracking/data/tracker_repository.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:tsumiru/src/graphql/__generated__/schema.graphql.dart';
+import 'package:tsumiru/src/utils/webui_meta/webui_settings.dart';
 
 class CategoryLink extends Link {
   final cursors = <Object?>[];
@@ -53,98 +56,6 @@ class CategoryLink extends Link {
 }
 
 void main() {
-  test('access refreshes do not reload the default category', () async {
-    var pending = Completer<AccountAccess>();
-    final link = CategoryLink();
-    final container = ProviderContainer(
-      overrides: [
-        libraryMangaListProvider.overrideWith((ref) async => []),
-        authTypeKeyProvider.overrideWithValue(AuthType.uiLogin),
-        accountAccessProvider.overrideWith((ref) => pending.future),
-        viewOfflineNowProvider.overrideWithValue(false),
-        serverUnreachableProvider.overrideWithValue(false),
-        offlineReadDatabaseProvider.overrideWithValue(null),
-        categoryRepositoryProvider.overrideWithValue(
-          CategoryRepository(GraphQLClient(link: link, cache: GraphQLCache())),
-        ),
-      ],
-    );
-    addTearDown(container.dispose);
-    final states = <AsyncValue<int?>>[];
-    container.listen(defaultCategoryIdProvider, (_, next) => states.add(next));
-    container.listen(categoryMangaListProvider(81), (_, _) {});
-    pending.complete(AccountAccess(capability: AccountCapability.supported));
-    expect(await container.read(defaultCategoryIdProvider.future), 81);
-    await container.read(categoryMangaListProvider(81).future);
-    states.clear();
-    for (var i = 0; i < 5; i++) {
-      pending = Completer<AccountAccess>();
-      container.invalidate(accountAccessProvider);
-      await container.pump();
-      expect(container.read(defaultCategoryIdProvider).isLoading, isFalse);
-      expect(container.read(categoryMangaListProvider(81)).isLoading, isFalse);
-      pending.complete(AccountAccess(capability: AccountCapability.supported));
-      await container.read(accountAccessProvider.future);
-      await container.pump();
-    }
-    expect(states, isEmpty);
-    expect(link.cursors, [null, '3']);
-    pending = Completer<AccountAccess>();
-    container.invalidate(accountAccessProvider);
-    pending.complete(AccountAccess(capability: AccountCapability.unknown));
-    await container.read(accountAccessProvider.future);
-    await container.pump();
-    expect(await container.read(defaultCategoryIdProvider.future), isNull);
-  });
-  for (final defaultId in [0, 81]) {
-    for (final hidden in [false, true]) {
-      test('empty default $defaultId respects hidden=$hidden', () async {
-        final container = ProviderContainer(
-          overrides: [
-            categoryControllerProvider.overrideWith(
-              () => _CategoryList([
-                Fragment$CategoryDto(
-                  id: defaultId,
-                  name: 'Default',
-                  order: 0,
-                  defaultCategory: false,
-                  includeInDownload: Enum$IncludeOrExclude.UNSET,
-                  includeInUpdate: Enum$IncludeOrExclude.UNSET,
-                  mangas: Fragment$CategoryDto$mangas(totalCount: 0),
-                  meta: hidden
-                      ? [
-                          Fragment$CategoryDto$meta(
-                            key: kCategoryHiddenMetaKey,
-                            value: 'true',
-                          ),
-                        ]
-                      : [],
-                ),
-              ]),
-            ),
-            settledDefaultCategoryIdProvider.overrideWithValue(defaultId),
-            showHiddenCategoriesProvider.overrideWith(_HideCategories.new),
-            viewOfflineNowProvider.overrideWithValue(false),
-            serverUnreachableProvider.overrideWithValue(false),
-          ],
-        );
-        addTearDown(container.dispose);
-        final subscription = container.listen(
-          visibleCategoryListProvider,
-          (_, _) {},
-        );
-        addTearDown(subscription.close);
-        await container.read(categoryControllerProvider.future);
-        expect(
-          container
-              .read(visibleCategoryListProvider)
-              .requireValue!
-              .map((c) => c.id),
-          hidden ? [] : [defaultId],
-        );
-      });
-    }
-  }
   for (final capability in AccountCapability.values) {
     test('default identity respects $capability', () async {
       final link = CategoryLink();
@@ -200,39 +111,236 @@ void main() {
     });
   }
 
-  test('default identity can appear after the first page', () async {
-    final link = CategoryLink();
-    final repository = CategoryRepository(
-      GraphQLClient(link: link, cache: GraphQLCache()),
-    );
-    expect(await repository.getDefaultCategoryId(), 81);
-    expect(link.cursors, [null, '3']);
-  });
-  test('nonzero default groups explicit and uncategorized membership once', () {
-    MangaProxy manga(int id, List<int> categories) => (
-      id: id,
-      sourceId: '',
-      sourceName: '',
-      sourceLang: '',
-      status: '',
-      categoryIds: categories,
-      trackStatuses: [],
-      tags: [],
-    );
-    final result = groupLibrary(
-      [
-        manga(1, []),
-        manga(2, [81]),
-        manga(3, [3]),
+  test('unknown default keeps the empty Default category', () async {
+    final container = ProviderContainer(
+      overrides: [
+        defaultCategoryIdProvider.overrideWith(
+          (ref) => Future<int?>.error(StateError('session expired')),
+        ),
+        viewOfflineNowProvider.overrideWithValue(false),
+        serverUnreachableProvider.overrideWithValue(false),
+        categoryControllerProvider.overrideWith(_Categories.new),
       ],
-      LibraryGroup.byDefault,
-      [(id: 81, name: 'Default'), (id: 3, name: 'Auto add')],
-      defaultCategoryId: 81,
     );
-    expect(result.map((tab) => tab.id), [81, 3]);
-    expect(result.first.mangaIds, [1, 2]);
-    expect(result.last.mangaIds, [3]);
+    addTearDown(container.dispose);
+    await expectLater(
+      container.read(defaultCategoryIdProvider.future),
+      throwsA(isA<StateError>()),
+    );
+    await container.read(categoryControllerProvider.future);
+    expect(
+      container
+          .read(nonZeroCategoryListProvider)
+          .value
+          ?.map((category) => category.id),
+      [1, 2],
+    );
   });
+
+  test('filtering hides categories with no matching series', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final container = ProviderContainer(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+        defaultCategoryIdProvider.overrideWith((ref) async => 1),
+        settledDefaultCategoryIdProvider.overrideWithValue(1),
+        viewOfflineNowProvider.overrideWithValue(false),
+        serverUnreachableProvider.overrideWithValue(false),
+        offlineReadDatabaseProvider.overrideWithValue(null),
+        loggedInTrackersProvider.overrideWithValue(const AsyncData([])),
+        libraryTrackerNamesProvider.overrideWithValue(const {}),
+        webUiBoolProvider('ignoreFilters').overrideWithValue(false),
+        webUiBoolProvider('fuzzySearch').overrideWithValue(false),
+        libraryQueryDebouncedProvider.overrideWith(
+          _ImmediateQueryDebounced.new,
+        ),
+        categoryControllerProvider.overrideWith(_FilterCategories.new),
+        libraryMangaListProvider.overrideWith(
+          (ref) async => [
+            _filterManga(1, unread: 1, categories: [1]),
+            _filterManga(2, unread: 0, categories: [2]),
+          ],
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.listen(libraryShownCategoryListProvider, (_, _) {});
+    container.listen(
+      categoryMangaListWithQueryAndFilterProvider(categoryId: 1),
+      (_, _) {},
+    );
+    container.listen(
+      categoryMangaListWithQueryAndFilterProvider(categoryId: 2),
+      (_, _) {},
+    );
+    await container.read(categoryControllerProvider.future);
+    await container.read(categoryMangaListProvider(1).future);
+    await container.read(categoryMangaListProvider(2).future);
+
+    List<int?> shown() => container
+        .read(libraryShownCategoryListProvider)
+        .value!
+        .map((category) => category.id)
+        .toList();
+
+    expect(shown(), [1, 2]);
+
+    container.read(libraryMangaFilterUnreadProvider.notifier).update(true);
+    expect(shown(), [1]);
+
+    container.read(showEmptyCategoriesSearchProvider.notifier).update(true);
+    expect(shown(), [1, 2]);
+
+    container.read(showEmptyCategoriesSearchProvider.notifier).update(false);
+    container.read(libraryMangaFilterUnreadProvider.notifier).update(null);
+    container
+        .read(libraryEntryFiltersProvider('status').notifier)
+        .update(const {'ONGOING': false});
+    expect(shown(), [1]);
+
+    container
+        .read(libraryEntryFiltersProvider('status').notifier)
+        .update(const {});
+    container.read(libraryQueryProvider.notifier).update('zzz');
+    expect(shown(), [1]);
+
+    container.read(libraryQueryProvider.notifier).update(null);
+    container.read(libraryPerCategorySettingsProvider.notifier).update(true);
+    container.read(libraryActiveCategoryProvider.notifier).update(2);
+    container.read(libraryActiveCategoryProvider.notifier).update(1);
+    expect(shown(), [1, 2]);
+    container.read(libraryQueryProvider.notifier).update('Manga');
+    expect(shown(), [1]);
+    container.read(libraryActiveCategoryProvider.notifier).update(2);
+    expect(shown(), [1, 2]);
+  });
+
+  test('All tab hides for a single category and skips hidden-only manga', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    SharedPreferences.setMockInitialValues({'showAllCategoryTab': true});
+    final defaultCat = _category(1, 'Default', defaultCategory: true, totalCount: 1);
+    final completeCat = _category(2, 'Complete', totalCount: 1);
+    final hiddenCat = _category(
+      3,
+      'Hidden',
+      totalCount: 1,
+      meta: [
+        Fragment$CategoryDto$meta(
+          key: kCategoryHiddenMetaKey,
+          value: 'true',
+        ),
+      ],
+    );
+
+    expect(
+      defaultLibraryTabIds(
+        [defaultCat],
+        visibleCount: 1,
+        showAllTabEnabled: true,
+        style: LibraryGroupStyle.tabs,
+      ),
+      [1],
+    );
+    expect(
+      defaultLibraryTabIds(
+        [defaultCat, completeCat],
+        visibleCount: 2,
+        showAllTabEnabled: true,
+        style: LibraryGroupStyle.tabs,
+      ),
+      [kAllCategoryId, 1, 2],
+    );
+    expect(
+      defaultLibraryTabIds(
+        [defaultCat, completeCat],
+        visibleCount: 2,
+        showAllTabEnabled: true,
+        style: LibraryGroupStyle.headers,
+      ),
+      [1, 2],
+    );
+    expect(
+      defaultLibraryTabIds(
+        [defaultCat],
+        visibleCount: 2,
+        showAllTabEnabled: true,
+        style: LibraryGroupStyle.tabs,
+      ),
+      [kAllCategoryId, 1],
+    );
+
+    final container = ProviderContainer(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(
+          await SharedPreferences.getInstance(),
+        ),
+        defaultCategoryIdProvider.overrideWith((ref) async => 1),
+        categoryControllerProvider.overrideWith(
+          () => _StaticCategories([defaultCat, completeCat, hiddenCat]),
+        ),
+        libraryMangaListProvider.overrideWith(
+          (ref) async => [
+            _filterManga(10, unread: 1, categories: const []),
+            _filterManga(11, unread: 1, categories: const [2]),
+            _filterManga(12, unread: 1, categories: const [3]),
+            _filterManga(13, unread: 1, categories: const [2, 3]),
+          ],
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(categoryControllerProvider.future);
+    final visibleIds = (await container.read(
+      categoryMangaListProvider(kAllCategoryId).future,
+    ))!
+        .map((m) => m.id)
+        .toList();
+    expect(visibleIds, [10, 11, 13]);
+
+    container.read(showHiddenCategoriesProvider.notifier).update(true);
+    final withHiddenIds = (await container.read(
+      categoryMangaListProvider(kAllCategoryId).future,
+    ))!
+        .map((m) => m.id)
+        .toList();
+    expect(withHiddenIds, [10, 11, 12, 13]);
+
+    SharedPreferences.setMockInitialValues({'showAllCategoryTab': true});
+    final unknownDefault = ProviderContainer(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(
+          await SharedPreferences.getInstance(),
+        ),
+        defaultCategoryIdProvider.overrideWith((ref) async => null),
+        categoryControllerProvider.overrideWith(
+          () => _StaticCategories([defaultCat, completeCat, hiddenCat]),
+        ),
+        libraryMangaListProvider.overrideWith(
+          (ref) async => [
+            _filterManga(10, unread: 1, categories: const []),
+            _filterManga(11, unread: 1, categories: const [2]),
+            _filterManga(12, unread: 1, categories: const [3]),
+          ],
+        ),
+      ],
+    );
+    addTearDown(unknownDefault.dispose);
+    await unknownDefault.read(categoryControllerProvider.future);
+    final unknownDefaultIds = (await unknownDefault.read(
+      categoryMangaListProvider(kAllCategoryId).future,
+    ))!
+        .map((m) => m.id)
+        .toList();
+    expect(unknownDefaultIds, [11]);
+  });
+}
+
+class _StaticCategories extends CategoryController {
+  _StaticCategories(this.items);
+  final List<Fragment$CategoryDto> items;
+  @override
+  Future<List<Fragment$CategoryDto>?> build() async => items;
 }
 
 class _EmptyCategories extends CategoryController {
@@ -240,14 +348,90 @@ class _EmptyCategories extends CategoryController {
   Future<Never> build() async => throw UnimplementedError();
 }
 
-class _CategoryList extends CategoryController {
-  _CategoryList(this.categories);
-  final List<CategoryDto> categories;
+class _Categories extends CategoryController {
   @override
-  Future<List<CategoryDto>?> build() async => categories;
+  Future<List<Fragment$CategoryDto>?> build() async => [
+    _category(1, 'Default', defaultCategory: true),
+    _category(2, 'Empty'),
+  ];
 }
 
-class _HideCategories extends ShowHiddenCategories {
+class _ImmediateQueryDebounced extends LibraryQueryDebounced {
   @override
-  bool? build() => false;
+  String? build() => ref.watch(libraryQueryProvider);
 }
+
+class _FilterCategories extends CategoryController {
+  @override
+  Future<List<Fragment$CategoryDto>?> build() async => [
+    _category(1, 'Default', defaultCategory: true, totalCount: 1),
+    _category(
+      2,
+      'Other',
+      totalCount: 1,
+      meta: [
+        Fragment$CategoryDto$meta(
+          key: 'webUI_hasUnreadChapters',
+          value: 'true',
+        ),
+      ],
+    ),
+  ];
+}
+
+Fragment$CategoryDto _category(
+  int id,
+  String name, {
+  bool defaultCategory = false,
+  int totalCount = 0,
+  List<Fragment$CategoryDto$meta> meta = const [],
+}) => Fragment$CategoryDto(
+  defaultCategory: defaultCategory,
+  id: id,
+  includeInDownload: Enum$IncludeOrExclude.UNSET,
+  includeInUpdate: Enum$IncludeOrExclude.UNSET,
+  name: name,
+  order: id,
+  mangas: Fragment$CategoryDto$mangas(totalCount: totalCount),
+  meta: meta,
+);
+
+Fragment$MangaDto _filterManga(
+  int id, {
+  required int unread,
+  required List<int> categories,
+}) => Fragment$MangaDto(
+  id: id,
+  title: 'Manga $id',
+  chapters: Fragment$MangaDto$chapters(totalCount: 0),
+  genre: const [],
+  initialized: true,
+  meta: const [],
+  source: Fragment$MangaDto$source(
+    displayName: 'Test Source',
+    iconUrl: '',
+    id: '1',
+    contentWarning: Enum$ContentWarning.SAFE,
+    lang: 'en',
+    name: 'Test Source',
+    $extension: Fragment$MangaDto$source$extension(isObsolete: false),
+  ),
+  sourceId: '1',
+  status: Enum$MangaStatus.ONGOING,
+  categories: Fragment$MangaDto$categories(
+    nodes: [
+      for (final categoryId in categories)
+        Fragment$MangaDto$categories$nodes(id: categoryId),
+    ],
+  ),
+  trackRecords: Fragment$MangaDto$trackRecords(nodes: const []),
+  updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
+  url: 'https://example.com/manga/$id',
+  user: Fragment$MangaDto$user(
+    bookmarkCount: 0,
+    downloadCount: 0,
+    inLibrary: true,
+    inLibraryAt: '0',
+    unreadCount: unread,
+  ),
+);

@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 class LShapedLayout extends StatelessWidget {
   const LShapedLayout({
@@ -25,8 +25,7 @@ class LShapedLayout extends StatelessWidget {
   final Color? leftColor;
   final Color? rightColor;
 
-  // Vertical-axis zones (top/bottom rows); fall back to the horizontal
-  // assignments so callers without axis-wise invert keep the old behavior.
+  // Top/bottom callbacks fall back to horizontal assignments when axis-wise inversion is absent.
   final VoidCallback? onTopTap;
   final VoidCallback? onBottomTap;
   final Color? topColor;

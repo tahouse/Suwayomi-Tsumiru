@@ -4,16 +4,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../constants/app_sizes.dart';
 import '../../../../routes/router_config.dart';
 import '../../../../utils/extensions/custom_extensions.dart';
 import '../../../../utils/theme/brand.dart';
+import '../../../../widgets/desktop/desktop_top_bar.dart';
 import '../../../../widgets/emoticons.dart';
 import '../../../../widgets/manga_cover/list/manga_cover_list_tile.dart';
-import '../../../migration/domain/migration_models.dart';
+import '../../../../widgets/shell/detail_navigation_shell_screen.dart';
+import '../../../migration/presentation/screens/migration_window.dart';
 import '../../data/updates/updates_repository.dart';
 
 class LibraryUpdateErrorsScreen extends ConsumerWidget {
@@ -23,14 +26,19 @@ class LibraryUpdateErrorsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final failed = ref.watch(failedUpdatesProvider);
     final count = failed.value?.length;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          count == null
-              ? context.l10n.libraryUpdateErrors
-              : context.l10n.libraryUpdateErrorsCount(count),
-        ),
-      ),
+    final topBar = showsMergedTopBar(context);
+    final title = Text(
+      count == null
+          ? context.l10n.libraryUpdateErrors
+          : context.l10n.libraryUpdateErrorsCount(count),
+    );
+    final scaffold = Scaffold(
+      appBar: topBar
+          ? null
+          : AppBar(
+              leading: detailNavigationBackButton(context),
+              title: title,
+            ),
       body: failed.showUiWhenData(
         context,
         (mangas) => RefreshIndicator(
@@ -44,7 +52,6 @@ class LibraryUpdateErrorsScreen extends ConsumerWidget {
                     ListView(),
                     Emoticons(
                       title: context.l10n.libraryUpdateErrorsEmpty,
-                      subTitle: context.l10n.libraryUpdateErrorsEmptyDetail,
                     ),
                   ],
                 )
@@ -57,9 +64,10 @@ class LibraryUpdateErrorsScreen extends ConsumerWidget {
                       onPressed: () =>
                           MangaRoute(mangaId: manga.id).push(context),
                       trailing: _MigrateButton(
-                        onPressed: () => MigrationBulkConfigRoute(
-                          $extra: MigrationBulkConfigData(mangaIds: [manga.id]),
-                        ).push(context),
+                        onPressed: () => startMigration(
+                          context,
+                          mangaIds: [manga.id],
+                        ),
                       ),
                     );
                   },
@@ -71,11 +79,15 @@ class LibraryUpdateErrorsScreen extends ConsumerWidget {
         },
       ),
     );
+    return titleTopBarSlot(
+      topBar: topBar,
+      leading: detailNavigationBackButton(context),
+      title: title,
+      child: scaffold,
+    );
   }
 }
 
-/// A pill button that sends a series into the migration flow — a failed update
-/// often means the source is gone, and swapping it is the fix.
 class _MigrateButton extends StatelessWidget {
   const _MigrateButton({required this.onPressed});
   final VoidCallback onPressed;
@@ -99,7 +111,7 @@ class _MigrateButton extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.swap_horiz_rounded, size: 17, color: accent),
+                Icon(FluentIcons.arrow_swap_24_regular, size: 17, color: accent),
                 const SizedBox(width: 6),
                 Text(
                   context.l10n.migrate,

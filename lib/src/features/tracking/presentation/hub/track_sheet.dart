@@ -5,21 +5,23 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import 'package:collection/collection.dart';
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../routes/router_config.dart';
 import '../../../../utils/extensions/custom_extensions.dart';
 import '../../../../utils/misc/app_utils.dart';
 import '../../../../utils/misc/toast/toast.dart';
 import '../../../../utils/motion/reduce_motion.dart';
+import '../../../../widgets/custom_circular_progress_indicator.dart';
+import '../../../../widgets/server_image.dart';
 import '../../controller/manga_track_records_controller.dart';
 import '../../data/graphql/__generated__/query.graphql.dart';
 import '../../data/tracker_repository.dart';
 import 'widgets/track_editor.dart';
 import 'widgets/tracker_search.dart';
 
-/// Opens the tracking hub sheet for [mangaId].
 Future<void> showTrackSheet(
   BuildContext context,
   int mangaId, {
@@ -29,9 +31,10 @@ Future<void> showTrackSheet(
     context: context,
     useSafeArea: true,
     isScrollControlled: true,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-    ),
+    shape: Theme.of(context).bottomSheetTheme.shape ??
+        const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        ),
     builder: (ctx) => TrackSheetContent(
       mangaId: mangaId,
       mangaTitle: mangaTitle,
@@ -40,11 +43,6 @@ Future<void> showTrackSheet(
   );
 }
 
-/// The body of the tracking hub sheet.
-///
-/// Watches [trackersProvider] and [mangaTrackRecordsProvider] and renders a card
-/// for every logged-in tracker. Trackers that are not logged in are skipped;
-/// an empty-state is shown when none are logged in.
 class TrackSheetContent extends ConsumerWidget {
   const TrackSheetContent({
     super.key,
@@ -61,7 +59,6 @@ class TrackSheetContent extends ConsumerWidget {
     final recordsAsync =
         ref.watch(mangaTrackRecordsProvider(mangaId: mangaId));
 
-    // Surface errors from either provider.
     if (trackersAsync.hasError || recordsAsync.hasError) {
       return _ErrorState(
         message: (trackersAsync.error ?? recordsAsync.error).toString(),
@@ -72,12 +69,11 @@ class TrackSheetContent extends ConsumerWidget {
       );
     }
 
-    // Spinner only on the initial load (no data yet). A reload/retry keeps the
-    // current content visible instead of flashing a spinner over it.
+    // Keep existing content visible during reloads; only initial loading needs a spinner.
     if (!trackersAsync.hasValue || !recordsAsync.hasValue) {
       return const SizedBox(
         height: 200,
-        child: Center(child: CircularProgressIndicator()),
+        child: Center(child: BusyCircularProgressIndicator()),
       );
     }
 
@@ -88,10 +84,7 @@ class TrackSheetContent extends ConsumerWidget {
       (t) => records.any((r) => r.trackerId == t.id),
     ).toList();
 
-    // viewInsets.bottom = keyboard. The Android nav bar reads 0 through
-    // MediaQuery padding in this app (so showModalBottomSheet's useSafeArea
-    // can't clear it), so pull the real inset from the FlutterView and pad by
-    // it, converting physical px -> logical px via devicePixelRatio.
+    // Android nav-bar padding is absent from MediaQuery here; convert FlutterView physical insets to logical px.
     final view = View.of(context);
     final navBarInset = view.viewPadding.bottom / view.devicePixelRatio;
     return SingleChildScrollView(
@@ -103,7 +96,6 @@ class TrackSheetContent extends ConsumerWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Drag handle.
           const SizedBox(height: 8),
           Center(
             child: Container(
@@ -117,9 +109,8 @@ class TrackSheetContent extends ConsumerWidget {
           ),
           const SizedBox(height: 4),
 
-          // Always-present "Manage trackers" action.
           ListTile(
-            leading: const Icon(Icons.manage_accounts_outlined),
+            leading: const Icon(FluentIcons.person_accounts_24_regular),
             title: Text(context.l10n.manageTrackers),
             onTap: () {
               Navigator.of(context).pop();
@@ -128,7 +119,6 @@ class TrackSheetContent extends ConsumerWidget {
           ),
           const Divider(height: 1),
 
-          // Empty state only when nothing useful to show.
           if (loggedIn.isEmpty && loggedOutBound.isEmpty)
             _EmptyLoginState()
           else ...[
@@ -143,7 +133,6 @@ class TrackSheetContent extends ConsumerWidget {
               );
             }),
 
-            // Logged-out trackers that still have a bound record for this manga.
             ...loggedOutBound.map((tracker) {
               final record =
                   records.firstWhereOrNull((r) => r.trackerId == tracker.id);
@@ -162,9 +151,6 @@ class TrackSheetContent extends ConsumerWidget {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Internal widgets
-// ---------------------------------------------------------------------------
 
 class _EmptyLoginState extends StatelessWidget {
   const _EmptyLoginState();
@@ -176,7 +162,7 @@ class _EmptyLoginState extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(Icons.sync_disabled_rounded, size: 48),
+          const Icon(FluentIcons.arrow_sync_dismiss_24_regular, size: 48),
           const SizedBox(height: 12),
           Text(
             context.l10n.noTrackersLoggedIn,
@@ -231,17 +217,15 @@ class _TrackerCard extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Tracker header row.
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 4, 4),
             child: Row(
               children: [
-                Image.network(
-                  tracker.icon,
-                  width: 24,
-                  height: 24,
-                  errorBuilder: (_, _, _) =>
-                      const Icon(Icons.sync_rounded, size: 24),
+                ServerImage(
+                  imageUrl: tracker.icon,
+                  size: const Size.square(24),
+                  progressIndicatorBuilder: (_, _, _) =>
+                      const Icon(FluentIcons.arrow_sync_24_regular, size: 24),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -252,7 +236,7 @@ class _TrackerCard extends ConsumerWidget {
                 ),
                 if (rec != null)
                   IconButton(
-                    icon: const Icon(Icons.refresh_rounded, size: 20),
+                    icon: const Icon(FluentIcons.arrow_clockwise_24_regular, size: 20),
                     tooltip: context.l10n.refresh,
                     onPressed: () => _refresh(context, ref),
                   ),
@@ -260,9 +244,7 @@ class _TrackerCard extends ConsumerWidget {
             ),
           ),
 
-          // Card body: add / edit / login-required.
           if (rec == null)
-            // No record — offer to bind.
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
               child: OutlinedButton(
@@ -285,7 +267,6 @@ class _TrackerCard extends ConsumerWidget {
               ),
             )
           else
-            // Bound record — show editor.
             Padding(
               padding: const EdgeInsets.fromLTRB(0, 0, 0, 4),
               child: TrackEditor(
@@ -316,17 +297,15 @@ class _LoggedOutBoundCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Tracker header row.
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 4, 4),
             child: Row(
               children: [
-                Image.network(
-                  tracker.icon,
-                  width: 24,
-                  height: 24,
-                  errorBuilder: (_, _, _) =>
-                      const Icon(Icons.sync_rounded, size: 24),
+                ServerImage(
+                  imageUrl: tracker.icon,
+                  size: const Size.square(24),
+                  progressIndicatorBuilder: (_, _, _) =>
+                      const Icon(FluentIcons.arrow_sync_24_regular, size: 24),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -339,7 +318,6 @@ class _LoggedOutBoundCard extends StatelessWidget {
             ),
           ),
 
-          // Read-only bound title + login prompt.
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
             child: Column(

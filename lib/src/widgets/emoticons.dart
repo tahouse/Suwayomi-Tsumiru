@@ -4,11 +4,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../constants/app_sizes.dart';
 import '../utils/extensions/custom_extensions.dart';
+import 'web_selection_area.dart';
 
 const errorFaces = [
   '(･o･;)',
@@ -35,7 +36,7 @@ class Emoticons extends HookWidget {
   @override
   Widget build(BuildContext context) {
     final errorFace = useMemoized(() => errorFaces.getRandom!);
-    return Padding(
+    final content = Padding(
       padding: KEdgeInsets.a8.size,
       child: Center(
         child: Column(
@@ -72,6 +73,11 @@ class Emoticons extends HookWidget {
             ?button,
           ],
         ),
+      ),
+    );
+    return WebSelectionArea(
+      child: Center(
+        child: SingleChildScrollView(child: content),
       ),
     );
   }

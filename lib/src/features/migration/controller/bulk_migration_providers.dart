@@ -12,13 +12,15 @@ import '../../../constants/db_keys.dart';
 import '../../../constants/enum.dart';
 import '../../../global_providers/global_providers.dart';
 import '../../../utils/mixin/shared_preferences_client_mixin.dart';
+import '../../../utils/mixin/state_provider_mixin.dart';
 import '../../auth/data/auth_credentials_store.dart';
 import '../../auth/data/auth_state.dart';
-import '../../browse_center/presentation/source/controller/source_controller.dart';
+import '../../browse_center/domain/source/source_model.dart';
 import '../../library/presentation/library/controller/library_manga_list.dart';
 import '../../manga_book/data/downloads/downloads_repository.dart';
 import '../../manga_book/data/manga_book/manga_book_repository.dart';
 import '../../manga_book/domain/chapter/chapter_model.dart';
+import '../../manga_book/presentation/downloads/controller/downloads_controller.dart';
 import '../../offline/data/background/background_download_controller_shim.dart';
 import '../../offline/data/background/catchup_work_spec.dart';
 import '../../offline/data/offline_background_downloads.dart';
@@ -29,6 +31,7 @@ import '../../offline/data/offline_repository.dart';
 import '../../offline/data/offline_runtime_storage.dart';
 import '../../offline/data/offline_server_identity_repository.dart';
 import '../../settings/presentation/downloads/data/delete_chapters_settings_repository.dart';
+import '../../settings/presentation/general/timeout_settings/timeout_settings_section.dart';
 import '../data/bulk_migration_runner.dart';
 import '../data/migration_journal.dart';
 import '../data/migration_repository.dart';
@@ -77,7 +80,6 @@ MigrationJournal _accountJournal(ProviderContainer container) {
   );
 }
 
-/// The library grouped by source, obsolete-first — the source-picker's model.
 @riverpod
 Future<List<LibrarySourceGroup>> librarySourceGroups(Ref ref) async {
   final mangas = await ref.watch(libraryMangaListProvider.future) ?? const [];
@@ -86,14 +88,19 @@ Future<List<LibrarySourceGroup>> librarySourceGroups(Ref ref) async {
       (
         sourceId: m.sourceId,
         displayName: m.source?.displayName ?? m.sourceId,
-        // null source = extension uninstalled/gone; else use its obsolete flag.
         isObsolete: m.source == null || m.source!.$extension.isObsolete,
       ),
   ]);
 }
 
-/// Ordered target-source priority (ids, most preferred first); persisted so it
-/// sticks between batches.
+@riverpod
+class MigrationSourcePickerQuery extends _$MigrationSourcePickerQuery
+    with StateProviderMixin<String> {
+  @override
+  String build() => '';
+}
+
+/// Persists target-source IDs in descending preference order.
 @riverpod
 class MigrationTargetSourcesPref extends _$MigrationTargetSourcesPref
     with SharedPreferenceClientMixin<List<String>> {
@@ -101,8 +108,7 @@ class MigrationTargetSourcesPref extends _$MigrationTargetSourcesPref
   List<String>? build() => initialize(DBKeys.migrationTargetSources);
 }
 
-/// Flushes a source's unsynced offline reads (progress only, no tracker nudge)
-/// then reports whether it's clean; migration blocks removal when this is false.
+/// Flushes offline progress without tracker updates; false blocks source removal.
 Future<bool> bulkMigrationDirtyGate(
   ProviderContainer container,
   int mangaId,
@@ -129,8 +135,7 @@ Future<bool> bulkMigrationDirtyGate(
   });
 }
 
-/// Blocks while a 401 wave has flagged reauth, waking when it clears or the
-/// batch is cancelled. Re-checks on a 1s heartbeat in case the listener misses.
+/// Waits for reauth or cancellation, rechecking every second if the listener misses a change.
 Future<void> waitAuthReady(
   ProviderContainer container,
   CancelToken token,
@@ -152,11 +157,10 @@ Future<void> waitAuthReady(
   }
 }
 
-/// Drains any crash-recovery journal from a batch killed mid-run, called once
-/// at launch so it actually self-heals instead of only running in tests.
-/// Best-effort — a failure must never block startup.
+/// Recovers an interrupted batch at launch; failures must not block startup.
 Future<void> recoverBulkMigrationsAtLaunch(ProviderContainer container) {
   final current = _captureSession(container);
+  final hooks = _downloadCarryHooks(container, current);
   return container.read(offlineRuntimeStorageProvider.notifier).track(() async {
     if (!current()) return;
     try {
@@ -166,15 +170,21 @@ Future<void> recoverBulkMigrationsAtLaunch(ProviderContainer container) {
         repo: repo,
         journal: journal,
         isSessionCurrent: current,
+        dirtyGate: (id, token) => current()
+            ? bulkMigrationDirtyGate(container, id, token)
+            : Future.value(false),
+        migrateLocalState: hooks.migrateLocalState,
+        deleteSourceDownloads: hooks.deleteSourceDownloads,
+        onSourceRemoved: (id) async {
+          if (current()) container.invalidate(downloadStatusProvider);
+        },
       );
     } catch (_) {}
   });
 }
 
-/// Carries device-local offline state (keep-rule + downloaded files) onto the
-/// migration target, reusing the app's real offline machinery. No-op when
-/// offline is inactive. Best-effort — the runner swallows failures.
-Future<void> migrateOfflineLocalState(
+/// Carries offline downloads and keep-rules; returns false if any of it did not carry over.
+Future<bool> migrateOfflineLocalState(
   ProviderContainer container,
   int fromMangaId,
   int toMangaId,
@@ -182,7 +192,7 @@ Future<void> migrateOfflineLocalState(
 ) {
   final current = _captureSession(container);
   return container.read(offlineRuntimeStorageProvider.notifier).track(() async {
-    if (!current()) return;
+    if (!current()) return false;
     _accountJournal(container);
     final mangaRepo = container.read(mangaBookRepositoryProvider);
     final downloads = container.read(downloadsRepositoryProvider);
@@ -254,71 +264,161 @@ Future<void> migrateOfflineLocalState(
         );
       }
     }
+    var downloadsOk = true;
     if (options.migrateDownloads) {
       try {
-        final source =
-            await mangaRepo.getStoredChapterList(fromMangaId) ?? const [];
-        if (!current()) return;
-        final target = await mangaRepo.getChapterList(toMangaId) ?? const [];
-        if (!current()) return;
-        final pairs = matchChaptersByNumber(
-          source: [
-            for (final c in source)
-              if (c.isDownloaded) _chapterState(c),
-          ],
-          target: [for (final c in target) _chapterState(c)],
-        );
-        if (pairs.isNotEmpty) {
-          await downloads.addChaptersBatchToDownloadQueue([
-            for (final p in pairs) p.toId,
-          ]);
+        final source = await mangaRepo.getStoredChapterList(fromMangaId);
+        if (!current()) return false;
+        final target = await mangaRepo.getChapterList(toMangaId);
+        if (!current()) return false;
+        if (source == null || target == null) {
+          downloadsOk = false;
+        } else {
+          final pairs = matchChaptersByNumber(
+            source: [
+              for (final c in source)
+                if (c.user.isDownloaded) migrationChapterState(c),
+            ],
+            target: [for (final c in target) migrationChapterState(c)],
+          );
+          if (pairs.isNotEmpty) {
+            await downloads.addChaptersBatchToDownloadQueue([
+              for (final p in pairs) p.toId,
+            ]);
+          }
         }
-      } catch (_) {}
+      } catch (_) {
+        downloadsOk = false;
+      }
     }
-    if (!current()) return;
-    await service?.migrate(
-      fromMangaId: fromMangaId,
-      toMangaId: toMangaId,
-      options: options,
-    );
+    if (!current()) return false;
+    if (options.migrateDownloads &&
+        container.read(offlineActiveProvider) &&
+        service == null) {
+      return false;
+    }
+    try {
+      final result = await service?.migrate(
+        fromMangaId: fromMangaId,
+        toMangaId: toMangaId,
+        options: options,
+      );
+      if (result != null && result.warnings.isNotEmpty) return false;
+    } catch (_) {
+      return false;
+    }
+    return downloadsOk;
   });
 }
 
-ChapterState _chapterState(ChapterDto c) => ChapterState(
+({
+  Future<void> Function(int, int, MigrationOption) migrateLocalState,
+  Future<void> Function(int, MigrationOption) deleteSourceDownloads,
+})
+_downloadCarryHooks(ProviderContainer container, bool Function() current) {
+  final downloadsCarried = <int>{};
+  Future<void> carryLocalState(
+    int fromId,
+    int toId,
+    MigrationOption opts,
+  ) async {
+    if (!current()) return;
+    downloadsCarried.remove(fromId);
+    bool ok;
+    try {
+      ok = await migrateOfflineLocalState(container, fromId, toId, opts);
+    } catch (_) {
+      ok = false;
+    }
+    if (ok) {
+      downloadsCarried.add(fromId);
+    }
+  }
+
+  Future<void> dropSourceDownloads(int id, MigrationOption opts) async {
+    if (!current()) return;
+    if (opts.migrateDownloads && !downloadsCarried.contains(id)) return;
+    await deleteSourceDownloads(container, id);
+  }
+
+  return (
+    migrateLocalState: carryLocalState,
+    deleteSourceDownloads: dropSourceDownloads,
+  );
+}
+
+Future<void> deleteSourceDownloads(
+  ProviderContainer container,
+  int fromMangaId,
+) {
+  final current = _captureSession(container);
+  return container.read(offlineRuntimeStorageProvider.notifier).track(() async {
+    if (!current()) return;
+    final mangaRepo = container.read(mangaBookRepositoryProvider);
+    final stored =
+        await mangaRepo.getStoredChapterList(fromMangaId) ?? const [];
+    if (!current()) return;
+    final ids = [
+      for (final c in stored)
+        if (c.user.isDownloaded) c.id,
+    ];
+    if (ids.isNotEmpty) {
+      await mangaRepo.deleteChapters(ids);
+      if (!current()) return;
+      await cascadeServerDeleteToDevice(container.read, ids);
+      if (!current()) return;
+    }
+    if (container.read(offlineActiveProvider)) {
+      final db = container.read(offlineDatabaseProvider);
+      await OfflineMigrationService.clearSourceRetention(db, fromMangaId);
+    }
+  });
+}
+
+ChapterState migrationChapterState(ChapterDto c) => ChapterState(
   id: c.id,
   chapterNumber: c.chapterNumber,
   name: c.name,
-  isRead: c.isRead,
-  isBookmarked: c.isBookmarked,
-  lastPageRead: c.lastPageRead,
+  isRead: c.user.isRead,
+  isBookmarked: c.user.isBookmarked,
+  lastPageRead: c.user.lastPageRead,
 );
 
-/// Assembles a [BulkMigrationRunner] from the app's real dependencies. Holds a
-/// container (not a Ref) so it survives navigation; the screen owns its lifetime.
+/// Holds a container across navigation; the screen owns the runner lifetime.
 BulkMigrationRunner buildBulkMigrationRunner({
   required ProviderContainer container,
   required List<BulkMigrationEntry> entries,
   required List<String> targetSourceIds,
   required MigrationOption options,
+  List<SourceDto> sources = const [],
   String? extraSearchQuery,
+  bool deepSearch = false,
   Future<void> Function(int fromMangaId)? onSourceRemoved,
 }) {
   final current = _captureSession(container);
+  final hooks = _downloadCarryHooks(container, current);
   final journal = _accountJournal(container);
   final repo = container.read(migrationRepositoryProvider);
+  final mangaRepo = container.read(mangaBookRepositoryProvider);
+  final searchTimeout = Duration(
+    milliseconds:
+        container.read(serverRequestTimeoutProvider) ??
+        DBKeys.serverRequestTimeout.initial as int,
+  );
   final rateLimiter = RateLimiter(
     minInterval: const Duration(milliseconds: 250),
   );
-  final allSources =
-      container.read(searchableSourcesProvider).value ?? const [];
-  final sourceNames = {for (final s in allSources) s.id: s.displayName};
+  final sourceNames = {for (final s in sources) s.id: s.displayName};
   final matcher = buildSmartMatcher(
     targetSourceIds: targetSourceIds,
     rateLimiter: rateLimiter,
     sourceNames: sourceNames,
     engine: SmartSearchEngine(extraSearchParams: extraSearchQuery),
+    deepSearch: deepSearch,
     search: (sourceId, query) async {
-      final results = await repo.searchMangaInSource(sourceId, query);
+      final results = await repo
+          .searchMangaInSource(sourceId, query)
+          .timeout(searchTimeout, onTimeout: () => []);
       return [
         for (final m in results ?? const [])
           (id: m.id, title: m.title, thumbnailUrl: m.thumbnailUrl),
@@ -333,6 +433,16 @@ BulkMigrationRunner buildBulkMigrationRunner({
     entries: entries,
     matcher: matcher,
     rateLimiter: rateLimiter,
+    loadTargetChapters: (id) async {
+      final chapters = await mangaRepo.getChapterList(id);
+      if (chapters == null) return null;
+      return [for (final c in chapters) migrationChapterState(c)];
+    },
+    loadSourceChapters: (id) async {
+      final chapters = await mangaRepo.getStoredChapterList(id);
+      if (chapters == null) return null;
+      return [for (final c in chapters) migrationChapterState(c)];
+    },
     dirtyGate: (id, token) => current()
         ? bulkMigrationDirtyGate(container, id, token)
         : Future.value(false),
@@ -340,10 +450,11 @@ BulkMigrationRunner buildBulkMigrationRunner({
     waitAuthReady: (token) =>
         current() ? waitAuthReady(container, token) : Future.value(),
     onSourceRemoved: (id) async {
-      if (current()) await onSourceRemoved?.call(id);
+      if (!current()) return;
+      container.invalidate(downloadStatusProvider);
+      await onSourceRemoved?.call(id);
     },
-    migrateLocalState: (fromId, toId, opts) => current()
-        ? migrateOfflineLocalState(container, fromId, toId, opts)
-        : Future.value(),
+    deleteSourceDownloads: hooks.deleteSourceDownloads,
+    migrateLocalState: hooks.migrateLocalState,
   );
 }

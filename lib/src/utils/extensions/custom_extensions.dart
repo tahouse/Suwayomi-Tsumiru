@@ -7,12 +7,12 @@
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import "package:gql/language.dart" show printNode;
 import 'package:graphql/client.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../abstracts/locale_enum.dart';
 import '../../l10n/generated/app_localizations.dart';
@@ -26,6 +26,7 @@ import '../misc/app_utils.dart';
 import '../misc/toast/toast.dart';
 import '../motion/reduce_motion.dart';
 import '../network/graphql_errors.dart';
+import '../platform/web_auth_mode.dart';
 
 part 'custom_extensions/async_value_extensions.dart';
 part 'custom_extensions/bool_extensions.dart';

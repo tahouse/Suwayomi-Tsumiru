@@ -4,19 +4,36 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../constants/app_sizes.dart';
+import '../../../routes/router_config.dart';
 import '../../../utils/extensions/custom_extensions.dart';
 import '../../../utils/motion/reduce_motion.dart';
+import '../../../widgets/custom_circular_progress_indicator.dart';
+import '../../../widgets/desktop/desktop_page_frame.dart';
+import '../../../widgets/desktop/desktop_top_bar.dart';
 import '../../../widgets/emoticons.dart';
 import '../../../widgets/search_field.dart';
+import '../../../widgets/server_image.dart';
+import '../../../widgets/shell/detail_navigation_shell_screen.dart';
+import '../../library/presentation/library/widgets/desktop_library_panels.dart';
+import '../../library/presentation/library/widgets/desktop_library_toolbar.dart';
+import '../../quick_open/presentation/unified_search/desktop_search_field.dart';
+import '../../quick_open/presentation/unified_search/phone_search_view.dart';
+import '../../quick_open/presentation/unified_search/unified_search_results.dart';
+import '../../settings/presentation/library/widgets/persistent_search_bar/persistent_search_bar.dart';
+import '../domain/history_item.dart';
 import 'history_controller.dart';
 import 'widgets/history_filter.dart';
+import 'widgets/history_filter_panel.dart';
 import 'widgets/history_group_widget.dart';
+import 'widgets/history_item_tile.dart';
 
-class HistoryScreen extends ConsumerWidget {
+class HistoryScreen extends HookConsumerWidget {
   const HistoryScreen({super.key});
 
   @override
@@ -26,61 +43,144 @@ class HistoryScreen extends ConsumerWidget {
     final historyState = ref.watch(readingHistoryProvider);
     final searchQuery = ref.watch(historySearchQueryProvider);
     final hasActiveFilters = ref.watch(historyHasActiveFiltersProvider);
-
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(l10n.history),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.filter_list_rounded),
-            tooltip: l10n.filter,
-            // Tinted while filtered, so a short list reads as "filtered" rather
-            // than "nothing read". Komikku uses amber; ours comes from the theme.
-            color: hasActiveFilters ? context.theme.colorScheme.primary : null,
-            onPressed: () => showModalBottomSheet(
+    final desktop = context.usesDesktopShell;
+    final phone = context.windowSizeClass == WindowSizeClass.compact;
+    final persistentBox =
+        phone && ref.watch(libraryPersistentSearchBarProvider).ifNull();
+    final historyTop = [
+      for (final group in historyGroups) ...group.items,
+    ].take(3).toList();
+    final topBar = showsMergedTopBar(context);
+    final search = DesktopSearchField(
+      query: searchQuery,
+      onChanged: (value) =>
+          ref.read(historySearchQueryProvider.notifier).updateQuery(value),
+      onNavigate: () =>
+          ref.read(historySearchQueryProvider.notifier).clearQuery(),
+      // Build synchronously so selectable rows receive the first keyboard indices in visual order.
+      leadingBuilder: (selectable) => [
+        if (historyTop.isNotEmpty) SearchSectionHeader(l10n.history),
+        for (final item in historyTop)
+          selectable(
+            action: () {
+              MangaRoute(mangaId: item.manga.id).push(context);
+              ref.read(historySearchQueryProvider.notifier).clearQuery();
+            },
+            tile: (onTap) => HistoryDropdownRow(item: item, onTap: onTap),
+          ),
+      ],
+      hasLeadingResults: historyTop.isNotEmpty,
+      onSubmitLeading: historyTop.isEmpty
+          ? null
+          : () {
+              MangaRoute(mangaId: historyTop.first.manga.id).push(context);
+              return true;
+            },
+    );
+    final filterButtonKey = useMemoized(GlobalKey.new);
+    final filterFocus = useMemoized(FocusNode.new);
+    useEffect(() => filterFocus.dispose, [filterFocus]);
+    final scheme = context.theme.colorScheme;
+    final actions = <Widget>[
+      if (phone && !persistentBox) ...[
+        const PhoneSearchClearFilter(origin: PhoneSearchOrigin.history),
+        const PhoneSearchEntry(origin: PhoneSearchOrigin.history),
+      ],
+      if (desktop)
+        DesktopToolbarBox(
+          key: filterButtonKey,
+          borderColor: hasActiveFilters ? scheme.primary : null,
+          child: InkWell(
+            focusNode: filterFocus,
+            onTap: () => showAnchoredPanel(
               context: context,
-              isScrollControlled: true,
-              shape: RoundedRectangleBorder(
-                borderRadius: KBorderRadius.rT16.radius,
+              buttonKey: filterButtonKey,
+              focusNode: filterFocus,
+              panelWidth: 400,
+              child: const HistoryFilterPanel(),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.only(left: 12, right: 6),
+              child: Row(
+                spacing: 8,
+                children: [
+                  const Icon(FluentIcons.filter_24_regular, size: 20),
+                  Text(l10n.filter),
+                  const Icon(FluentIcons.caret_down_24_filled, size: 20),
+                ],
               ),
-              clipBehavior: Clip.hardEdge,
-              builder: (_) => const HistoryFilterSheet(),
-              sheetAnimationStyle: context.motionStyle,
             ),
           ),
-          IconButton(
-            onPressed: () =>
-                ref.read(readingHistoryProvider.notifier).refresh(),
-            icon: const Icon(Icons.refresh),
+        )
+      else
+        IconButton(
+          icon: const Icon(FluentIcons.filter_24_regular),
+          tooltip: l10n.filter,
+          color: hasActiveFilters ? scheme.primary : null,
+          onPressed: () => showModalBottomSheet(
+            context: context,
+            isScrollControlled: true,
+            shape: context.theme.bottomSheetTheme.shape ??
+                RoundedRectangleBorder(
+                  borderRadius: KBorderRadius.rT16.radius,
+                ),
+            clipBehavior: Clip.hardEdge,
+            builder: (_) => const HistoryFilterSheet(),
+            sheetAnimationStyle: context.motionStyle,
           ),
-        ],
+        ),
+      IconButton(
+        onPressed: () => ref.read(readingHistoryProvider.notifier).refresh(),
+        icon: const Icon(FluentIcons.arrow_clockwise_24_regular),
       ),
+    ];
+    final backButton = detailNavigationBackButton(context);
+    final scaffold = Scaffold(
+      appBar: topBar
+          ? null
+          : AppBar(
+              leading: backButton,
+              title: desktop
+                  ? Align(
+                      alignment: Alignment.centerLeft,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 720),
+                        child: search,
+                      ),
+                    )
+                  : Text(l10n.history),
+              bottom: persistentBox
+                  ? const PhoneSearchBoxBottom(
+                      origin: PhoneSearchOrigin.history,
+                    )
+                  : null,
+              actions: actions,
+            ),
       body: Column(
         children: [
-          // Search bar
-          Padding(
-            padding: const EdgeInsets.all(8),
-            child: SizedBox(
-              width: context.isLargeTablet
-                  ? context.widthScale(scale: .5)
-                  : null,
-              child: Padding(
-                padding: KEdgeInsets.h16v4.size,
-                child: SearchField(
-                  initialText: searchQuery,
-                  onChanged: (query) => ref
-                      .read(historySearchQueryProvider.notifier)
-                      .updateQuery(query ?? ''),
-                  onSubmitted: (query) => ref
-                      .read(historySearchQueryProvider.notifier)
-                      .updateQuery(query ?? ''),
-                  labelText: l10n.searchHistory,
-                  autofocus: false,
+          if (!desktop && !phone)
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: SizedBox(
+                width: context.windowSizeClass >= WindowSizeClass.expanded
+                    ? context.widthScale(scale: .5)
+                    : null,
+                child: Padding(
+                  padding: KEdgeInsets.h16v4.size,
+                  child: SearchField(
+                    initialText: searchQuery,
+                    onChanged: (query) => ref
+                        .read(historySearchQueryProvider.notifier)
+                        .updateQuery(query ?? ''),
+                    onSubmitted: (query) => ref
+                        .read(historySearchQueryProvider.notifier)
+                        .updateQuery(query ?? ''),
+                    labelText: l10n.searchHistory,
+                    autofocus: false,
+                  ),
                 ),
               ),
             ),
-          ),
-          // History content
           Expanded(
             child: historyState.when(
               data: (data) {
@@ -88,31 +188,64 @@ class HistoryScreen extends ConsumerWidget {
                   return const HistoryEmptyState();
                 }
 
-                // Filters can empty the list just as a search can; without this
-                // the builder below renders a blank page with no explanation.
                 if (historyGroups.isEmpty &&
                     (searchQuery.isNotBlank || hasActiveFilters)) {
                   return const HistoryNoSearchResults();
                 }
 
                 final notifier = ref.read(readingHistoryProvider.notifier);
-                return RefreshIndicator(
+                final rows = <(int, int)>[];
+                if (desktop) {
+                  for (var g = 0; g < historyGroups.length; g++) {
+                    final group = historyGroups[g];
+                    if (group.isEmpty) continue;
+                    rows.add((g, -1));
+                    for (var i = 0; i < group.items.length; i++) {
+                      rows.add((g, i));
+                    }
+                    rows.add((g, -2));
+                  }
+                }
+                final list = RefreshIndicator(
                   onRefresh: notifier.refresh,
-                  child: ListView.builder(
-                    padding: const EdgeInsets.all(8),
-                    itemCount: historyGroups.length,
-                    itemBuilder: (context, index) {
-                      final group = historyGroups[index];
-                      return HistoryGroupWidget(
-                        group: group,
-                      );
-                    },
-                  ),
+                  child: desktop
+                      ? CustomScrollView(
+                          slivers: [
+                            SliverPadding(
+                              padding: const EdgeInsets.all(8)
+                                  .onDesktopPageLine(context, top: true),
+                              sliver: SliverList.builder(
+                                itemCount: rows.length,
+                                itemBuilder: (context, index) {
+                                  final (g, i) = rows[index];
+                                  if (i == -2) {
+                                    return const SizedBox(height: 16);
+                                  }
+                                  if (i == -1) {
+                                    return HistoryGroupHeader(
+                                      group: historyGroups[g],
+                                      first: g == 0,
+                                    );
+                                  }
+                                  return HistoryItemTile(
+                                    item: historyGroups[g].items[i],
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
+                        )
+                      : ListView.builder(
+                          padding: const EdgeInsets.all(8),
+                          itemCount: historyGroups.length,
+                          itemBuilder: (context, index) => HistoryGroupWidget(
+                            group: historyGroups[index],
+                          ),
+                        ),
                 );
+                return desktop ? DesktopCentredColumn(child: list) : list;
               },
-              loading: () => const Center(
-                child: CircularProgressIndicator(),
-              ),
+              loading: () => const Center(child: BusyCircularProgressIndicator()),
               error: (error, stack) => HistoryErrorState(
                 error: error,
                 onRetry: () =>
@@ -122,6 +255,61 @@ class HistoryScreen extends ConsumerWidget {
           ),
         ],
       ),
+    );
+    return topBar
+        ? TopBarSlot(
+            content: desktopSearchSlotContent(
+              leading: backButton,
+              search: search,
+              actions: actions,
+              spacedActionCount: 1,
+            ),
+            minWidth: searchTopBarSlotMinWidth(
+              actions.length,
+              backButton != null ? 48.0 : 0.0,
+            ),
+            child: scaffold,
+          )
+        : scaffold;
+  }
+}
+
+/// The caller supplies the selectable wrapper to place history rows first in keyboard order.
+class HistoryDropdownRow extends StatelessWidget {
+  const HistoryDropdownRow({
+    super.key,
+    required this.item,
+    required this.onTap,
+  });
+
+  final HistoryItemDto item;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: ServerImage(
+          imageUrl: item.manga.displayCoverUrl,
+          fallbackImageUrl: item.manga.thumbnailUrl,
+          coverVersion: item.manga.coverVersion,
+          fallbackCoverVersion: item.manga.thumbnailUrlLastFetched,
+          size: const Size(40, 56),
+        ),
+      ),
+      title: Text(
+        item.manga.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      subtitle: Text(
+        item.name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: context.textTheme.bodySmall,
+      ),
+      onTap: onTap,
     );
   }
 }
@@ -138,21 +326,11 @@ class HistoryEmptyState extends StatelessWidget {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Emoticons(
-              iconData: Icons.history,
-            ),
+            const Emoticons(iconData: FluentIcons.history_24_regular),
             const SizedBox(height: 16),
             Text(
               l10n.noHistoryFound,
               style: context.theme.textTheme.headlineSmall,
-              textAlign: TextAlign.center,
-            ),
-            const SizedBox(height: 8),
-            Text(
-              l10n.startReadingToSeeHistory,
-              style: context.theme.textTheme.bodyMedium?.copyWith(
-                color: context.theme.colorScheme.onSurfaceVariant,
-              ),
               textAlign: TextAlign.center,
             ),
           ],
@@ -174,9 +352,7 @@ class HistoryNoSearchResults extends StatelessWidget {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Emoticons(
-              iconData: Icons.search_off,
-            ),
+            const Emoticons(iconData: FluentIcons.search_info_24_regular),
             const SizedBox(height: 16),
             Text(
               l10n.noSearchResults,
@@ -217,9 +393,7 @@ class HistoryErrorState extends StatelessWidget {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Emoticons(
-              iconData: Icons.error_outline,
-            ),
+            const Emoticons(iconData: FluentIcons.error_circle_24_regular),
             const SizedBox(height: 16),
             Text(
               l10n.errorOccurred,
@@ -235,10 +409,7 @@ class HistoryErrorState extends StatelessWidget {
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 16),
-            ElevatedButton(
-              onPressed: onRetry,
-              child: Text(l10n.retry),
-            ),
+            ElevatedButton(onPressed: onRetry, child: Text(l10n.retry)),
           ],
         ),
       ),

@@ -6,9 +6,10 @@
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../../../../constants/app_constants.dart';
@@ -34,7 +35,6 @@ class ReaderPaddingSlider extends ConsumerWidget {
     final double readerPadding =
         ref.watch(readerPaddingKeyProvider) ?? DBKeys.readerPadding.initial;
     return SliderSettingTile(
-      icon: Icons.width_wide_rounded,
       title: context.l10n.readerPadding,
       value: readerPadding,
       getSliderLabel: (val) => (val * 2.5).toStringAsFixed(2),
@@ -59,27 +59,22 @@ class AsyncReaderPaddingSlider extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final debounce = useRef<Timer?>(null);
-    // Subscribe so the thumb tracks the live notifier during a drag — the
-    // Slider is controlled and won't move unless this rebuilds.
+    // The controlled slider needs this subscription to move its thumb during a drag.
     final padding = useValueListenable(readerPadding);
 
-    final onDebounceChanged = useCallback<ValueSetter<double>>(
-      (double paddingValue) async {
-        readerPadding.value = (paddingValue);
-        final finalDebounce = debounce.value;
-        if ((finalDebounce?.isActive).ifNull()) {
-          finalDebounce?.cancel();
-        }
-        debounce.value = Timer(
-          kDebounceDuration,
-          () => onChanged(paddingValue),
-        );
-        return;
-      },
-      [],
-    );
+    final onDebounceChanged = useCallback<ValueSetter<double>>((
+      double paddingValue,
+    ) async {
+      readerPadding.value = (paddingValue);
+      final finalDebounce = debounce.value;
+      if ((finalDebounce?.isActive).ifNull()) {
+        finalDebounce?.cancel();
+      }
+      debounce.value = Timer(kDebounceDuration, () => onChanged(paddingValue));
+      return;
+    }, []);
     return SliderSettingTile(
-      icon: Icons.width_wide_rounded,
+      icon: FluentIcons.auto_fit_width_24_regular,
       title: context.l10n.readerPadding,
       value: padding,
       getSliderLabel: (val) => (val * 2.5).toStringAsFixed(2),

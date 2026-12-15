@@ -4,92 +4,92 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-/// In-memory, UI-facing state for the bulk migration runner. Distinct from the
-/// on-disk journal (crash recovery) — this drives the batch screen.
 library;
 
 import 'concurrency.dart';
 import 'migration_models.dart';
 
-/// Finds a target for one source, through the runner's rate limiter.
 typedef BulkMatcher = Future<MatchOutcome> Function(
     BulkMigrationEntry entry, CancelToken token);
 
-/// Flushes a source's unsynced offline reads and reports whether it's now safe
-/// to remove (clean + reachable). Injected so the offline specifics live in the
-/// providers layer (Phase 7), keeping the runner unit-testable.
+/// Flushes unsynced offline reads; true requires a clean, reachable source before removal.
 typedef DirtyGate = Future<bool> Function(int mangaId, CancelToken token);
 
-/// Where one entry sits in the runner pipeline. Grouped by the batch summary as:
-/// review-needed ([needsReview]/[noMatch]), in-flight, done, or [failed].
 enum BulkEntryPhase {
-  /// Queued, not yet searched.
   queued,
 
-  /// Matcher running against priority sources.
   searching,
 
-  /// Matched with enough confidence to pre-select the target.
   ready,
 
-  /// Matched but low-confidence — the owner must confirm before it migrates.
+  /// Requires confirmation before migration.
   needsReview,
 
-  /// No candidate found on any target source.
   noMatch,
 
-  /// Blocked: the source has unsynced offline reads (or is offline) — can't
-  /// safely remove until flushed.
+  /// Source is unreachable or has unsynced reads; removal must wait.
   dirtyBlocked,
 
-  /// Copying data onto the target.
   copying,
 
-  /// Removing the source (Migrate only).
+  /// Source removal occurs only in Migrate mode.
   removing,
 
-  /// Migrated/copied successfully.
   done,
 
-  /// A step failed; source kept. Retryable.
+  /// Retryable failure; the source remains intact.
   failed,
 
-  /// The owner skipped this entry.
   skipped,
 }
 
-/// Result of matching one source against the target sources.
+enum MigrationBlockKind {
+  selfTarget,
+  sourceChaptersUnavailable,
+  targetChaptersUnavailable,
+  targetEmpty,
+  unmatchedState,
+}
+
+enum MigrationFailureKind {
+  unsyncedReads,
+  copyFailed,
+  removalFailed,
+}
+
 class MatchOutcome {
   const MatchOutcome({
     this.toMangaId,
     this.toTitle,
     this.toThumbnailUrl,
     this.toSourceName,
+    this.toSourceId,
     this.confidence = 0.0,
     this.needsReview = false,
   });
 
-  /// Chosen target manga id, or null for no match.
   final int? toMangaId;
   final String? toTitle;
   final String? toThumbnailUrl;
   final String? toSourceName;
 
-  /// 0..1 normalized similarity of the display-title match.
+  final String? toSourceId;
+
+  /// Normalized display-title similarity in [0, 1].
   final double confidence;
 
-  /// True when the score is in the review band — pre-selected but not auto-run.
+  /// Review-band match is preselected but requires approval.
   final bool needsReview;
 
   bool get hasMatch => toMangaId != null;
 }
 
-/// One row in the batch. Mutable — the runner advances [phase] in place and
-/// notifies listeners.
+/// Mutable entry; the runner advances phase in place and notifies listeners.
 class BulkMigrationEntry {
   BulkMigrationEntry({
     required this.fromMangaId,
     required this.fromTitle,
+    this.fromSourceId,
     this.fromThumbnailUrl,
     this.fromSourceName,
     this.fromChapterCount = 0,
@@ -99,35 +99,90 @@ class BulkMigrationEntry {
   final int fromMangaId;
   final String fromTitle;
 
-  // Source card display (from the library entry).
+  final String? fromSourceId;
   final String? fromThumbnailUrl;
   final String? fromSourceName;
   final int fromChapterCount;
 
-  /// Highest recognized source chapter number, for the "Latest chapter" line.
   double? fromLatestChapter;
 
   int? toMangaId;
   String? toTitle;
   String? toThumbnailUrl;
   String? toSourceName;
+
+  String? toSourceId;
+
+  /// Duplicate merges may target the origin source; the same entry stays refused.
+  bool allowSameSourceTarget = false;
   int toChapterCount = 0;
+
+  // An empty loaded list must remain distinct from an uninspected target.
+  bool toChaptersLoaded = false;
+
+  bool targetInspected = false;
+
+  String? toChaptersError;
+
+  bool targetEmpty = false;
+
+  /// Set when the origin chapter list cannot be loaded; blocks migrate, never copy.
+  String? fromChaptersError;
+
+  int toUnmatchedState = 0;
+
+  bool get isSelfTarget {
+    final toId = toMangaId;
+    if (toId == null) return false;
+    if (toId == fromMangaId) return true;
+    if (allowSameSourceTarget) return false;
+    final origin = fromSourceId;
+    return origin != null && toSourceId == origin;
+  }
+
+  /// Copy keeps the source, so only migrate is blocked.
+  bool get blocksMigrate => blockKind != null;
+
+  MigrationBlockKind? get blockKind {
+    if (isSelfTarget) return MigrationBlockKind.selfTarget;
+    if (toMangaId == null) return null;
+    if (fromChaptersError != null) {
+      return MigrationBlockKind.sourceChaptersUnavailable;
+    }
+    if (toChaptersError != null) {
+      if (targetEmpty) return MigrationBlockKind.targetEmpty;
+      return MigrationBlockKind.targetChaptersUnavailable;
+    }
+    if (toChaptersLoaded && toChapterCount == 0) {
+      return MigrationBlockKind.targetEmpty;
+    }
+    if (toChaptersLoaded && toUnmatchedState > 0) {
+      return MigrationBlockKind.unmatchedState;
+    }
+    return null;
+  }
   double? toLatestChapter;
   double confidence = 0.0;
   BulkEntryPhase phase;
   String? message;
+
+  // Keep failure kinds separate from server text so screens can localize them.
+  MigrationFailureKind? failureKind;
+  String? failureDetail;
   MigrationCopyResult? copyResult;
 
-  /// Merge preflight: the target is already a library entry.
   bool targetInLibrary = false;
 
-  /// Trackers where the target already has a record the source would collide
-  /// with. Non-empty means the owner must choose keep vs overwrite.
+  /// Colliding target tracker IDs require an explicit keep/overwrite choice.
   Set<int> collidingTrackerIds = const {};
 
-  /// Owner's choice for this entry's tracker collision — overwrite the target's
-  /// tracking with the source's. Defaults to keep (false).
+  /// False preserves target tracking; overwrite requires explicit opt-in.
   bool overwriteTracking = false;
+
+  // Retry must reuse this row's mode even if another row runs in a different mode.
+  bool? lastDeleteSource;
+
+  int inspectionGeneration = 0;
 
   bool get hasTrackerCollision => collidingTrackerIds.isNotEmpty;
 
@@ -136,7 +191,6 @@ class BulkMigrationEntry {
       phase == BulkEntryPhase.skipped ||
       phase == BulkEntryPhase.noMatch;
 
-  /// Retry re-queues failures and unresolved matches.
   bool get isRetryable =>
       phase == BulkEntryPhase.failed ||
       phase == BulkEntryPhase.noMatch ||

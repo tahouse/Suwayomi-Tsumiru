@@ -4,12 +4,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../constants/db_keys.dart';
 import '../../../../../constants/enum.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
+import '../controller/category_library_options.dart';
 import '../controller/library_controller.dart';
 
 class LibraryMangaSortTile extends ConsumerWidget {
@@ -20,60 +22,57 @@ class LibraryMangaSortTile extends ConsumerWidget {
   final MangaSort sortType;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final sortedBy = ref.watch(libraryMangaSortProvider);
+    if (ref.watch(useCategoryLibraryOptionsProvider) &&
+        !categorySortModes.containsKey(sortType)) {
+      return const SizedBox.shrink();
+    }
+    final sortedBy = ref.watch(activeLibraryOptionsProvider).sort;
     final sortedDirection =
-        ref.watch(libraryMangaSortDirectionProvider).ifNull(true);
+        ref.watch(activeLibraryOptionsProvider).ascending.ifNull(true);
     final isSelected = sortType == sortedBy;
     final primary = context.theme.colorScheme.primary;
 
-    // Random sort: when already selected, tapping re-rolls (increments seed)
-    // rather than toggling direction — the comparator ignores direction by
-    // design. Shows a shuffle glyph while selected.
+    // Selecting Random again re-rolls; its comparator ignores sort direction.
     if (sortType == MangaSort.random) {
       final seed = ref.watch(librarySortRandomSeedProvider) ??
           DBKeys.librarySortRandomSeed.initial as int;
       return _CompactSortRow(
         label: sortType.toLocale(context),
         leading: isSelected
-            ? Icon(Icons.shuffle_rounded, color: primary)
+            ? Icon(FluentIcons.arrow_shuffle_24_regular, color: primary)
             : null,
         onTap: isSelected
             ? () => ref
                 .read(librarySortRandomSeedProvider.notifier)
                 .update(seed + 1)
             : () =>
-                ref.read(libraryMangaSortProvider.notifier).update(sortType),
+                ref.read(activeLibraryOptionsProvider.notifier).sort(sortType),
       );
     }
 
-    // Non-random: tapping an unselected key selects it; tapping the selected
-    // key toggles ascending/descending. The leading arrow shows the direction
-    // only for the active key.
     return _CompactSortRow(
       label: sortType.toLocale(context),
       leading: isSelected
           ? Icon(
               sortedDirection
-                  ? Icons.arrow_upward_rounded
-                  : Icons.arrow_downward_rounded,
+                  ? FluentIcons.arrow_sort_up_24_regular
+                  : FluentIcons.arrow_sort_down_24_regular,
               color: primary,
             )
           : null,
       onTap: () {
         if (isSelected) {
           ref
-              .read(libraryMangaSortDirectionProvider.notifier)
-              .update(!sortedDirection);
+              .read(activeLibraryOptionsProvider.notifier)
+              .ascending(!sortedDirection);
         } else {
-          ref.read(libraryMangaSortProvider.notifier).update(sortType);
+          ref.read(activeLibraryOptionsProvider.notifier).sort(sortType);
         }
       },
     );
   }
 }
 
-/// Compact sort row: 24dp/10dp padding, a 24dp
-/// leading slot (direction arrow or empty), then the label.
 class _CompactSortRow extends StatelessWidget {
   const _CompactSortRow({
     required this.label,

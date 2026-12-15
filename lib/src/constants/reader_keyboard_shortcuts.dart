@@ -4,8 +4,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 class NextScrollIntent extends Intent {}
 
@@ -31,13 +31,13 @@ class FirstPageIntent extends Intent {}
 
 class LastPageIntent extends Intent {}
 
+class ToggleOffsetDoublePagesIntent extends Intent {}
+
 ShortcutManager readerShortcutManager(Axis scrollDirection,
         {bool isRtl = false, bool autoScrollSupported = false}) =>
     ShortcutManager(
       shortcuts: {
-        // Space toggles auto-scroll only in vertical modes that actually mount
-        // an auto-scroll engine; elsewhere it stays page-advance (and
-        // Shift+Space page-back), so keyboard paging never goes dead.
+        // Space toggles auto-scroll only when the reader mounts an auto-scroll engine.
         const SingleActivator(LogicalKeyboardKey.space):
             scrollDirection == Axis.vertical && autoScrollSupported
                 ? AutoScrollToggleIntent()
@@ -67,29 +67,33 @@ ShortcutManager readerShortcutManager(Axis scrollDirection,
             isRtl ? PreviousScrollIntent() : NextScrollIntent(),
         const SingleActivator(LogicalKeyboardKey.comma):
             PreviousChapterIntent(),
+        const SingleActivator(LogicalKeyboardKey.keyP): PreviousChapterIntent(),
         const SingleActivator(LogicalKeyboardKey.period): NextChapterIntent(),
+        const SingleActivator(LogicalKeyboardKey.keyN): NextChapterIntent(),
         const SingleActivator(LogicalKeyboardKey.arrowUp):
             scrollDirection == Axis.vertical
                 ? ViewportScrollBackwardIntent()
-                : NextChapterIntent(),
+                : PreviousScrollIntent(),
         const SingleActivator(LogicalKeyboardKey.keyW):
             scrollDirection == Axis.vertical
                 ? ViewportScrollBackwardIntent()
-                : NextChapterIntent(),
+                : PreviousScrollIntent(),
         const SingleActivator(LogicalKeyboardKey.arrowDown):
             scrollDirection == Axis.vertical
                 ? ViewportScrollForwardIntent()
-                : PreviousChapterIntent(),
+                : NextScrollIntent(),
         const SingleActivator(LogicalKeyboardKey.keyS):
             scrollDirection == Axis.vertical
                 ? ViewportScrollForwardIntent()
-                : PreviousChapterIntent(),
+                : NextScrollIntent(),
         const SingleActivator(LogicalKeyboardKey.pageUp):
             ViewportScrollBackwardIntent(),
         const SingleActivator(LogicalKeyboardKey.pageDown):
             ViewportScrollForwardIntent(),
         const SingleActivator(LogicalKeyboardKey.home): FirstPageIntent(),
         const SingleActivator(LogicalKeyboardKey.end): LastPageIntent(),
+        const SingleActivator(LogicalKeyboardKey.keyO):
+            ToggleOffsetDoublePagesIntent(),
         const SingleActivator(LogicalKeyboardKey.escape): HideQuickOpenIntent(),
       },
     );

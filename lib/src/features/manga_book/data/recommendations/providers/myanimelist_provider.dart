@@ -6,18 +6,13 @@
 
 import 'dart:convert';
 
+import '../../../../library/domain/duplicate_matcher.dart';
 import '../recommendation_provider.dart';
 
-// Official MyAnimeList API v2 — goes direct to MAL, avoiding Jikan's chronic
-// upstream 504s (Komikku still uses Jikan and fails whenever MAL's proxy does).
-// Read-only, app-level client id only — no per-user OAuth.
+// Uses an app-level client ID without per-user OAuth.
 const _endpoint = 'https://api.myanimelist.net/v2';
 
-// Public client id for the `X-MAL-CLIENT-ID` header — kept out of source. CI
-// patches this empty default with the repo secret at build time (a single step,
-// so every platform incl. fastforge/flatpak picks it up); local dev passes
-// --dart-define=MAL_CLIENT_ID=... to override it. With no key the provider hides
-// (see [appliesTo]) rather than erroring on every fetch.
+// CI patches this default; local builds can pass --dart-define=MAL_CLIENT_ID=... .
 const _clientId = String.fromEnvironment(
   'MAL_CLIENT_ID',
   defaultValue: '',
@@ -34,7 +29,6 @@ class MyAnimeListProvider extends TrackerRecommendationProvider {
   @override
   String get trackerKey => 'myanimelist';
 
-  // No client id (unconfigured build) → hide the section instead of 403-ing.
   @override
   bool appliesTo(RecommendationContext ctx) => _clientId.isNotEmpty;
 
@@ -65,19 +59,42 @@ class MyAnimeListProvider extends TrackerRecommendationProvider {
 
   @override
   Future<List<Recommendation>> fetchBySearch(RecommendationContext ctx) async {
+    final title = normalizeTitle(ctx.title);
+    if (title.isEmpty) return const [];
     final response = await ctx.client.get(
-      Uri.parse('$_endpoint/manga')
-          .replace(queryParameters: {'q': ctx.title, 'limit': '1'}),
+      Uri.parse('$_endpoint/manga').replace(
+        queryParameters: {
+          'q': ctx.title,
+          'limit': '10',
+          'fields': 'alternative_titles',
+        },
+      ),
       headers: _headers,
     );
     if (response.statusCode != 200) {
       throw RecommendationHttpException(response.statusCode);
     }
     final data = (jsonDecode(response.body)['data'] as List?) ?? const [];
-    if (data.isEmpty) return const [];
-    final id = ((data.first as Map)['node'] as Map?)?['id'];
-    if (id == null) return const [];
-    return fetchById(ctx, id.toString());
+    final matches = <String>{};
+    for (final result in data) {
+      final node = (result as Map)['node'] as Map?;
+      final alternatives = node?['alternative_titles'] as Map?;
+      final titles = [
+        node?['title'],
+        alternatives?['en'],
+        alternatives?['ja'],
+        ...alternatives?['synonyms'] as List? ?? const [],
+      ];
+      if (!titles.whereType<String>().any(
+        (candidate) => normalizeTitle(candidate) == title,
+      )) {
+        continue;
+      }
+      final id = node?['id'];
+      if (id != null) matches.add(id.toString());
+    }
+    if (matches.length != 1) return const [];
+    return fetchById(ctx, matches.single);
   }
 
   String? _image(Map? pic) {

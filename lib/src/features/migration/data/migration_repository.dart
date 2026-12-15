@@ -4,32 +4,34 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:graphql/client.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../global_providers/global_providers.dart';
 import '../../../graphql/__generated__/schema.graphql.dart';
 import '../../../utils/extensions/custom_extensions.dart';
+import '../../../utils/webui_meta/webui_meta_repository.dart';
 import '../../browse_center/data/source_repository/graphql/__generated__/query.graphql.dart';
 import '../../browse_center/domain/source/source_model.dart';
+import '../../manga_book/data/downloads/downloads_repository.dart';
 import '../../manga_book/data/manga_book/__generated__/query.graphql.dart';
 import '../../manga_book/data/manga_book/manga_book_repository.dart';
 import '../../manga_book/domain/chapter/chapter_model.dart';
 import '../../manga_book/domain/manga/graphql/__generated__/fragment.graphql.dart';
+import '../../manga_book/domain/manga/manga_model.dart';
+import '../../offline/data/offline_database.dart';
+import '../../offline/data/offline_repository.dart';
 import '../../tracking/data/tracker_repository.dart';
 import '../domain/chapter_matcher.dart';
 import '../domain/migration_models.dart';
 
 part 'migration_repository.g.dart';
 
-/// Your rating and custom tags describe the STORY, not the source, so they carry
-/// on every migration regardless of the reader-settings toggle.
+// Rating and custom tags carry regardless of the reader-settings toggle.
 const _alwaysMetaKeys = {'flutter_rating', 'flutter_tags'};
 
-/// Per-manga reader/display settings, carried when the reader-settings toggle is
-/// on. Deliberately NOT `flutter_scanlator` (names scanlators the new source
-/// doesn't have) nor the dead legacy `flutter_readerNavigationLayoutInvert`.
+// Exclude source-specific scanlators and the obsolete navigation-invert key.
 const _readerMetaKeys = {
   'flutter_readerMode',
   'flutter_readerNavigationLayout',
@@ -50,9 +52,7 @@ abstract class MigrationRepository {
     BuildContext? context,
   ]);
 
-  /// Copies library/categories/chapters/tracking from source onto target
-  /// WITHOUT removing the source. The bulk runner journals this as its own
-  /// boundary before deciding to remove.
+  /// Copies data without removing the source; removal is a separate journal boundary.
   Future<MigrationCopyResult> copyMangaData(
     int fromMangaId,
     int toMangaId,
@@ -60,19 +60,12 @@ abstract class MigrationRepository {
     BuildContext? context,
   ]);
 
-  /// Removes the source from the library and unbinds any [copiedSourceRecordIds]
-  /// locally (never the remote tracker). Idempotent — safe to re-run after a crash.
+  /// Idempotently removes the source and unbinds copied records locally, never on the remote tracker.
   Future<({bool success, List<String> warnings})> removeSourceManga(
     int fromMangaId, {
     List<int> copiedSourceRecordIds,
   });
 
-  /// Re-adds a previously-removed source to the library ("Restore source to
-  /// library"). Does NOT reverse copied chapters/categories/tracker binds.
-  Future<bool> restoreSourceToLibrary(int mangaId);
-
-  /// Preflights migrating [fromMangaId] onto [toMangaId] to detect a merge into
-  /// an existing entry and any tracker records that would collide.
   Future<MigrationMergePreflight> preflightMerge(
     int fromMangaId,
     int toMangaId,
@@ -83,8 +76,9 @@ abstract class MigrationRepository {
 
 class MigrationRepositoryImpl implements MigrationRepository {
   final GraphQLClient client;
+  final OfflineDatabase? Function()? readOfflineDb;
 
-  MigrationRepositoryImpl(this.client);
+  MigrationRepositoryImpl(this.client, {this.readOfflineDb});
 
   @override
   Future<List<MigrationSource>?> getMigrationSources(
@@ -132,6 +126,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
       final result = await client.mutate$FetchSourceManga(
         Options$Mutation$FetchSourceManga(
           variables: Variables$Mutation$FetchSourceManga(
+            withLibraryFields: false,
             withFirstUnread: false,
             input: Input$FetchSourceMangaInput(
               source: sourceId,
@@ -166,7 +161,10 @@ class MigrationRepositoryImpl implements MigrationRepository {
     try {
       final sourceMangaResult = await client.query$GetManga(
         Options$Query$GetManga(
-          variables: Variables$Query$GetManga(id: fromMangaId),
+          variables: Variables$Query$GetManga(
+            withLibraryFields: false,
+            id: fromMangaId,
+          ),
         ),
       );
 
@@ -186,7 +184,10 @@ class MigrationRepositoryImpl implements MigrationRepository {
 
       final targetMangaResult = await client.query$GetManga(
         Options$Query$GetManga(
-          variables: Variables$Query$GetManga(id: toMangaId),
+          variables: Variables$Query$GetManga(
+            withLibraryFields: false,
+            id: toMangaId,
+          ),
         ),
       );
 
@@ -207,10 +208,10 @@ class MigrationRepositoryImpl implements MigrationRepository {
       List<String> warnings = [];
       int migratedChapters = 0;
       int migratedCategories = 0;
-      // Blocks deleting the source so a partial migration can't lose data.
+      // Any hard failure blocks source deletion to preserve unmigrated state.
       bool hardFailure = false;
 
-      if (options.migrateCategories && sourceManga.inLibrary) {
+      if (options.migrateCategories && sourceManga.user.inLibrary) {
         try {
           final sourceCategoriesResult = await client.query$GetMangaCategories(
             Options$Query$GetMangaCategories(
@@ -252,7 +253,6 @@ class MigrationRepositoryImpl implements MigrationRepository {
               }
             }
           } else {
-            // Fetch itself failed — hard-fail rather than delete having migrated nothing.
             warnings.add(
               'Failed to read source categories: ${sourceCategoriesResult.exception ?? 'no data'}',
             );
@@ -289,16 +289,16 @@ class MigrationRepositoryImpl implements MigrationRepository {
               id: c.id,
               chapterNumber: c.chapterNumber,
               name: c.name,
-              isRead: c.isRead,
-              isBookmarked: c.isBookmarked,
-              lastPageRead: c.lastPageRead,
+              isRead: c.user.isRead,
+              isBookmarked: c.user.isBookmarked,
+              lastPageRead: c.user.lastPageRead,
             );
 
             final matchResult = matchChapterState(
               source: sourceChapters.map(toState).toList(),
               target: targetChapters.map(toState).toList(),
             );
-            // Unmatched source state can't migrate — must block deleting the source.
+            // Unmatched chapter state must block source deletion.
             final int unmatchedState = matchResult.unmatchedState;
 
             final chapterUpdates = matchResult.patches
@@ -315,7 +315,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
                 .toList();
 
             if (chapterUpdates.isNotEmpty) {
-              // Update chapters one by one to avoid overwhelming the server
+              // Serialize chapter updates to avoid overwhelming the server.
               for (final updateInput in chapterUpdates) {
                 try {
                   final updateResult = await client.mutate$UpdateChapter(
@@ -326,8 +326,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
                     ),
                   );
 
-                  // A null payload (no exception but nothing applied) must not
-                  // count as migrated, or the source could be deleted with state unmoved.
+                  // A null payload does not prove state moved and must block source deletion.
                   if (!updateResult.hasException &&
                       updateResult.parsedData?.updateChapter != null) {
                     migratedChapters++;
@@ -353,7 +352,6 @@ class MigrationRepositoryImpl implements MigrationRepository {
               hardFailure = true;
             }
           } else {
-            // Fetch itself failed — hard-fail rather than delete having migrated no progress.
             warnings.add(
               'Failed to read chapters for migration: ${targetChaptersResult.exception ?? 'no data'}',
             );
@@ -365,10 +363,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
         }
       }
 
-      // Uses bindTrackRecord (pure server-DB copy, no external tracker call) when
-      // the server supports it, else bindTrack+updateTrack (see
-      // TrackerRepository.copyRecord). Copy not move — copied source records get
-      // unbound on Migrate (see removeSourceManga).
+      // Copy tracker records without an external tracker call when supported; unbind only after migration.
       int migratedTracking = 0;
       final List<int> copiedSourceRecordIds = [];
       if (options.migrateTracking) {
@@ -378,8 +373,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
           final sourceRecords = await trackerRepo.getMangaTrackRecords(
             fromMangaId,
           );
-          // Never silently clobber the target's own tracking — keep it unless
-          // the owner opted into overwrite.
+          // Keep target tracking unless overwrite was explicitly selected.
           final targetRecords =
               await trackerRepo.getMangaTrackRecords(toMangaId) ?? const [];
           final targetTrackerIds = {for (final r in targetRecords) r.trackerId};
@@ -408,8 +402,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
               }
             }
           } else {
-            // Null result means tracking was never read — hard-fail rather than
-            // delete a source whose tracking might not have migrated.
+            // Unknown tracking state must block source deletion.
             warnings.add('Failed to read source tracking records.');
             hardFailure = true;
           }
@@ -419,11 +412,12 @@ class MigrationRepositoryImpl implements MigrationRepository {
         }
       }
 
-      // Per-manga meta lives server-side as key/value. Rating and tags always
-      // carry; reader/display settings ride the toggle. Best-effort — a missing
-      // override is not data loss and must never block removal.
+      // Meta overrides are best-effort; a missing override must not block removal.
       try {
-        final mangaRepo = MangaBookRepository(client);
+        final mangaRepo = MangaBookRepository(
+          client,
+          readOfflineDb: readOfflineDb,
+        );
         for (final entry in sourceManga.meta) {
           final carry =
               _alwaysMetaKeys.contains(entry.key) ||
@@ -437,14 +431,24 @@ class MigrationRepositoryImpl implements MigrationRepository {
             );
           }
         }
+        final notes = sourceManga.webUiNotes;
+        if (notes != null && notes.trim().isNotEmpty) {
+          await WebUiMetaRepository(
+            client,
+            readOfflineDb: readOfflineDb,
+          ).writeMangaValue(toMangaId, 'notes', notes);
+        }
       } catch (e) {
         warnings.add('Some per-series settings did not carry over: $e');
       }
 
-      if (!hardFailure && sourceManga.inLibrary && !targetManga.inLibrary) {
+      if (!hardFailure &&
+          sourceManga.user.inLibrary &&
+          !targetManga.user.inLibrary) {
         final updateLibraryResult = await client.mutate$UpdateManga(
           Options$Mutation$UpdateManga(
             variables: Variables$Mutation$UpdateManga(
+              withLibraryFields: false,
               input: Input$UpdateMangaInput(
                 id: toMangaId,
                 patch: Input$UpdateMangaPatchInput(inLibrary: true),
@@ -464,7 +468,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
 
       return MigrationCopyResult(
         success: !hardFailure,
-        sourceInLibrary: sourceManga.inLibrary,
+        sourceInLibrary: sourceManga.user.inLibrary,
         warnings: warnings,
         migratedChapters: migratedChapters,
         migratedCategories: migratedCategories,
@@ -491,6 +495,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
     final removeFromLibraryResult = await client.mutate$UpdateManga(
       Options$Mutation$UpdateManga(
         variables: Variables$Mutation$UpdateManga(
+          withLibraryFields: false,
           input: Input$UpdateMangaInput(
             id: fromMangaId,
             patch: Input$UpdateMangaPatchInput(inLibrary: false),
@@ -508,8 +513,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
     }
 
     if (copiedSourceRecordIds.isNotEmpty) {
-      // Remove the now-duplicate source records. deleteRemoteTrack stays false
-      // — never touch the remote AniList/MAL entry.
+      // Unbind only local source records; never delete the remote tracker entry.
       final trackerRepo = TrackerRepository(client);
       for (final recordId in copiedSourceRecordIds) {
         try {
@@ -518,7 +522,6 @@ class MigrationRepositoryImpl implements MigrationRepository {
             deleteRemoteTrack: false,
           );
         } catch (e) {
-          // Stale source record is a cosmetic leftover, not data loss — warn only.
           warnings.add(
             'Migrated tracking, but could not remove the old source record ($recordId): $e',
           );
@@ -526,22 +529,13 @@ class MigrationRepositoryImpl implements MigrationRepository {
       }
     }
 
-    return (success: true, warnings: warnings);
-  }
+    try {
+      await cancelQueuedDownloadsForManga(client, fromMangaId);
+    } catch (e) {
+      warnings.add('Could not cancel queued downloads for the old series: $e');
+    }
 
-  @override
-  Future<bool> restoreSourceToLibrary(int mangaId) async {
-    final result = await client.mutate$UpdateManga(
-      Options$Mutation$UpdateManga(
-        variables: Variables$Mutation$UpdateManga(
-          input: Input$UpdateMangaInput(
-            id: mangaId,
-            patch: Input$UpdateMangaPatchInput(inLibrary: true),
-          ),
-        ),
-      ),
-    );
-    return !result.hasException && result.parsedData?.updateManga != null;
+    return (success: true, warnings: warnings);
   }
 
   @override
@@ -552,10 +546,14 @@ class MigrationRepositoryImpl implements MigrationRepository {
     final trackerRepo = TrackerRepository(client);
     final targetResult = await client.query$GetManga(
       Options$Query$GetManga(
-        variables: Variables$Query$GetManga(id: toMangaId),
+        variables: Variables$Query$GetManga(
+          withLibraryFields: false,
+          id: toMangaId,
+        ),
       ),
     );
-    final targetInLibrary = targetResult.parsedData?.manga.inLibrary ?? false;
+    final targetInLibrary =
+        targetResult.parsedData?.manga.user.inLibrary ?? false;
     final sourceRecords =
         await trackerRepo.getMangaTrackRecords(fromMangaId) ?? const [];
     final targetRecords =
@@ -578,5 +576,7 @@ class MigrationRepositoryImpl implements MigrationRepository {
 }
 
 @riverpod
-MigrationRepository migrationRepository(Ref ref) =>
-    MigrationRepositoryImpl(ref.watch(graphQlClientProvider));
+MigrationRepository migrationRepository(Ref ref) => MigrationRepositoryImpl(
+  ref.watch(graphQlClientProvider),
+  readOfflineDb: () => ref.read(offlineReadDatabaseProvider),
+);

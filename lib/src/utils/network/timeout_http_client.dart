@@ -3,19 +3,16 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import '../../features/onboarding/data/server_resolver.dart' show kAuthProbeQuery;
 import '../crash/diagnostics.dart';
+import 'cookie_headers.dart';
 
 import 'fast_connect_client_stub.dart'
     if (dart.library.io) 'fast_connect_client_io.dart';
 
-/// How long a TCP/TLS connection may take to establish. Distinct from the
-/// request [TimeoutHttpClient.timeout]: a slow RESPONSE deserves the full
-/// window (the server may be building a big payload), but a connection that
-/// hasn't even opened in this long is dead and should fail now — not after the
-/// full window times all its retries.
+/// Connection establishment limit; slow responses still get the full request timeout.
 const kConnectionEstablishTimeout = Duration(seconds: 8);
 
-/// An [http.BaseClient] that applies a timeout to every request.
 class TimeoutHttpClient extends http.BaseClient {
   TimeoutHttpClient(
     this.timeout, {
@@ -24,29 +21,26 @@ class TimeoutHttpClient extends http.BaseClient {
     this.onConnectionFailure,
     this.isCurrentSession,
     this.retryHeaders,
+    this.resolveUrl,
     http.Client? inner,
   }) : _inner = inner ?? createFastConnectClient(kConnectionEstablishTimeout);
 
-  /// The timeout duration for each request.
   final Duration timeout;
   final int retries;
   final Duration retryDelay;
 
-  /// Selects an alternate endpoint after a connection failure. The returned
-  /// URI is retried once immediately, even when ordinary timeout retries are
-  /// disabled. Callers must return null for operations that are unsafe to
-  /// replay.
+  /// Retry the returned endpoint once, even with retries disabled; return null for unsafe replays.
   final Future<Uri?> Function(http.BaseRequest request)? onConnectionFailure;
 
   final bool Function()? isCurrentSession;
 
-  /// Re-derives a retry's headers from the request's. Retries are replayed
-  /// here, below the auth link, so a retry after a long stall (the app frozen
-  /// mid-request) would otherwise resend the access token the request started
-  /// with, long expired by then. Throwing abandons the retry and surfaces the
-  /// original failure.
+  /// Refresh retry headers below the auth link; throwing abandons the retry with the original failure.
   final Future<Map<String, String>> Function(Map<String, String> headers)?
   retryHeaders;
+
+  /// The address each request is first sent to, read when it is sent rather
+  /// than when the client was built; null keeps the request's own URL.
+  final Future<Uri?> Function(http.BaseRequest request)? resolveUrl;
 
   final http.Client _inner;
 
@@ -57,34 +51,65 @@ class TimeoutHttpClient extends http.BaseClient {
   }
 
   @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+  Future<http.StreamedResponse> send(http.BaseRequest original) async {
+    final request = await _atResolvedUrl(original);
+    if (request is http.MultipartRequest &&
+        request.url.path.endsWith('/api/graphql') &&
+        (request.headers['authorization']?.startsWith('Basic ') ?? false)) {
+      final probe = http.Request('POST', request.url)
+        ..followRedirects = false
+        ..headers.addAll({
+          for (final entry in request.headers.entries)
+            if (!['cookie', 'content-type', 'content-length']
+                .contains(entry.key.toLowerCase()))
+              entry.key: entry.value,
+        })
+        ..headers['Content-Type'] = 'application/json'
+        ..body = jsonEncode({'query': kAuthProbeQuery});
+      _checkSession();
+      final response = await _inner.send(probe).timeout(timeout);
+      await response.stream.drain<void>().timeout(timeout);
+      _checkSession();
+      if (response.statusCode != 200) {
+        throw http.ClientException('Upload authentication probe failed');
+      }
+      final cookies = cookieHeaderFromSetCookie(
+        response.headers['set-cookie'] ?? '',
+      );
+      if (cookies.split('; ').any(
+        (cookie) => cookie.startsWith('suwayomi-basic-csrf='),
+      )) {
+        request.headers['Cookie'] = cookies;
+      }
+    }
     int attempt = 0;
     http.BaseRequest current = request;
-    var usedFailover = false;
-    // A GraphQL mutation isn't idempotent — a timeout doesn't mean the server
-    // didn't already apply it, so retrying can silently double an effect
-    // (re-enqueue a download, re-create a category, ...). This client is only
-    // ever used for the GraphQL HttpLink, so its body is always the standard
-    // `{"query": "...", ...}` shape when it parses as one.
+    var failoverTried = false;
+    // A timed-out GraphQL mutation may already be applied; never replay it.
     final isMutation = _isMutationRequest(request);
 
     Future<http.BaseRequest?> retryAfterFailure(Object error) async {
       _checkSession();
       if (isMutation) return null;
 
+      // The failover is asked once per request. Another address gets one
+      // replay of its own, outside the retry budget; the same address is an
+      // ordinary retry. Every later failure counts against [retries], so a
+      // request that failed over still gives up when the network is gone.
       Uri? replacement;
-      if (!usedFailover && onConnectionFailure != null) {
+      if (!failoverTried && onConnectionFailure != null) {
+        failoverTried = true;
         _checkSession();
-        replacement = await onConnectionFailure!(current);
+        final selected = await onConnectionFailure!(current);
         _checkSession();
-        usedFailover = replacement != null && replacement != current.url;
+        if (selected != null && selected != current.url) replacement = selected;
       }
 
-      if (!usedFailover && attempt >= retries) return null;
+      if (replacement == null && attempt >= retries) return null;
       // Streamed/multipart bodies are single-use and can't be safely retried.
       final retryClone = _cloneRequest(current, url: replacement);
       if (retryClone == null) return null;
-      attempt++;
+      if (replacement == null) attempt++;
       recordDiagnostic(
         '[${DateTime.now().toIso8601String()}] http-retry: '
         'attempt=$attempt failover=${replacement != null} '
@@ -121,11 +146,7 @@ class TimeoutHttpClient extends http.BaseClient {
     }
   }
 
-  /// True only when [request] is confidently identified as a GraphQL
-  /// mutation (a parseable `{"query": "mutation ..."}` body). Anything that
-  /// doesn't parse that way — a plain query, an anonymous/shorthand query, a
-  /// non-GraphQL body, no body at all — is treated as safe to retry, same as
-  /// before this check existed.
+  /// Only a parseable GraphQL mutation is unsafe; other request bodies are treated as retryable.
   bool _isMutationRequest(http.BaseRequest request) {
     if (request is! http.Request) return false;
     try {
@@ -145,7 +166,22 @@ class TimeoutHttpClient extends http.BaseClient {
     super.close();
   }
 
-  // Clones a plain [http.Request] for retry; null for streamed/multipart bodies.
+  /// Moves a not-yet-sent request to the resolved address; uploads keep
+  /// their unread file streams, which only become single-use once sent.
+  Future<http.BaseRequest> _atResolvedUrl(http.BaseRequest original) async {
+    final url = await resolveUrl?.call(original);
+    if (url == null || url == original.url) return original;
+    if (original is http.MultipartRequest) {
+      return http.MultipartRequest(original.method, url)
+        ..headers.addAll(original.headers)
+        ..fields.addAll(original.fields)
+        ..files.addAll(original.files)
+        ..followRedirects = original.followRedirects
+        ..persistentConnection = original.persistentConnection;
+    }
+    return _cloneRequest(original, url: url) ?? original;
+  }
+
   http.BaseRequest? _cloneRequest(http.BaseRequest original, {Uri? url}) {
     if (original is http.Request) {
       final clone = http.Request(original.method, url ?? original.url)

@@ -12,17 +12,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 
+import '../../../../../utils/avif/avif_codec.dart';
+import '../../../../../utils/texture_limit.dart';
+import '../../../../../widgets/cover_cache/server_page_cache_manager.dart';
 import 'crop_isolate.dart';
 
-/// Decoder-level auto-crop: fetches the page's encoded bytes through the SAME
-/// cache entry [ServerImage] uses ([cacheKey] + [headers]), trims solid borders
-/// off-thread ([cropImageBytes]), and yields the cropped frame. When no border
-/// is found the original image is decoded unchanged. Because it's an
-/// [ImageProvider], every consumer (single/double/split/rotate/webtoon) gets
-/// crop for free — decoder-level border cropping.
-///
-/// Identity ([==]/[hashCode]) keys Flutter's [ImageCache], so a re-scrolled page
-/// reuses the already-cropped decode instead of re-running the isolate.
+/// Shares ServerImage byte-cache identity and crops off-thread; uncropped images decode unchanged.
 @immutable
 class CroppedImageProvider extends ImageProvider<CroppedImageProvider> {
   const CroppedImageProvider({
@@ -37,12 +32,10 @@ class CroppedImageProvider extends ImageProvider<CroppedImageProvider> {
     this.targetHeight,
   });
 
-  /// URL fetched when the bytes aren't already cached (token-appended for
-  /// ui_login); ignored for [localPath] pages.
+  /// Token-appended fetch URL; ignored for [localPath] pages.
   final String fetchUrl;
 
-  /// Stable cache key shared with [ServerImage] (the token-less base URL), so
-  /// the byte fetch hits the same [DefaultCacheManager] entry.
+  /// Token-free cache key shared with ServerImage and DefaultCacheManager.
   final String cacheKey;
   final Map<String, String>? headers;
   final CacheManager? cacheManager;
@@ -52,12 +45,7 @@ class CroppedImageProvider extends ImageProvider<CroppedImageProvider> {
   final int threshold;
   final double scale;
 
-  /// Decode-size cap (display px; see [ServerImage.memCacheWidth] /
-  /// [memCacheHeight]), applied internally by this provider on both branches
-  /// of [_load] — wrapping this provider in `ResizeImage` (as the un-cropped
-  /// paths do) would silently do nothing here, because the cropped branch
-  /// never calls the `decode` callback `ResizeImage` relies on (it starts
-  /// from already-decoded raw pixels, not an encoded buffer).
+  /// ResizeImage cannot resize the raw-pixel crop branch; apply display-pixel caps internally.
   final int? targetWidth;
   final int? targetHeight;
 
@@ -83,6 +71,7 @@ class CroppedImageProvider extends ImageProvider<CroppedImageProvider> {
     final cropped = await cropImageBytes(
       bytes,
       threshold: threshold,
+      textureLimit: await deviceTextureLimit,
       targetWidth: targetWidth,
       targetHeight: targetHeight,
     );
@@ -93,16 +82,22 @@ class CroppedImageProvider extends ImageProvider<CroppedImageProvider> {
   }
 
   Future<Uint8List> _fetchBytes() async {
-    if (localPath != null) return File(localPath!).readAsBytes();
-    final file = await (cacheManager ?? DefaultCacheManager()).getSingleFile(
+    if (localPath != null) {
+      return normalizeAvifBytes(await File(localPath!).readAsBytes());
+    }
+    final manager = cacheManager ?? createServerPageCacheManager();
+    final file = await manager.getSingleFile(
       fetchUrl,
       key: cacheKey,
       headers: headers ?? const <String, String>{},
     );
-    return file.readAsBytes();
+    return normalizeAvifBytes(await file.readAsBytes());
   }
 
-  Future<ui.Image> _decodeRgba(CroppedImageData data) {
+  Future<ui.Image> _decodeRgba(CroppedImageData data) async {
+    final target = textureLimitedSize(
+      data.width, data.height, await deviceTextureLimit,
+    );
     final completer = Completer<ui.Image>();
     ui.decodeImageFromPixels(
       data.rgba,
@@ -110,28 +105,27 @@ class CroppedImageProvider extends ImageProvider<CroppedImageProvider> {
       data.height,
       ui.PixelFormat.rgba8888,
       completer.complete,
+      targetWidth: target?.width,
+      targetHeight: target?.height,
     );
     return completer.future;
   }
 
-  /// No border was found (or none was needed) — decode via the callback the
-  /// engine handed [loadImage], so [targetWidth]/[targetHeight] still apply
-  /// through the engine's own decode-time downscale (what `ResizeImage`
-  /// itself builds on), instead of decoding at native resolution and never
-  /// shrinking it.
+  /// Use the engine decode callback so size caps also apply when no border is cropped.
   Future<ui.Image> _decodeEncoded(
     Uint8List bytes,
     ImageDecoderCallback decode,
   ) async {
     final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-    final codec = await decode(
+    final codec = await decodeWithinTextureLimit(
       buffer,
+      decode,
       getTargetSize: (targetWidth == null && targetHeight == null)
           ? null
           : (int intrinsicWidth, int intrinsicHeight) =>
                 ui.TargetImageSize(width: targetWidth, height: targetHeight),
     );
-    final frame = await codec.getNextFrame();
+    final frame = await codec.getNextFrame().whenComplete(codec.dispose);
     return frame.image;
   }
 

@@ -8,112 +8,252 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:collection/collection.dart';
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../constants/app_sizes.dart';
 import '../../../../constants/enum.dart';
-import '../../../../routes/navigation.dart';
 import '../../../../routes/router_config.dart';
 import '../../../../utils/extensions/custom_extensions.dart';
 import '../../../../utils/misc/toast/toast.dart';
 import '../../../../utils/motion/reduce_motion.dart';
+import '../../../../widgets/desktop/desktop_page_frame.dart';
+import '../../../../widgets/desktop/desktop_top_bar.dart';
+import '../../../../widgets/eink_paging/eink_paged_list.dart';
 import '../../../../widgets/emoticons.dart';
 import '../../../../widgets/search_field.dart';
 import '../../../../widgets/shell/update_banner_state.dart';
+import '../../../../widgets/touch_tab_pager.dart';
+import '../../../auth/data/auth_state.dart';
 import '../../../manga_book/data/updates/updates_repository.dart';
+import '../../../manga_book/domain/manga/manga_model.dart';
+import '../../../manga_book/presentation/manga_details/widgets/chapter_context_menu.dart';
 import '../../../manga_book/widgets/update_status_popup_menu.dart';
 import '../../../offline/data/server_reachability.dart';
 import '../../../offline/presentation/offline_server_mismatch_banner.dart';
 import '../../../offline/presentation/offline_view_loading.dart';
 import '../../../offline/presentation/server_unreachable_banner.dart';
+import '../../../quick_open/presentation/unified_search/phone_search_view.dart';
+import '../../../quick_open/presentation/unified_search/search_tips.dart';
+import '../../../settings/presentation/appearance/widgets/eink_mode/eink_mode_settings.dart';
 import '../../../settings/presentation/library/widgets/persistent_search_bar/persistent_search_bar.dart';
 import '../../../settings/presentation/syncyomi/syncyomi_sync.dart';
+import '../../data/default_category.dart';
 import '../../domain/category/category_model.dart';
 import '../../domain/library_group.dart';
 import '../category/controller/edit_category_controller.dart';
 import 'category_manga_list.dart';
+import 'controller/category_library_options.dart';
 import 'controller/library_controller.dart';
 import 'controller/library_grouping.dart';
 import 'controller/library_manga_list.dart';
+import 'widgets/category_tab_strip.dart';
+import 'widgets/desktop_library_toolbar.dart';
+import 'widgets/library_cover_size_slider.dart';
 import 'widgets/library_manga_grid_view.dart';
 import 'widgets/library_manga_organizer.dart';
+import 'widgets/library_random_entry.dart';
 import 'widgets/library_sections_view.dart';
 
-/// Wraps a library Scaffold body so the offline server-mismatch banner sits
-/// below the app bar (inside the Scaffold), not floating over the status bar.
-/// [grouped] picks what the banner's Retry re-asks for: the two library screens
-/// draw their tabs from different providers, and refreshing the other one left
-/// the content stale while the banner vanished.
-Widget _libraryBody(WidgetRef ref, Widget body, {bool grouped = false}) =>
-    Column(
-      children: [
-        ServerUnreachableBanner(
-          onRetry: () => ref.invalidate(
-            grouped ? libraryGroupedTabsProvider : categoryControllerProvider,
-          ),
-        ),
-        const OfflineServerMismatchBanner(),
-        Expanded(child: body),
-      ],
-    );
+/// Keeps the mismatch banner inside the body; [grouped] chooses the provider Retry refreshes.
+/// [header] stays fixed below banners.
+Widget _libraryBody(
+  WidgetRef ref,
+  Widget body, {
+  bool grouped = false,
+  Widget? header,
+}) => Column(
+  children: [
+    ServerUnreachableBanner(
+      onRetry: () => ref.invalidate(
+        grouped ? libraryGroupedTabsProvider : categoryControllerProvider,
+      ),
+    ),
+    const OfflineServerMismatchBanner(),
+    ?header,
+    Expanded(child: body),
+  ],
+);
 
-/// Categories as headers-style sections. Id 0 is Default/uncategorised.
-List<LibrarySection> _categorySections(List<CategoryDto> categories) => [
-  for (final c in categories)
-    (id: c.id.getValueOnNullOrNegative(), name: c.name),
+typedef _LibraryTab = ({int id, String name, CategoryDto? category});
+
+List<_LibraryTab> _defaultLibraryTabs(
+  BuildContext context,
+  WidgetRef ref,
+  List<CategoryDto> shown, {
+  required LibraryGroupStyle style,
+}) {
+  final visibleCount =
+      (ref.watch(visibleCategoryListProvider).value ?? shown).length;
+  final includeAll = shouldShowAllCategoryTab(
+    enabled: ref.watch(showAllCategoryTabProvider).ifNull(true),
+    style: style,
+    visibleCount: visibleCount,
+  );
+  return [
+    if (includeAll)
+      (id: kAllCategoryId, name: context.l10n.all, category: null),
+    for (final c in shown)
+      (id: c.id.getValueOnNullOrNegative(), name: c.name, category: c),
+  ];
+}
+
+List<LibrarySection> _tabSections(List<_LibraryTab> tabs) => [
+  for (final t in tabs) (id: t.id, name: t.name),
 ];
 
-/// Grouped tabs as headers-style sections.
 List<LibrarySection> _groupSections(List<GroupedTab> tabs) => [
   for (final t in tabs) (id: t.id, name: t.name),
 ];
 
-/// Picks [TabBarView] vs [LibrarySectionsView]. Only continuous Section-Headers
-/// gets the sections view; every other combination is paginated.
 bool _useTabs(LibraryGroupStyle style, bool showAllCategories) =>
     style == LibraryGroupStyle.tabs || !showAllCategories;
 
-/// The floating tab strip is Tabs-mode's own affordance; Section-Headers mode
-/// carries section identity in its headers instead.
+Widget _organizerButton() => Builder(
+  builder: (context) => LibraryOrganizerButton(
+    onPressed: () => _openLibraryOrganizer(context),
+  ),
+);
+
+Widget _libraryPageLayout(Widget? tabStrip, Widget child) =>
+    DesktopPageLayoutScope(
+      layout: tabStrip == null
+          ? DesktopPageLayout.standard
+          : DesktopPageLayout.header,
+      child: child,
+    );
+
+Widget? _desktopLibraryStrip(
+  BuildContext context,
+  WidgetRef ref, {
+  required bool showTabs,
+  List<({int id, String name})>? categoryTabs,
+  List<GroupedTab>? groupedTabs,
+}) {
+  final showSlider = showLibraryCoverSizeSlider(context, ref);
+  if (!showTabs && !showSlider) return null;
+  final trailing = showSlider ? const LibraryCoverSizeSlider() : null;
+  final trailingWidth = showSlider ? kLibraryCoverSizeSliderWidth : 0.0;
+  final Widget strip;
+  if (!showTabs) {
+    strip = CategoryTabStrip(
+      tabs: const [],
+      trailing: trailing,
+      trailingWidth: trailingWidth,
+    );
+  } else if (categoryTabs != null) {
+    strip = DefaultCategoryTabStrip(
+      tabs: categoryTabs,
+      trailing: trailing,
+      trailingWidth: trailingWidth,
+    );
+  } else {
+    strip = GroupedCategoryTabStrip(
+      groupedTabs: groupedTabs!,
+      trailing: trailing,
+      trailingWidth: trailingWidth,
+    );
+  }
+  return DesktopPageHeader(child: strip);
+}
+
 bool _showTabBar(LibraryGroupStyle style, bool categoryTabsOn) =>
     style == LibraryGroupStyle.tabs && categoryTabsOn;
 
-/// Paginated Section-Headers has no floating strip, so each page grows its own
-/// non-sticky header.
 bool _showInlineHeaders(LibraryGroupStyle style, bool showAllCategories) =>
     style == LibraryGroupStyle.headers && !showAllCategories;
 
-/// The library body for the active group style: a page per group behind the tab
-/// strip, or one continuous scroll with a sticky header per group.
 Widget _groupedBody({
   required bool useTabs,
   required List<LibrarySection> sections,
   required bool byCategory,
   required bool showCounts,
   required List<Widget> Function() tabViews,
-}) => Padding(
-  padding: KEdgeInsets.h8.size,
-  child: useTabs
-      ? Builder(
-          // Every tab's CustomScrollView shares the ambient
-          // PrimaryScrollController, so desktop's auto-Scrollbar throws
-          // "attached to more than one ScrollPosition" once two tabs are alive.
-          // Dropping the scrollbar removes the reader; scrolling is untouched.
-          builder: (context) => ScrollConfiguration(
-            behavior: ScrollConfiguration.of(
-              context,
-            ).copyWith(scrollbars: false),
-            child: TabBarView(children: tabViews()),
+}) => Consumer(
+  builder: (context, ref, _) => Padding(
+    padding: context.usesDesktopShell ? EdgeInsets.zero : KEdgeInsets.h8.size,
+    child: useTabs
+        ? Builder(
+            builder: (context) {
+              final tabs = tabViews();
+              final swipeable = !ref.watch(eInkModeProvider).ifNull();
+              if (!context.usesDesktopShell) {
+                // Tabs share the ambient controller here; scrollbars would attach to multiple positions.
+                return ScrollConfiguration(
+                  behavior: ScrollConfiguration.of(
+                    context,
+                  ).copyWith(scrollbars: false),
+                  child: TouchTabPager(swipeable: swipeable, children: tabs),
+                );
+              }
+              return TouchTabPager(
+                swipeable: swipeable,
+                children: [for (final tab in tabs) _TabScrollHost(child: tab)],
+              );
+            },
+          )
+        : LibrarySectionsView(
+            sections: sections,
+            byCategory: byCategory,
+            showCounts: showCounts,
           ),
-        )
-      : LibrarySectionsView(
-          sections: sections,
-          byCategory: byCategory,
-          showCounts: showCounts,
-        ),
+  ),
 );
+
+/// Gives each desktop tab its own controller so the scrollbar attaches to only one position.
+class _TabScrollHost extends HookWidget {
+  const _TabScrollHost({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = useScrollController();
+    return PrimaryScrollController(controller: controller, child: child);
+  }
+}
+
+/// Remembers the selected category so a rebuilt tab bar keeps it when still shown.
+class _TabSelectionScope extends HookConsumerWidget {
+  const _TabSelectionScope({
+    required this.tabs,
+    required this.selected,
+    required this.child,
+  });
+
+  final List<_LibraryTab> tabs;
+  final ObjectRef<int> selected;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final controller = DefaultTabController.of(context);
+    final tabKey = tabs.map((t) => t.id).join(',');
+    useEffect(() {
+      void onChange() {
+        if (controller.index < tabs.length) {
+          selected.value = tabs[controller.index].id;
+          final id = selected.value;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (context.mounted) {
+              ref.read(libraryActiveCategoryProvider.notifier).update(id);
+            }
+          });
+        }
+      }
+
+      controller.addListener(onChange);
+      onChange();
+      return () => controller.removeListener(onChange);
+    }, [controller, tabKey]);
+    return child;
+  }
+}
+
+@visibleForTesting
+DateTime Function() libraryResumeClock = DateTime.now;
 
 class LibraryScreen extends HookConsumerWidget {
   const LibraryScreen({super.key, required this.categoryId});
@@ -123,17 +263,11 @@ class LibraryScreen extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final groupType =
         ref.watch(libraryGroupTypeProvider) ?? kDefaultLibraryGroupType;
+    // Tabs mount their lists only once categories have loaded; asking for the
+    // library here runs both queries side by side instead of one after the other.
+    ref.listen(libraryMangaListProvider, (_, _) {});
 
-    // Standing rule: whenever ANY library update finishes (pull-triggered,
-    // menu-triggered, or server-scheduled), re-read the library so the new
-    // chapters it found appear without a manual refresh. Tracks the last
-    // known running state and fires on the running→idle edge, ignoring the
-    // transient null frames a socket reconnect emits.
-    //
-    // Seeded from the socket's current value so an update already in progress
-    // when this widget mounts (e.g. user navigates to Library mid-update)
-    // correctly triggers the invalidate when it finishes, instead of missing
-    // the true→false edge because lastRunning started at false.
+    // Seed from the current socket state; refresh on running→idle and ignore reconnect nulls.
     final lastRunning = useRef<bool>(
       ref.read(updateRunningSocketProvider).value ?? false,
     );
@@ -146,59 +280,132 @@ class LibraryScreen extends HookConsumerWidget {
       lastRunning.value = running;
     });
 
+    final backgroundedAt = useRef<DateTime?>(null);
+    useOnAppLifecycleStateChange((_, current) {
+      if (current == AppLifecycleState.paused ||
+          current == AppLifecycleState.hidden) {
+        backgroundedAt.value ??= libraryResumeClock();
+        return;
+      }
+      if (current != AppLifecycleState.resumed) return;
+      final since = backgroundedAt.value;
+      backgroundedAt.value = null;
+      if (shouldRefreshLibraryOnResume(
+        backgroundedAt: since,
+        now: libraryResumeClock(),
+        offline:
+            ref.read(viewOfflineNowProvider) ||
+            ref.read(serverUnreachableProvider),
+        needsReauth: ref.read(needsReauthProvider),
+      )) {
+        ref.invalidate(libraryMangaListProvider);
+      }
+    });
+
     return groupType == LibraryGroup.byDefault
         ? _DefaultLibraryScreen(categoryId: categoryId)
         : _GroupedLibraryScreen(groupType: groupType);
   }
 }
 
-// ─────────────────── shared pieces ───────────────────────────────────────────
 
-/// Re-reads the library once a SyncYomi sync this app started or watched run
-/// finishes: the sync may have added entries or moved them between categories.
+/// Refreshes the library after a watched SyncYomi sync may have changed entries or categories.
 void _refreshLibraryAfterSync(WidgetRef ref) {
   ref.invalidate(libraryMangaListProvider);
   ref.invalidate(categoryControllerProvider);
 }
 
-/// Filter/sort/display organizer button: end-drawer on tablets, bottom sheet
-/// on phones.
-Widget _organizerButton() => Builder(
-  builder: (context) => IconButton(
-    onPressed: () {
-      if (context.isTablet) {
-        Scaffold.of(context).openEndDrawer();
-      } else {
-        showModalBottomSheet(
-          context: context,
-          isScrollControlled: true,
-          shape: RoundedRectangleBorder(
-            borderRadius: KBorderRadius.rT16.radius,
-          ),
-          clipBehavior: Clip.hardEdge,
-          // The organizer sizes itself to the active tab's content
-          // (capped at 72% height), so no fixed-height wrapper.
-          builder: (_) => const LibraryMangaOrganizer(),
-          sheetAnimationStyle: context.motionStyle,
+Widget _einkLibraryRefreshButton(BuildContext context, WidgetRef ref) =>
+    IconButton(
+      tooltip: context.l10n.refresh,
+      icon: const Icon(FluentIcons.arrow_clockwise_24_regular),
+      onPressed: () {
+        ref.read(viewOfflineNowProvider.notifier).set(false);
+        ref.read(serverUnreachableProvider.notifier).set(false);
+        ref.read(updateOptimisticProvider.notifier).arm();
+        unawaited(
+          ref
+              .read(updatesRepositoryProvider)
+              .fetchUpdates()
+              .catchError((Object _) {}),
         );
-      }
-    },
-    icon: const Icon(Icons.filter_list_rounded),
+        ref.invalidate(categoryControllerProvider);
+        ref.invalidate(libraryMangaListProvider);
+      },
+    );
+
+void _openLibraryOrganizer(BuildContext context) {
+  if (!context.mounted) return;
+  if (context.windowSizeClass >= WindowSizeClass.medium) {
+    Scaffold.of(context).openEndDrawer();
+  } else {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: context.theme.bottomSheetTheme.shape ??
+          RoundedRectangleBorder(borderRadius: KBorderRadius.rT16.radius),
+      clipBehavior: Clip.hardEdge,
+      builder: (_) => const LibraryMangaOrganizer(),
+      sheetAnimationStyle: context.motionStyle,
+    );
+  }
+}
+
+/// Build under DefaultTabController so the toolbar and strip share the body's tab index.
+Widget _desktopLibraryHeader({
+  required VoidCallback onOpenOrganizer,
+  required List<Widget> trailing,
+  Widget? tabStrip,
+}) => Builder(
+  builder: (context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      DesktopLibraryToolbar(
+        onOpenOrganizer: onOpenOrganizer,
+        trailing: trailing,
+      ),
+      ?tabStrip,
+    ],
   ),
 );
 
-/// Whether the inline search bar (located via [searchBarKey]) has scrolled out
-/// of the viewport, meaning the pinned app bar should host the search field
-/// instead.
-///
-/// Evaluated defensively:
-///  - a missing or zero-height bar (the library is still loading, so
-///    [_LibrarySearchBar] collapsed) is never "hidden" — reporting hidden then
-///    leaves the app-bar field up while the inline bar reappears at offset 0,
-///    showing both bars at once (the pull-to-refresh glitch);
-///  - re-evaluated after every build, not only on scroll events, because a
-///    refresh can change the header extent (clamping the offset) without
-///    emitting any further scroll notification.
+/// Empty and error states still need the desktop bar; random entry needs a library to pick from.
+Widget _emptyLibraryTopBarSlot(WidgetRef ref, {required Widget child}) {
+  final trailing = <Widget>[
+    SyncYomiSyncButton(onSynced: () => _refreshLibraryAfterSync(ref)),
+    UpdateStatusPopupMenu(getCategory: () => null, showDuplicatesButton: true),
+  ];
+  return Builder(
+    builder: (context) {
+      if (!context.usesDesktopShell) return child;
+      return Scaffold(
+        endDrawerEnableOpenDragGesture: false,
+        endDrawer: Drawer(
+          width: kDrawerWidth,
+          shape: context.theme.drawerTheme.shape ?? const RoundedRectangleBorder(),
+          child: const LibraryMangaOrganizer(),
+        ),
+        body: Builder(
+          builder: (context) => TopBarSlot(
+            content: DesktopLibraryToolbar(
+              onOpenOrganizer: () => _openLibraryOrganizer(context),
+              trailing: trailing,
+            ),
+            minWidth: libraryTopBarSlotMinWidth(trailing.length),
+            preferredWidth: libraryTopBarSlotPreferredWidth(
+              context,
+              trailing.length,
+            ),
+            child: child,
+          ),
+        ),
+      );
+    },
+  );
+}
+
+/// Recheck after builds as refresh can change header extent without a scroll event.
+/// Missing or zero-height search bars are not hidden; this avoids two visible fields.
 bool _useIsSearchBarHidden(
   ScrollController controller,
   GlobalKey searchBarKey,
@@ -224,7 +431,6 @@ bool _useIsSearchBarHidden(
   return isHidden.value;
 }
 
-// ─────────────────── BY_DEFAULT (unchanged behaviour) ───────────────────────
 
 class _DefaultLibraryScreen extends ConsumerWidget {
   const _DefaultLibraryScreen({required this.categoryId});
@@ -237,8 +443,6 @@ class _DefaultLibraryScreen extends ConsumerWidget {
       : _DefaultLibraryToggledSearch(categoryId: categoryId);
 }
 
-/// Default layout (setting off): the search field lives behind the app-bar
-/// search button, Mihon/Komikku style.
 class _DefaultLibraryToggledSearch extends HookConsumerWidget {
   const _DefaultLibraryToggledSearch({required this.categoryId});
   final int categoryId;
@@ -246,8 +450,14 @@ class _DefaultLibraryToggledSearch extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final toast = ref.watch(toastProvider);
-    final categoryList = ref.watch(visibleCategoryListProvider);
+    final categoryList = ref.watch(libraryShownCategoryListProvider);
     final searchToggled = useState(false);
+    final selectedId = useRef(categoryId);
+    final scaffoldKey = useMemoized(GlobalKey<ScaffoldState>.new);
+    useEffect(() {
+      selectedId.value = categoryId;
+      return null;
+    }, [categoryId]);
     final style =
         ref.watch(libraryGroupStyleKeyProvider) ?? LibraryGroupStyle.tabs;
     final categoryTabsOn = ref.watch(categoryTabsProvider).ifNull(true);
@@ -255,13 +465,16 @@ class _DefaultLibraryToggledSearch extends HookConsumerWidget {
         .watch(sectionHeadersShowAllCategoriesProvider)
         .ifNull(false);
     final useTabs = _useTabs(style, showAllCategories);
-    final showTabBar = _showTabBar(style, categoryTabsOn);
-    final showInlineHeaders = _showInlineHeaders(style, showAllCategories);
+    final eInkTabs = useTabs && ref.watch(eInkModeProvider).ifNull();
+    final showTabBar = eInkTabs || _showTabBar(style, categoryTabsOn);
+    final showInlineHeaders =
+        !eInkTabs && _showInlineHeaders(style, showAllCategories);
     final showCounts = ref.watch(categoryNumberOfItemsProvider).ifNull(false);
-    // Show the search bar when the user opens it OR when a query was set
-    // programmatically (tapping a tag → Search opens the library on that tag).
+    final phone = context.windowSizeClass == WindowSizeClass.compact;
     final showSearch =
         searchToggled.value || ref.watch(libraryQueryProvider).isNotBlank;
+    final desktop = context.usesDesktopShell;
+    final topBar = showsMergedTopBar(context);
     useEffect(() {
       categoryList.showToastOnError(toast, withMicrotask: true);
       return;
@@ -273,166 +486,218 @@ class _DefaultLibraryToggledSearch extends HookConsumerWidget {
       offlineEscapeHatch: true,
       (data) {
         if (data.isBlank) {
-          return Emoticons(
-            title: context.l10n.noVisibleCategories,
-            button: TextButton(
-              onPressed: () => const EditCategoriesRoute().push(context),
-              child: Text(context.l10n.categories),
+          return _emptyLibraryTopBarSlot(
+            ref,
+            child: Emoticons(
+              title: context.l10n.noVisibleCategories,
+              button: TextButton(
+                onPressed: () => const EditCategoriesRoute().push(context),
+                child: Text(context.l10n.categories),
+              ),
             ),
           );
         } else {
+          final tabs = _defaultLibraryTabs(
+            context,
+            ref,
+            data!,
+            style: style,
+          );
+          final sections = _tabSections(tabs);
           return DefaultTabController(
-            // Key on the category set so the controller fully rebuilds instead
-            // of swapping its length in place — the same fix as the grouped
-            // view below. A slow/reconnecting server fetch can replace a
-            // cached category list with a differently-sized live one after the
-            // tab bar is already showing; swapping the length while a drag is
-            // active on the old controller left its disposed AnimationController
-            // wired to a live gesture, crashing with a null-check in
-            // _TabBarState._handleTabControllerAnimationTick.
-            key: ValueKey('categories-${data!.map((c) => c.id).join(',')}'),
-            length: data.length,
+            // Recreate the controller when categories change; active drags must not retain disposed animations.
+            key: ValueKey('categories-${tabs.map((c) => c.id).join(',')}'),
+            length: tabs.length,
             animationDuration: context.reduceMotion
                 ? Duration.zero
                 : kTabScrollDuration,
-            // The route param is a category ID (e.g. from quick-search), not a
-            // positional tab index — the visible list filters out empty/hidden
-            // categories, so id != index. Select the tab whose category matches
-            // the id, falling back to the first tab if it isn't visible (#284).
-            initialIndex: max(0, data.indexWhere((c) => c.id == categoryId)),
+            // Route params are category IDs, not visible-tab indices; hidden/empty categories shift positions.
+            initialIndex: max(
+              0,
+              tabs.indexWhere((c) => c.id == selectedId.value),
+            ),
             child: Scaffold(
-              appBar: AppBar(
-                title: !showSearch
-                    ? _LibraryTitle(sections: _categorySections(data))
-                    // SearchField no longer pads itself; keep the pre-refactor
-                    // inset and large-tablet width cap here.
-                    : SizedBox(
-                        width: context.isLargeTablet
-                            ? context.widthScale(scale: .5)
-                            : null,
-                        child: Padding(
-                          padding: KEdgeInsets.h16v4.size,
-                          child: SearchField(
-                            initialText: ref.read(libraryQueryProvider),
-                            highlightDsl: true,
-                            // Only grab focus when the user opened search; a
-                            // tag-set query shows results without popping the
-                            // keyboard.
-                            autofocus: searchToggled.value,
-                            onChanged: (val) => ref
-                                .read(libraryQueryProvider.notifier)
-                                .update(val),
-                            onClose: () => searchToggled.value = false,
-                            actions: [
-                              IconButton(
-                                icon: const Icon(Icons.help_outline_rounded),
-                                tooltip: context.l10n.searchTips,
-                                onPressed: () => showSearchTips(context),
-                              ),
-                              Consumer(
-                                builder: (context, ref, child) => IconButton(
-                                  icon: const Icon(
-                                    Icons.travel_explore_rounded,
-                                  ),
-                                  tooltip: context.l10n.globalSearch,
-                                  onPressed:
-                                      ref.watch(libraryQueryProvider).isNotBlank
-                                      ? () => openGlobalSearch(
-                                          context,
-                                          query: ref.read(libraryQueryProvider),
-                                        )
-                                      : null,
+              key: scaffoldKey,
+              appBar: desktop
+                  ? null
+                  : AppBar(
+                      title: phone || !showSearch
+                          ? _LibraryTitle(sections: sections)
+                          : SizedBox(
+                              width: context.windowSizeClass >=
+                                      WindowSizeClass.expanded
+                                  ? context.widthScale(scale: .5)
+                                  : null,
+                              child: Padding(
+                                padding: KEdgeInsets.h16v4.size,
+                                child: SearchField(
+                                  initialText: ref.read(libraryQueryProvider),
+                                  highlightDsl: true,
+                                  // Programmatic tag searches must not steal focus and open the keyboard.
+                                  autofocus: searchToggled.value,
+                                  onChanged: (val) => ref
+                                      .read(libraryQueryProvider.notifier)
+                                      .update(val),
+                                  onClose: () => searchToggled.value = false,
+                                  actions: [
+                                    IconButton(
+                                      icon: const Icon(
+                                        FluentIcons.question_circle_24_regular,
+                                      ),
+                                      tooltip: context.l10n.searchTips,
+                                      onPressed: () => showSearchTips(context),
+                                    ),
+                                  ],
                                 ),
                               ),
+                            ),
+                      actions: showSearch && !phone
+                          ? const [SizedBox.shrink()]
+                          : [
+                              if (phone) ...[
+                                const PhoneSearchClearFilter(
+                                  origin: PhoneSearchOrigin.library,
+                                ),
+                                const PhoneSearchEntry(
+                                  origin: PhoneSearchOrigin.library,
+                                ),
+                              ] else
+                                IconButton(
+                                  onPressed: () => searchToggled.value = true,
+                                  icon: const Icon(FluentIcons.search_24_regular),
+                                ),
+                              _organizerButton(),
+                              SyncYomiSyncButton(
+                                onSynced: () => _refreshLibraryAfterSync(ref),
+                              ),
+                              Builder(
+                                builder: (context) {
+                                  return UpdateStatusPopupMenu(
+                                    // Section headers and All have no single category, so update the whole library.
+                                    getCategory: () =>
+                                        useTabs && tabs.isNotEmpty
+                                        ? tabs[DefaultTabController.of(
+                                            context,
+                                          ).index].category
+                                        : null,
+                                    showDuplicatesButton: true,
+                                  );
+                                },
+                              ),
                             ],
-                          ),
-                        ),
-                      ),
-                bottom: showTabBar && data.length.isGreaterThan(1)
-                    ? TabBar(
-                        isScrollable: true,
-                        tabs: data
-                            .map((e) => _CategoryTab(category: e))
-                            .toList(),
-                        dividerColor: Colors.transparent,
-                      )
-                    : null,
-                actions: showSearch
-                    ? const [SizedBox.shrink()]
-                    : [
-                        IconButton(
-                          onPressed: () => searchToggled.value = true,
-                          icon: const Icon(Icons.search_rounded),
-                        ),
-                        _organizerButton(),
-                        SyncYomiSyncButton(
-                          onSynced: () => _refreshLibraryAfterSync(ref),
-                        ),
-                        Builder(
-                          builder: (context) {
-                            return UpdateStatusPopupMenu(
-                              // Section-headers style has no "current" tab, so
-                              // the menu targets the whole library there.
-                              getCategory: () => useTabs && data.isNotBlank
-                                  ? data[DefaultTabController.of(context).index]
-                                  : null,
-                              showDuplicatesButton: true,
-                            );
-                          },
-                        ),
-                      ],
-              ),
+                    ),
               endDrawerEnableOpenDragGesture: false,
-              endDrawer: const Drawer(
+              endDrawer: Drawer(
                 width: kDrawerWidth,
-                shape: RoundedRectangleBorder(),
-                child: LibraryMangaOrganizer(),
+                shape: context.theme.drawerTheme.shape ??
+                    const RoundedRectangleBorder(),
+                child: const LibraryMangaOrganizer(),
               ),
-              body: _libraryBody(
-                ref,
+              body: Builder(
+                builder: (bodyContext) {
+                  // Capture this controller: shell-bar content lives outside its DefaultTabController.
+                  final tabController = DefaultTabController.of(bodyContext);
+                  final trailing = <Widget>[
+                    LibraryRandomEntryButton(libraryContext: bodyContext),
+                    SyncYomiSyncButton(
+                      onSynced: () => _refreshLibraryAfterSync(ref),
+                    ),
+                    UpdateStatusPopupMenu(
+                      // Section headers and All have no single category, so update the whole library.
+                      getCategory: () => useTabs && tabs.isNotEmpty
+                          ? tabs[tabController.index].category
+                          : null,
+                      showDuplicatesButton: true,
+                    ),
+                  ];
+                  final tabStrip = _desktopLibraryStrip(
+                    bodyContext,
+                    ref,
+                    showTabs: showTabBar && tabs.length.isGreaterThan(1),
+                    categoryTabs: sections,
+                  );
+                  final slot = TopBarSlot(
+                    content: DesktopLibraryToolbar(
+                      onOpenOrganizer: () => _openLibraryOrganizer(bodyContext),
+                      trailing: trailing,
+                    ),
+                    minWidth: libraryTopBarSlotMinWidth(trailing.length),
+                    preferredWidth: libraryTopBarSlotPreferredWidth(
+                      bodyContext,
+                      trailing.length,
+                    ),
+                    child: _libraryBody(
+                    ref,
+                    header: topBar
+                        ? tabStrip
+                        : desktop
+                        ? _desktopLibraryHeader(
+                            onOpenOrganizer: () =>
+                                _openLibraryOrganizer(bodyContext),
+                            trailing: trailing,
+                            tabStrip: tabStrip,
+                          )
+                        : showTabBar && tabs.length.isGreaterThan(1)
+                        ? TabBar(
+                            isScrollable: true,
+                            tabs: tabs
+                                .map((e) => _CategoryTab(id: e.id, name: e.name))
+                                .toList(),
+                            dividerColor: Colors.transparent,
+                          )
+                        : null,
                 _groupedBody(
                   useTabs: useTabs,
-                  sections: _categorySections(data),
+                  sections: sections,
                   byCategory: true,
                   showCounts: showCounts,
-                  tabViews: () => data.map((e) {
-                    final id = e.id.getValueOnNullOrNegative();
+                  tabViews: () => tabs.map((e) {
                     final content = CategoryMangaList(
-                      key: ValueKey(id),
-                      categoryId: id,
+                      key: ValueKey(e.id),
+                      categoryId: e.id,
                     );
                     return showInlineHeaders
                         ? _PagedSection(
-                            key: ValueKey(id),
-                            section: (id: id, name: e.name),
+                            key: ValueKey(e.id),
+                            section: (id: e.id, name: e.name),
                             byCategory: true,
                             showCount: showCounts,
                             child: content,
                           )
                         : content;
                   }).toList(),
-                ),
-              ),
+                    ),
+                  ),
+                );
+                  return _TabSelectionScope(
+                    tabs: tabs,
+                    selected: selectedId,
+                    child: _libraryPageLayout(tabStrip, slot),
+                  );
+              },
+            ),
             ),
           );
         }
       },
       refresh: () {
-        // A manual retry means "try the server again" — drop the offline pin.
         ref.read(viewOfflineNowProvider.notifier).set(false);
         ref.read(serverUnreachableProvider.notifier).set(false);
         ref.invalidate(categoryControllerProvider);
       },
-      wrapper: (body) => Scaffold(
-        appBar: AppBar(title: Text(context.l10n.library)),
-        body: _libraryBody(ref, body),
+      wrapper: (body) => _emptyLibraryTopBarSlot(
+        ref,
+        child: Scaffold(
+          appBar: showsMergedTopBar(context)
+              ? null
+              : AppBar(title: Text(context.l10n.library)),
+          body: _libraryBody(ref, body),
+        ),
       ),
     );
   }
 }
 
-/// Opt-in layout (More → Settings → Library): the search bar is always visible
-/// under the app bar and sticks into it when scrolled away, Yokai/J2K style.
 class _DefaultLibraryStickySearch extends HookConsumerWidget {
   const _DefaultLibraryStickySearch({required this.categoryId});
   final int categoryId;
@@ -440,9 +705,15 @@ class _DefaultLibraryStickySearch extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final toast = ref.watch(toastProvider);
-    final categoryList = ref.watch(visibleCategoryListProvider);
+    final categoryList = ref.watch(libraryShownCategoryListProvider);
+    final selectedId = useRef(categoryId);
+    useEffect(() {
+      selectedId.value = categoryId;
+      return null;
+    }, [categoryId]);
     final scrollController = useScrollController();
     final searchBarKey = useMemoized(() => GlobalKey());
+    final scaffoldKey = useMemoized(GlobalKey<ScaffoldState>.new);
     final isSearchBarHidden = _useIsSearchBarHidden(
       scrollController,
       searchBarKey,
@@ -459,13 +730,18 @@ class _DefaultLibraryStickySearch extends HookConsumerWidget {
       offlineEscapeHatch: true,
       (data) {
         if (data.isBlank) {
-          return Scaffold(
-            appBar: AppBar(title: Text(context.l10n.library)),
-            body: Emoticons(
-              title: context.l10n.noVisibleCategories,
-              button: TextButton(
-                onPressed: () => const EditCategoriesRoute().push(context),
-                child: Text(context.l10n.categories),
+          return _emptyLibraryTopBarSlot(
+            ref,
+            child: Scaffold(
+              appBar: showsMergedTopBar(context)
+                  ? null
+                  : AppBar(title: Text(context.l10n.library)),
+              body: Emoticons(
+                title: context.l10n.noVisibleCategories,
+                button: TextButton(
+                  onPressed: () => const EditCategoriesRoute().push(context),
+                  child: Text(context.l10n.categories),
+                ),
               ),
             ),
           );
@@ -478,43 +754,128 @@ class _DefaultLibraryStickySearch extends HookConsumerWidget {
             .watch(sectionHeadersShowAllCategoriesProvider)
             .ifNull(false);
         final useTabs = _useTabs(style, showAllCategories);
-        final showInlineHeaders = _showInlineHeaders(style, showAllCategories);
+        final eInkTabs = useTabs && ref.watch(eInkModeProvider).ifNull();
+        final showInlineHeaders =
+            !eInkTabs && _showInlineHeaders(style, showAllCategories);
         final showCounts = ref
             .watch(categoryNumberOfItemsProvider)
             .ifNull(false);
-        final showTabs = data!.length > 1 && _showTabBar(style, categoryTabsOn);
+        final tabs = _defaultLibraryTabs(
+          context,
+          ref,
+          data!,
+          style: style,
+        );
+        final sections = _tabSections(tabs);
+        final showTabs =
+            tabs.length > 1 &&
+            (eInkTabs || _showTabBar(style, categoryTabsOn));
+        final desktop = context.usesDesktopShell;
+        final topBar = showsMergedTopBar(context);
+        final phone = context.windowSizeClass == WindowSizeClass.compact;
+        final einkMode = ref.watch(eInkModeProvider).ifNull();
 
         return DefaultTabController(
-          // See the matching comment on the toggled-search variant above: keys
-          // the controller to the category set so it fully rebuilds instead of
-          // swapping its length under an in-flight drag.
-          key: ValueKey('categories-${data.map((c) => c.id).join(',')}'),
-          length: data.length,
+          // Recreate the controller when categories change; active drags must not retain disposed animations.
+          key: ValueKey('categories-${tabs.map((c) => c.id).join(',')}'),
+          length: tabs.length,
           animationDuration: context.reduceMotion
               ? Duration.zero
               : kTabScrollDuration,
-          // The route param is a category ID (e.g. from quick-search), not a
-          // positional tab index — the visible list filters out empty/hidden
-          // categories, so id != index. Select the tab whose category matches
-          // the id, falling back to the first tab if it isn't visible (#284).
-          initialIndex: max(0, data.indexWhere((c) => c.id == categoryId)),
+          // Route params are category IDs, not visible-tab indices; hidden/empty categories shift positions.
+          initialIndex: max(
+            0,
+            tabs.indexWhere((c) => c.id == selectedId.value),
+          ),
           child: Scaffold(
+            key: scaffoldKey,
             endDrawerEnableOpenDragGesture: false,
-            endDrawer: const Drawer(
+            endDrawer: Drawer(
               width: kDrawerWidth,
-              shape: RoundedRectangleBorder(),
-              child: LibraryMangaOrganizer(),
+              shape: context.theme.drawerTheme.shape ??
+                  const RoundedRectangleBorder(),
+              child: const LibraryMangaOrganizer(),
             ),
-            body: NestedScrollView(
-              controller: scrollController,
-              headerSliverBuilder: (context, innerBoxIsScrolled) {
+            body: Builder(
+              builder: (bodyContext) {
+                // Capture this controller: shell-bar content lives outside its DefaultTabController.
+                final tabController = DefaultTabController.of(bodyContext);
+                final trailing = <Widget>[
+                  LibraryRandomEntryButton(libraryContext: bodyContext),
+                  SyncYomiSyncButton(
+                    onSynced: () => _refreshLibraryAfterSync(ref),
+                  ),
+                  UpdateStatusPopupMenu(
+                    getCategory: () => useTabs && tabs.isNotEmpty
+                        ? tabs[tabController.index].category
+                        : null,
+                    showDuplicatesButton: true,
+                  ),
+                ];
+                final tabStrip = _desktopLibraryStrip(
+                  bodyContext,
+                  ref,
+                  showTabs: showTabs,
+                  categoryTabs: sections,
+                );
+                final slot = TopBarSlot(
+                  content: DesktopLibraryToolbar(
+                    onOpenOrganizer: () => _openLibraryOrganizer(bodyContext),
+                    trailing: trailing,
+                  ),
+                  minWidth: libraryTopBarSlotMinWidth(trailing.length),
+                  preferredWidth: libraryTopBarSlotPreferredWidth(
+                    bodyContext,
+                    trailing.length,
+                  ),
+                  child: NestedScrollView(
+                    controller: scrollController,
+                    physics: einkMode
+                        ? const NeverScrollableScrollPhysics()
+                        : null,
+                    headerSliverBuilder: (context, innerBoxIsScrolled) {
+                      if (topBar) {
+                        if (tabStrip == null) return [];
+                        return [
+                          SliverPersistentHeader(
+                            pinned: true,
+                            delegate: _SliverFixedHeaderDelegate(
+                              height:
+                                  kCategoryTabStripHeight +
+                                  DesktopPageHeader.gap,
+                              child: tabStrip,
+                            ),
+                          ),
+                        ];
+                      }
+                      if (desktop) {
+                        return [
+                          SliverPersistentHeader(
+                            pinned: true,
+                            delegate: _SliverFixedHeaderDelegate(
+                              height: tabStrip != null ? 64 + 44 : 64,
+                        child: _desktopLibraryHeader(
+                          onOpenOrganizer: () =>
+                              _openLibraryOrganizer(bodyContext),
+                          trailing: trailing,
+                          tabStrip: tabStrip,
+                        ),
+                      ),
+                    ),
+                  ];
+                }
                 return [
                   SliverAppBar(
                     pinned: true,
                     floating: false,
-                    title: isSearchBarHidden
-                        ? const _LibrarySearchBar(inAppBar: true)
-                        : _LibraryTitle(sections: _categorySections(data)),
+                    title: phone || !isSearchBarHidden
+                        ? _LibraryTitle(sections: sections)
+                        : const _LibrarySearchBar(inAppBar: true),
+                    bottom: phone
+                        ? const PhoneSearchBoxBottom(
+                            origin: PhoneSearchOrigin.library,
+                          )
+                        : null,
                     actions: [
                       _organizerButton(),
                       SyncYomiSyncButton(
@@ -523,10 +884,10 @@ class _DefaultLibraryStickySearch extends HookConsumerWidget {
                       Builder(
                         builder: (context) {
                           return UpdateStatusPopupMenu(
-                            // Section-headers style has no "current" tab, so
-                            // the menu targets the whole library there.
-                            getCategory: () => useTabs && data.isNotBlank
-                                ? data[DefaultTabController.of(context).index]
+                            // Section headers and All have no single category, so update the whole library.
+                            getCategory: () => useTabs && tabs.isNotEmpty
+                                ? tabs[DefaultTabController.of(context).index]
+                                    .category
                                 : null,
                             showDuplicatesButton: true,
                           );
@@ -534,54 +895,45 @@ class _DefaultLibraryStickySearch extends HookConsumerWidget {
                       ),
                     ],
                   ),
-                  SliverToBoxAdapter(
-                    child: KeyedSubtree(
-                      key: searchBarKey,
-                      child: const _LibrarySearchBar(inAppBar: false),
-                    ),
-                  ),
-                  if (showTabs)
-                    SliverPersistentHeader(
-                      pinned: true,
-                      delegate: _SliverTabBarDelegate(
-                        TabBar(
-                          isScrollable: true,
-                          tabs: data
-                              .map((e) => _CategoryTab(category: e))
-                              .toList(),
-                          dividerColor: Colors.transparent,
-                        ),
+                  if (!phone)
+                    SliverToBoxAdapter(
+                      child: KeyedSubtree(
+                        key: searchBarKey,
+                        child: const _LibrarySearchBar(inAppBar: false),
                       ),
                     ),
                 ];
               },
-              // This Scaffold has no appBar (the header slivers replace it), so
-              // its body still carries the status-bar padding and the grids
-              // inside would re-apply it as list padding — a dead gap between
-              // the tab bar and the first row. The header slivers consume that
-              // inset; drop it for the body. The Builder matters: removePadding
-              // must start from the MediaQuery inside the Scaffold body slot.
+              // Remove the status-bar inset inside the body MediaQuery; header slivers already consume it.
               body: Builder(
                 builder: (context) => MediaQuery.removePadding(
                   context: context,
                   removeTop: true,
                   child: _libraryBody(
                     ref,
+                    header: !desktop && !topBar && showTabs
+                        ? TabBar(
+                            isScrollable: true,
+                            tabs: tabs
+                                .map((e) => _CategoryTab(id: e.id, name: e.name))
+                                .toList(),
+                            dividerColor: Colors.transparent,
+                          )
+                        : null,
                     _groupedBody(
                       useTabs: useTabs,
-                      sections: _categorySections(data),
+                      sections: sections,
                       byCategory: true,
                       showCounts: showCounts,
-                      tabViews: () => data.map((e) {
-                        final id = e.id.getValueOnNullOrNegative();
+                      tabViews: () => tabs.map((e) {
                         final content = CategoryMangaList(
-                          key: ValueKey(id),
-                          categoryId: id,
+                          key: ValueKey(e.id),
+                          categoryId: e.id,
                         );
                         return showInlineHeaders
                             ? _PagedSection(
-                                key: ValueKey(id),
-                                section: (id: id, name: e.name),
+                                key: ValueKey(e.id),
+                                section: (id: e.id, name: e.name),
                                 byCategory: true,
                                 showCount: showCounts,
                                 child: content,
@@ -593,24 +945,35 @@ class _DefaultLibraryStickySearch extends HookConsumerWidget {
                 ),
               ),
             ),
-          ),
-        );
+          );
+                return _TabSelectionScope(
+                  tabs: tabs,
+                  selected: selectedId,
+                  child: _libraryPageLayout(tabStrip, slot),
+                );
+        },
+      ),
+    ),
+  );
       },
       refresh: () {
-        // A manual retry means "try the server again" — drop the offline pin.
         ref.read(viewOfflineNowProvider.notifier).set(false);
         ref.read(serverUnreachableProvider.notifier).set(false);
         ref.invalidate(categoryControllerProvider);
       },
-      wrapper: (body) => Scaffold(
-        appBar: AppBar(title: Text(context.l10n.library)),
-        body: _libraryBody(ref, body),
+      wrapper: (body) => _emptyLibraryTopBarSlot(
+        ref,
+        child: Scaffold(
+          appBar: showsMergedTopBar(context)
+              ? null
+              : AppBar(title: Text(context.l10n.library)),
+          body: _libraryBody(ref, body),
+        ),
       ),
     );
   }
 }
 
-// ─────────────────── non-default group modes ────────────────────────────────
 
 class _GroupedLibraryScreen extends ConsumerWidget {
   const _GroupedLibraryScreen({required this.groupType});
@@ -623,7 +986,6 @@ class _GroupedLibraryScreen extends ConsumerWidget {
       : _GroupedLibraryToggledSearch(groupType: groupType);
 }
 
-/// Default layout (setting off): search behind the app-bar toggle.
 class _GroupedLibraryToggledSearch extends HookConsumerWidget {
   const _GroupedLibraryToggledSearch({required this.groupType});
   final int groupType;
@@ -640,13 +1002,17 @@ class _GroupedLibraryToggledSearch extends HookConsumerWidget {
         .watch(sectionHeadersShowAllCategoriesProvider)
         .ifNull(false);
     final useTabs = _useTabs(style, showAllCategories);
-    final showTabBar = _showTabBar(style, categoryTabsOn);
-    final showInlineHeaders = _showInlineHeaders(style, showAllCategories);
+    final einkMode = ref.watch(eInkModeProvider).ifNull();
+    final eInkTabs = useTabs && einkMode;
+    final showTabBar = eInkTabs || _showTabBar(style, categoryTabsOn);
+    final showInlineHeaders =
+        !eInkTabs && _showInlineHeaders(style, showAllCategories);
     final showCounts = ref.watch(categoryNumberOfItemsProvider).ifNull(false);
-    // Show the search bar when the user opens it OR when a query was set
-    // programmatically (tapping a tag → Search opens the library on that tag).
+    final phone = context.windowSizeClass == WindowSizeClass.compact;
     final showSearch =
         searchToggled.value || ref.watch(libraryQueryProvider).isNotBlank;
+    final desktop = context.usesDesktopShell;
+    final topBar = showsMergedTopBar(context);
     useEffect(() {
       groupedTabsAsync.showToastOnError(toast, withMicrotask: true);
       return;
@@ -658,95 +1024,180 @@ class _GroupedLibraryToggledSearch extends HookConsumerWidget {
       offlineEscapeHatch: true,
       (tabs) {
         if (tabs.isEmpty) {
-          return Scaffold(
-            appBar: AppBar(title: Text(context.l10n.library)),
-            body: Emoticons(
-              title: context.l10n.noVisibleCategories,
-              button: TextButton(
-                onPressed: () => const EditCategoriesRoute().push(context),
-                child: Text(context.l10n.categories),
+          return _emptyLibraryTopBarSlot(
+            ref,
+            child: Scaffold(
+              appBar: showsMergedTopBar(context)
+                  ? null
+                  : AppBar(title: Text(context.l10n.library)),
+              body: Emoticons(
+                title: context.l10n.noVisibleCategories,
+                button: TextButton(
+                  onPressed: () => const EditCategoriesRoute().push(context),
+                  child: Text(context.l10n.categories),
+                ),
               ),
             ),
           );
         }
         return DefaultTabController(
-          // Key on the tab set so the controller fully rebuilds (resetting the
-          // selected index to 0) when the group mode changes the tab count.
-          // Without this, switching e.g. By Source (many tabs) → By Status
-          // (fewer) leaves the controller's index out of range and it churns
-          // into an infinite rebuild flicker.
+          // Recreate the controller when tab IDs change so the selected index remains valid.
           key: ValueKey('group-$groupType-${tabs.length}'),
           length: tabs.length,
           animationDuration: context.reduceMotion
               ? Duration.zero
               : kTabScrollDuration,
           child: Scaffold(
-            appBar: AppBar(
-              title: !showSearch
-                  ? _LibraryTitle(sections: _groupSections(tabs))
-                  // SearchField no longer pads itself; keep the pre-refactor
-                  // inset and large-tablet width cap here.
-                  : SizedBox(
-                      width: context.isLargeTablet
-                          ? context.widthScale(scale: .5)
-                          : null,
-                      child: Padding(
-                        padding: KEdgeInsets.h16v4.size,
-                        child: SearchField(
-                          initialText: ref.read(libraryQueryProvider),
-                          highlightDsl: true,
-                          autofocus: searchToggled.value,
-                          onChanged: (val) => ref
-                              .read(libraryQueryProvider.notifier)
-                              .update(val),
-                          onClose: () => searchToggled.value = false,
-                          actions: [
+            appBar: desktop
+                ? null
+                : AppBar(
+                    title: phone || !showSearch
+                        ? _LibraryTitle(sections: _groupSections(tabs))
+                        : SizedBox(
+                            width: context.windowSizeClass >=
+                                    WindowSizeClass.expanded
+                                ? context.widthScale(scale: .5)
+                                : null,
+                            child: Padding(
+                              padding: KEdgeInsets.h16v4.size,
+                              child: SearchField(
+                                initialText: ref.read(libraryQueryProvider),
+                                highlightDsl: true,
+                                autofocus: searchToggled.value,
+                                onChanged: (val) => ref
+                                    .read(libraryQueryProvider.notifier)
+                                    .update(val),
+                                onClose: () => searchToggled.value = false,
+                                actions: [
+                                  IconButton(
+                                    icon: const Icon(
+                                      FluentIcons.question_circle_24_regular,
+                                    ),
+                                    tooltip: context.l10n.searchTips,
+                                    onPressed: () => showSearchTips(context),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                    actions: showSearch && !phone
+                        ? const [SizedBox.shrink()]
+                        : [
+                            if (einkMode)
+                              _einkLibraryRefreshButton(context, ref),
+                            if (phone) ...[
+                              const PhoneSearchClearFilter(
+                                origin: PhoneSearchOrigin.library,
+                              ),
+                              const PhoneSearchEntry(
+                                origin: PhoneSearchOrigin.library,
+                              ),
+                            ] else
+                              IconButton(
+                                onPressed: () => searchToggled.value = true,
+                                icon: const Icon(FluentIcons.search_24_regular),
+                              ),
                             IconButton(
-                              icon: const Icon(Icons.help_outline_rounded),
-                              tooltip: context.l10n.searchTips,
-                              onPressed: () => showSearchTips(context),
+                              tooltip: context.l10n.migrationPickSourceTitle,
+                              onPressed: () =>
+                                  const MigrationSourcePickerRoute().push(
+                                    context,
+                                  ),
+                              icon: const Icon(FluentIcons.arrow_swap_24_regular),
+                            ),
+                            _organizerButton(),
+                            Consumer(
+                              builder: (context, ref, _) =>
+                                  PopupMenuButton<void>(
+                                    popUpAnimationStyle:
+                                        context.motionStyle,
+                                    icon: const Icon(
+                                      FluentIcons.more_vertical_24_regular,
+                                    ),
+                                    itemBuilder: (_) => [
+                                      PopupMenuItem<void>(
+                                        onTap: randomLibraryEntryAction(
+                                          context,
+                                          ref,
+                                        ),
+                                        child: ChapterMenuRow(
+                                          icon: FluentIcons
+                                              .arrow_shuffle_24_regular,
+                                          label: context
+                                              .l10n
+                                              .openRandomEntry,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                            ),
+                            SyncYomiSyncButton(
+                              onSynced: () => _refreshLibraryAfterSync(ref),
                             ),
                           ],
-                        ),
-                      ),
-                    ),
-              bottom: showTabBar && tabs.length > 1
-                  ? TabBar(
-                      isScrollable: true,
-                      tabs: tabs
-                          .map((t) => _GroupTab(tab: t, showCount: showCounts))
-                          .toList(),
-                      dividerColor: Colors.transparent,
-                    )
-                  : null,
-              actions: showSearch
-                  ? const [SizedBox.shrink()]
-                  : [
-                      IconButton(
-                        onPressed: () => searchToggled.value = true,
-                        icon: const Icon(Icons.search_rounded),
-                      ),
-                      IconButton(
-                        tooltip: context.l10n.migrationPickSourceTitle,
-                        onPressed: () =>
-                            const MigrationSourcePickerRoute().push(context),
-                        icon: const Icon(Icons.swap_horiz_rounded),
-                      ),
-                      _organizerButton(),
-                      SyncYomiSyncButton(
-                        onSynced: () => _refreshLibraryAfterSync(ref),
-                      ),
-                    ],
-            ),
+                  ),
             endDrawerEnableOpenDragGesture: false,
-            endDrawer: const Drawer(
+            endDrawer: Drawer(
               width: kDrawerWidth,
-              shape: RoundedRectangleBorder(),
-              child: LibraryMangaOrganizer(),
+              shape: context.theme.drawerTheme.shape ??
+                  const RoundedRectangleBorder(),
+              child: const LibraryMangaOrganizer(),
             ),
-            body: _libraryBody(
-              ref,
-              grouped: true,
+            body: Builder(
+              builder: (bodyContext) {
+                final trailing = <Widget>[
+                  if (einkMode) _einkLibraryRefreshButton(bodyContext, ref),
+                  LibraryRandomEntryButton(libraryContext: bodyContext),
+                  IconButton(
+                    tooltip: bodyContext.l10n.migrationPickSourceTitle,
+                    onPressed: () =>
+                        const MigrationSourcePickerRoute().push(context),
+                    icon: const Icon(FluentIcons.arrow_swap_24_regular),
+                  ),
+                  SyncYomiSyncButton(
+                    onSynced: () => _refreshLibraryAfterSync(ref),
+                  ),
+                ];
+                final tabStrip = _desktopLibraryStrip(
+                  bodyContext,
+                  ref,
+                  showTabs: showTabBar && tabs.length > 1,
+                  groupedTabs: tabs,
+                );
+                final slot = TopBarSlot(
+                  content: DesktopLibraryToolbar(
+                    onOpenOrganizer: () => _openLibraryOrganizer(bodyContext),
+                    trailing: trailing,
+                  ),
+                  minWidth: libraryTopBarSlotMinWidth(trailing.length),
+                  preferredWidth: libraryTopBarSlotPreferredWidth(
+                    bodyContext,
+                    trailing.length,
+                  ),
+                  child: _libraryBody(
+                    ref,
+                    grouped: true,
+                    header: topBar
+                        ? tabStrip
+                        : desktop
+                        ? _desktopLibraryHeader(
+                            onOpenOrganizer: () =>
+                                _openLibraryOrganizer(bodyContext),
+                            trailing: trailing,
+                            tabStrip: tabStrip,
+                          )
+                        : showTabBar && tabs.length > 1
+                        ? TabBar(
+                            isScrollable: true,
+                            tabs: tabs
+                                .map(
+                                  (t) =>
+                                      _GroupTab(tab: t, showCount: showCounts),
+                                )
+                                .toList(),
+                            dividerColor: Colors.transparent,
+                          )
+                        : null,
               _groupedBody(
                 useTabs: useTabs,
                 sections: _groupSections(tabs),
@@ -769,27 +1220,33 @@ class _GroupedLibraryToggledSearch extends HookConsumerWidget {
                 }).toList(),
               ),
             ),
-          ),
-        );
+          );
+                return _libraryPageLayout(tabStrip, slot);
+        },
+      ),
+    ),
+  );
       },
       refresh: () {
         ref.read(viewOfflineNowProvider.notifier).set(false);
         ref.read(serverUnreachableProvider.notifier).set(false);
         ref.invalidate(libraryGroupedTabsProvider);
       },
-      // Changing the grouping type reloads this provider; keep the current
-      // tabs — and their Scaffold's endDrawer — up instead of flashing the
-      // spinner Scaffold below.
+      // Keep current tabs and their endDrawer visible while the new grouping loads.
       skipLoadingOnReload: true,
-      wrapper: (body) => Scaffold(
-        appBar: AppBar(title: Text(context.l10n.library)),
-        body: _libraryBody(ref, body, grouped: true),
+      wrapper: (body) => _emptyLibraryTopBarSlot(
+        ref,
+        child: Scaffold(
+          appBar: showsMergedTopBar(context)
+              ? null
+              : AppBar(title: Text(context.l10n.library)),
+          body: _libraryBody(ref, body, grouped: true),
+        ),
       ),
     );
   }
 }
 
-/// Opt-in layout: always-visible search bar that sticks into the app bar.
 class _GroupedLibraryStickySearch extends HookConsumerWidget {
   const _GroupedLibraryStickySearch({required this.groupType});
   final int groupType;
@@ -811,9 +1268,15 @@ class _GroupedLibraryStickySearch extends HookConsumerWidget {
         .watch(sectionHeadersShowAllCategoriesProvider)
         .ifNull(false);
     final useTabs = _useTabs(style, showAllCategories);
-    final showTabBar = _showTabBar(style, categoryTabsOn);
-    final showInlineHeaders = _showInlineHeaders(style, showAllCategories);
+    final einkMode = ref.watch(eInkModeProvider).ifNull();
+    final eInkTabs = useTabs && einkMode;
+    final showTabBar = eInkTabs || _showTabBar(style, categoryTabsOn);
+    final showInlineHeaders =
+        !eInkTabs && _showInlineHeaders(style, showAllCategories);
     final showCounts = ref.watch(categoryNumberOfItemsProvider).ifNull(false);
+    final desktop = context.usesDesktopShell;
+    final topBar = showsMergedTopBar(context);
+    final phone = context.windowSizeClass == WindowSizeClass.compact;
 
     useEffect(() {
       groupedTabsAsync.showToastOnError(toast, withMicrotask: true);
@@ -826,23 +1289,24 @@ class _GroupedLibraryStickySearch extends HookConsumerWidget {
       offlineEscapeHatch: true,
       (tabs) {
         if (tabs.isEmpty) {
-          return Scaffold(
-            appBar: AppBar(title: Text(context.l10n.library)),
-            body: Emoticons(
-              title: context.l10n.noVisibleCategories,
-              button: TextButton(
-                onPressed: () => const EditCategoriesRoute().push(context),
-                child: Text(context.l10n.categories),
+          return _emptyLibraryTopBarSlot(
+            ref,
+            child: Scaffold(
+              appBar: showsMergedTopBar(context)
+                  ? null
+                  : AppBar(title: Text(context.l10n.library)),
+              body: Emoticons(
+                title: context.l10n.noVisibleCategories,
+                button: TextButton(
+                  onPressed: () => const EditCategoriesRoute().push(context),
+                  child: Text(context.l10n.categories),
+                ),
               ),
             ),
           );
         }
         return DefaultTabController(
-          // Key on the tab set so the controller fully rebuilds (resetting the
-          // selected index to 0) when the group mode changes the tab count.
-          // Without this, switching e.g. By Source (many tabs) → By Status
-          // (fewer) leaves the controller's index out of range and it churns
-          // into an infinite rebuild flicker.
+          // Recreate the controller when tab IDs change so the selected index remains valid.
           key: ValueKey('group-$groupType-${tabs.length}'),
           length: tabs.length,
           animationDuration: context.reduceMotion
@@ -850,53 +1314,128 @@ class _GroupedLibraryStickySearch extends HookConsumerWidget {
               : kTabScrollDuration,
           child: Scaffold(
             endDrawerEnableOpenDragGesture: false,
-            endDrawer: const Drawer(
+            endDrawer: Drawer(
               width: kDrawerWidth,
-              shape: RoundedRectangleBorder(),
-              child: LibraryMangaOrganizer(),
+              shape: context.theme.drawerTheme.shape ??
+                  const RoundedRectangleBorder(),
+              child: const LibraryMangaOrganizer(),
             ),
-            body: NestedScrollView(
-              controller: scrollController,
-              headerSliverBuilder: (context, innerBoxIsScrolled) {
+            body: Builder(
+              builder: (bodyContext) {
+                final trailing = <Widget>[
+                  if (einkMode) _einkLibraryRefreshButton(bodyContext, ref),
+                  LibraryRandomEntryButton(libraryContext: bodyContext),
+                  SyncYomiSyncButton(
+                    onSynced: () => _refreshLibraryAfterSync(ref),
+                  ),
+                ];
+                final tabStrip = _desktopLibraryStrip(
+                  bodyContext,
+                  ref,
+                  showTabs: showTabBar && tabs.length > 1,
+                  groupedTabs: tabs,
+                );
+                final slot = TopBarSlot(
+                  content: DesktopLibraryToolbar(
+                    onOpenOrganizer: () => _openLibraryOrganizer(bodyContext),
+                    trailing: trailing,
+                  ),
+                  minWidth: libraryTopBarSlotMinWidth(trailing.length),
+                  preferredWidth: libraryTopBarSlotPreferredWidth(
+                    bodyContext,
+                    trailing.length,
+                  ),
+                  child: NestedScrollView(
+                    controller: scrollController,
+                    physics: einkMode
+                        ? const NeverScrollableScrollPhysics()
+                        : null,
+                    headerSliverBuilder: (context, innerBoxIsScrolled) {
+                      if (topBar) {
+                        if (tabStrip == null) return [];
+                        return [
+                          SliverPersistentHeader(
+                            pinned: true,
+                            delegate: _SliverFixedHeaderDelegate(
+                              height:
+                                  kCategoryTabStripHeight +
+                                  DesktopPageHeader.gap,
+                              child: tabStrip,
+                            ),
+                          ),
+                        ];
+                      }
+                      if (desktop) {
+                        return [
+                          SliverPersistentHeader(
+                            pinned: true,
+                            delegate: _SliverFixedHeaderDelegate(
+                              height: tabStrip != null ? 64 + 44 : 64,
+                        child: _desktopLibraryHeader(
+                          onOpenOrganizer: () =>
+                              _openLibraryOrganizer(bodyContext),
+                          trailing: trailing,
+                          tabStrip: tabStrip,
+                        ),
+                      ),
+                    ),
+                  ];
+                }
                 return [
                   SliverAppBar(
                     pinned: true,
                     floating: false,
-                    title: isSearchBarHidden
-                        ? const _LibrarySearchBar(inAppBar: true)
-                        : _LibraryTitle(sections: _groupSections(tabs)),
+                    title: phone || !isSearchBarHidden
+                        ? _LibraryTitle(sections: _groupSections(tabs))
+                        : const _LibrarySearchBar(inAppBar: true),
+                    bottom: phone
+                        ? const PhoneSearchBoxBottom(
+                            origin: PhoneSearchOrigin.library,
+                          )
+                        : null,
                     actions: [
+                      if (einkMode) _einkLibraryRefreshButton(context, ref),
                       _organizerButton(),
+                            Consumer(
+                              builder: (context, ref, _) =>
+                                  PopupMenuButton<void>(
+                                    popUpAnimationStyle:
+                                        context.motionStyle,
+                                    icon: const Icon(
+                                      FluentIcons.more_vertical_24_regular,
+                                    ),
+                                    itemBuilder: (_) => [
+                                      PopupMenuItem<void>(
+                                        onTap: randomLibraryEntryAction(
+                                          context,
+                                          ref,
+                                        ),
+                                        child: ChapterMenuRow(
+                                          icon: FluentIcons
+                                              .arrow_shuffle_24_regular,
+                                          label: context
+                                              .l10n
+                                              .openRandomEntry,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                            ),
                       SyncYomiSyncButton(
                         onSynced: () => _refreshLibraryAfterSync(ref),
                       ),
                     ],
                   ),
-                  SliverToBoxAdapter(
-                    child: KeyedSubtree(
-                      key: searchBarKey,
-                      child: const _LibrarySearchBar(inAppBar: false),
-                    ),
-                  ),
-                  if (showTabBar && tabs.length > 1)
-                    SliverPersistentHeader(
-                      pinned: true,
-                      delegate: _SliverTabBarDelegate(
-                        TabBar(
-                          isScrollable: true,
-                          tabs: tabs
-                              .map(
-                                (t) => _GroupTab(tab: t, showCount: showCounts),
-                              )
-                              .toList(),
-                          dividerColor: Colors.transparent,
-                        ),
+                  if (!phone)
+                    SliverToBoxAdapter(
+                      child: KeyedSubtree(
+                        key: searchBarKey,
+                        child: const _LibrarySearchBar(inAppBar: false),
                       ),
                     ),
                 ];
               },
-              // See _DefaultLibraryStickySearch: drop the status-bar padding
-              // the header slivers already consumed, from inside the body slot.
+              // Remove the body's status-bar inset; header slivers already consume it.
               body: Builder(
                 builder: (context) => MediaQuery.removePadding(
                   context: context,
@@ -904,6 +1443,19 @@ class _GroupedLibraryStickySearch extends HookConsumerWidget {
                   child: _libraryBody(
                     ref,
                     grouped: true,
+                    header:
+                        !desktop && !topBar && showTabBar && tabs.length > 1
+                        ? TabBar(
+                            isScrollable: true,
+                            tabs: tabs
+                                .map(
+                                  (t) =>
+                                      _GroupTab(tab: t, showCount: showCounts),
+                                )
+                                .toList(),
+                            dividerColor: Colors.transparent,
+                          )
+                        : null,
                     _groupedBody(
                       useTabs: useTabs,
                       sections: _groupSections(tabs),
@@ -929,55 +1481,56 @@ class _GroupedLibraryStickySearch extends HookConsumerWidget {
                 ),
               ),
             ),
-          ),
-        );
+          );
+                return _libraryPageLayout(tabStrip, slot);
+        },
+      ),
+    ),
+  );
       },
       refresh: () {
         ref.read(viewOfflineNowProvider.notifier).set(false);
         ref.read(serverUnreachableProvider.notifier).set(false);
         ref.invalidate(libraryGroupedTabsProvider);
       },
-      // Changing the grouping type reloads this provider; keep the current
-      // tabs — and their Scaffold's endDrawer — up instead of flashing the
-      // spinner Scaffold below.
+      // Keep current tabs and their endDrawer visible while the new grouping loads.
       skipLoadingOnReload: true,
-      wrapper: (body) => Scaffold(
-        appBar: AppBar(title: Text(context.l10n.library)),
-        body: _libraryBody(ref, body, grouped: true),
+      wrapper: (body) => _emptyLibraryTopBarSlot(
+        ref,
+        child: Scaffold(
+          appBar: showsMergedTopBar(context)
+              ? null
+              : AppBar(title: Text(context.l10n.library)),
+          body: _libraryBody(ref, body, grouped: true),
+        ),
       ),
     );
   }
 }
 
-// ─────────────────── widgets ────────────────────────────────────────────────
 
-/// A Tab widget for a single library category.
-///
-/// When [categoryNumberOfItemsProvider] is on, it watches the per-category
-/// filtered manga list (the SAME provider that [CategoryMangaList] uses) and
-/// appends "(N)" to the label so the count reflects the currently active query
-/// and filter state — including offline mode where server totalCount is stale.
+/// Counts use the filtered list, including offline data, rather than server totalCount.
 class _CategoryTab extends ConsumerWidget {
-  const _CategoryTab({required this.category});
-  final CategoryDto category;
+  const _CategoryTab({required this.id, required this.name});
+  final int id;
+  final String name;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final showCount = ref.watch(categoryNumberOfItemsProvider).ifNull(false);
     if (!showCount) {
-      return Tab(text: category.name);
+      return Tab(text: name);
     }
     final mangaListAsync = ref.watch(
-      categoryMangaListWithQueryAndFilterProvider(categoryId: category.id),
+      categoryMangaListWithQueryAndFilterProvider(categoryId: id),
     );
     final count = mangaListAsync.value?.length;
-    final label = count != null ? '${category.name} ($count)' : category.name;
+    final label = count != null ? '$name ($count)' : name;
     return Tab(text: label);
   }
 }
 
-/// A Tab for one non-default group (source, status, tag, language, …). Mirrors
-/// [_CategoryTab], counting from the same filtered provider the tab body reads.
+/// Counts use the same filtered provider as the group's body.
 class _GroupTab extends ConsumerWidget {
   const _GroupTab({required this.tab, required this.showCount});
   final GroupedTab tab;
@@ -994,8 +1547,6 @@ class _GroupTab extends ConsumerWidget {
   }
 }
 
-/// One page of a paginated Section-Headers library: an inline, non-sticky
-/// header above that section's content.
 class _PagedSection extends ConsumerWidget {
   const _PagedSection({
     super.key,
@@ -1033,7 +1584,8 @@ class _PagedSection extends ConsumerWidget {
           width: double.infinity,
           color: context.theme.colorScheme.surface,
           alignment: AlignmentDirectional.centerStart,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 8)
+              .onDesktopPageLine(context),
           child: Text(
             title,
             overflow: TextOverflow.ellipsis,
@@ -1048,8 +1600,6 @@ class _PagedSection extends ConsumerWidget {
   }
 }
 
-/// A manga grid/list for a non-default group tab (BY_SOURCE, BY_STATUS,
-/// UNGROUPED), fed from [groupedMangaListWithQueryAndFilterProvider].
 class _GroupedMangaList extends ConsumerWidget {
   const _GroupedMangaList({super.key, required this.tabId});
   final int tabId;
@@ -1069,11 +1619,23 @@ class _GroupedMangaList extends ConsumerWidget {
           return Emoticons(title: context.l10n.noCategoryMangaFound);
         }
         final items = data;
+        if (ref.watch(eInkModeProvider).ifNull()) {
+          return EinkPagedList<MangaDto>(
+            items: items,
+            capacityFor: (c) => libraryPageCapacity(context, ref, c),
+            resetKey: Object.hash(
+              libraryPagingResetKey(ref),
+              tabId,
+              ref.watch(libraryGroupTypeProvider),
+            ),
+            pageBuilder: (_, pageItems, _) => LibraryMangaGridView(
+              items: pageItems,
+              onOpen: (manga) => MangaRoute(mangaId: manga.id).push(context),
+            ),
+          );
+        }
         return RefreshIndicator(
-          // Grouped views (by source/status/ungrouped) have no single category
-          // to update, so pull triggers a whole-library source-check (matches
-          // Komikku's non-BY_DEFAULT rule). The banner shows its progress; the
-          // spinner only waits on the immediate server re-read.
+          // Grouped tabs have no single category; pull checks the whole library.
           onRefresh: () async {
             ref.read(updateOptimisticProvider.notifier).arm();
             unawaited(
@@ -1082,8 +1644,7 @@ class _GroupedMangaList extends ConsumerWidget {
                   .fetchUpdates()
                   .catchError((Object _) {}),
             );
-            // Categories are fetched once per launch, so one added in the
-            // WebUI could not appear without restarting the app.
+            // Refresh categories too, since another client can add them between launches.
             ref.invalidate(categoryControllerProvider);
             ref.invalidate(libraryMangaListProvider);
             await ref.read(libraryMangaListProvider.future);
@@ -1103,33 +1664,6 @@ class _GroupedMangaList extends ConsumerWidget {
   }
 }
 
-/// Shows the library search DSL cheat-sheet (opened from the search bar's help
-/// icon), so the query syntax is discoverable rather than hidden.
-void showSearchTips(BuildContext context) {
-  showDialog<void>(
-    context: context,
-    builder: (context) => AlertDialog(
-      title: Text(context.l10n.searchTips),
-      // The `{a|b}` OR-group example lives here rather than in the l10n string
-      // because ICU message syntax reserves curly braces for placeholders.
-      content: Text(
-        '${context.l10n.searchTipsBody}'
-        '\nMatch any of these: {genre:action|genre:romance}',
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text(context.l10n.close),
-        ),
-      ],
-    ),
-    animationStyle: context.motionStyle,
-  );
-}
-
-/// "Library", plus a subtitle naming the section on screen while scrolling a
-/// continuous Section-Headers library. Tab mode and single-section libraries
-/// have nothing to disambiguate, so they get no subtitle.
 class _LibraryTitle extends ConsumerWidget {
   const _LibraryTitle({required this.sections});
   final List<LibrarySection> sections;
@@ -1141,7 +1675,6 @@ class _LibraryTitle extends ConsumerWidget {
     final showAllCategories = ref
         .watch(sectionHeadersShowAllCategoriesProvider)
         .ifNull(false);
-    // Continuous scroll only — paginated pages carry their own inline header.
     final isSectionHeaders = !_useTabs(style, showAllCategories);
     final visibleId = ref.watch(libraryVisibleSectionProvider);
     final visibleName = isSectionHeaders && sections.length > 1
@@ -1170,9 +1703,6 @@ class _LibraryTitle extends ConsumerWidget {
   }
 }
 
-/// The persistent-mode search field. Rendered in two hosts: inline under the
-/// app bar ([inAppBar] false, with its own inset) and as the pinned app bar's
-/// title once the inline instance scrolls away ([inAppBar] true).
 class _LibrarySearchBar extends ConsumerWidget {
   const _LibrarySearchBar({required this.inAppBar});
   final bool inAppBar;
@@ -1191,16 +1721,10 @@ class _LibrarySearchBar extends ConsumerWidget {
       autofocus: false,
       actions: [
         IconButton(
-          icon: const Icon(Icons.help_outline_rounded),
+          icon: const Icon(FluentIcons.question_circle_24_regular),
           tooltip: context.l10n.searchTips,
           onPressed: () => showSearchTips(context),
         ),
-        if (query.isNotEmpty)
-          IconButton(
-            icon: const Icon(Icons.travel_explore_rounded),
-            tooltip: context.l10n.globalSearch,
-            onPressed: () => openGlobalSearch(context, query: query),
-          ),
       ],
       highlightDsl: true,
       hintBehavior: SearchFieldHintBehavior.forceHint,
@@ -1215,14 +1739,15 @@ class _LibrarySearchBar extends ConsumerWidget {
   }
 }
 
-class _SliverTabBarDelegate extends SliverPersistentHeaderDelegate {
-  _SliverTabBarDelegate(this.tabBar);
-  final TabBar tabBar;
+class _SliverFixedHeaderDelegate extends SliverPersistentHeaderDelegate {
+  _SliverFixedHeaderDelegate({required this.height, required this.child});
+  final double height;
+  final Widget child;
 
   @override
-  double get minExtent => tabBar.preferredSize.height;
+  double get minExtent => height;
   @override
-  double get maxExtent => tabBar.preferredSize.height;
+  double get maxExtent => height;
 
   @override
   Widget build(
@@ -1232,14 +1757,11 @@ class _SliverTabBarDelegate extends SliverPersistentHeaderDelegate {
   ) {
     return Container(
       color: Theme.of(context).scaffoldBackgroundColor,
-      child: tabBar,
+      child: child,
     );
   }
 
-  // The header builder recreates the TabBar whenever the screen rebuilds, so
-  // comparing instances keeps the pinned row current — returning false froze
-  // the first TabBar forever, so renamed/added categories never showed up.
   @override
-  bool shouldRebuild(_SliverTabBarDelegate oldDelegate) =>
-      tabBar != oldDelegate.tabBar;
+  bool shouldRebuild(_SliverFixedHeaderDelegate oldDelegate) =>
+      height != oldDelegate.height || child != oldDelegate.child;
 }

@@ -4,18 +4,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../utils/crash/copy_crash_log.dart';
 import '../utils/motion/reduce_motion.dart';
 
-/// A self-contained fallback screen shown when the app fails to start —
-/// instead of a blank white window with no clue. Kept dependency-light (its own
-/// [MaterialApp]) so it renders even if the failure happened before/around the
-/// real app's first frame. The full error + stack are written to a log file
-/// ([logPath]); the "Copy log" button puts it on the clipboard so a user can
-/// paste it into a bug report without needing to reach the app's private files.
+/// Self-contained startup fallback; must render before app dependencies are ready.
 class AppErrorApp extends StatelessWidget {
   const AppErrorApp({super.key, required this.message, this.logPath});
 
@@ -35,7 +31,7 @@ class AppErrorApp extends StatelessWidget {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.error_outline_rounded, size: 48),
+                    const Icon(FluentIcons.error_circle_24_regular, size: 48),
                     const SizedBox(height: 16),
                     const Text(
                       "Tsumiru couldn't start",
@@ -52,7 +48,6 @@ class AppErrorApp extends StatelessWidget {
                     const SizedBox(height: 20),
                     FilledButton.icon(
                       onPressed: () async {
-                        // Fall back to the message if the log is unreadable.
                         final log = crashLogForClipboard(logPath) ?? message;
                         await Clipboard.setData(ClipboardData(text: log));
                         if (context.mounted) {
@@ -64,7 +59,7 @@ class AppErrorApp extends StatelessWidget {
                           );
                         }
                       },
-                      icon: const Icon(Icons.copy_all_rounded),
+                      icon: const Icon(FluentIcons.copy_24_regular),
                       label: const Text('Copy log'),
                     ),
                     if (logPath != null) ...[

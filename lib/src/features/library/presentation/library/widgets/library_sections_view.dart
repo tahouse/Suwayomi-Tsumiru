@@ -6,28 +6,51 @@
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../routes/router_config.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
+import '../../../../../widgets/custom_circular_progress_indicator.dart';
+import '../../../../../widgets/desktop/desktop_page_frame.dart';
+import '../../../../../widgets/eink_paging/eink_paged_list.dart';
+import '../../../../../widgets/emoticons.dart';
 import '../../../../../widgets/shell/update_banner_state.dart';
 import '../../../../manga_book/data/updates/updates_repository.dart';
+import '../../../../manga_book/domain/manga/manga_model.dart';
 import '../../../../offline/data/server_reachability.dart';
+import '../../../../settings/presentation/appearance/widgets/eink_mode/eink_mode_settings.dart';
+import '../controller/category_library_options.dart';
 import '../controller/library_controller.dart';
 import '../controller/library_grouping.dart';
 import '../controller/library_manga_list.dart';
 import 'library_manga_grid_view.dart';
 
-/// One section of the headers-style library.
 typedef LibrarySection = ({int id, String name});
 
-/// The "section headers" group style: one continuous scroll where every group
-/// is introduced by a sticky header, instead of a tab per group.
-///
-/// The only writer of [libraryVisibleSectionProvider].
-class LibrarySectionsView extends HookConsumerWidget {
+Widget _sectionHeaderBox(
+  BuildContext context, {
+  Key? key,
+  required String title,
+  required Color background,
+  required Color foreground,
+}) => Container(
+  key: key,
+  height: _SectionHeaderDelegate._height,
+  color: background,
+  alignment: AlignmentDirectional.centerStart,
+  padding: const EdgeInsets.symmetric(horizontal: 8).onDesktopPageLine(context),
+  child: Text(
+    title,
+    overflow: TextOverflow.ellipsis,
+    style: context.theme.textTheme.titleSmall?.copyWith(color: foreground),
+  ),
+);
+
+/// Writes libraryVisibleSectionProvider from scroll position; never drives scrolling from it.
+class LibrarySectionsView extends ConsumerWidget {
   const LibrarySectionsView({
     super.key,
     required this.sections,
@@ -37,19 +60,42 @@ class LibrarySectionsView extends HookConsumerWidget {
 
   final List<LibrarySection> sections;
 
-  /// True for BY_DEFAULT, whose sections are categories and read from
-  /// [categoryMangaListWithQueryAndFilterProvider]; false for every other group
-  /// mode, which reads [groupedMangaListWithQueryAndFilterProvider].
+  /// True uses category providers; false uses grouped-list providers.
   final bool byCategory;
 
-  /// Append "(N)" to each header, honouring the same preference as the tabs.
   final bool showCounts;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // One GlobalKey per section id, held in a hook so the tracker below keeps
-    // following the same element across rebuilds. Pruned so a vanished section
-    // can't leak its key.
+    if (ref.watch(eInkModeProvider).ifNull()) {
+      return _EinkLibrarySectionsView(
+        sections: sections,
+        byCategory: byCategory,
+        showCounts: showCounts,
+      );
+    }
+    return _ScrollLibrarySectionsView(
+      sections: sections,
+      byCategory: byCategory,
+      showCounts: showCounts,
+    );
+  }
+}
+
+class _ScrollLibrarySectionsView extends HookConsumerWidget {
+  const _ScrollLibrarySectionsView({
+    required this.sections,
+    required this.byCategory,
+    required this.showCounts,
+  });
+
+  final List<LibrarySection> sections;
+  final bool byCategory;
+  final bool showCounts;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Retain keys across rebuilds so section tracking follows the same elements.
     final headerKeys = useRef(<int, GlobalKey>{});
     for (final s in sections) {
       headerKeys.value.putIfAbsent(s.id, GlobalKey.new);
@@ -58,45 +104,47 @@ class LibrarySectionsView extends HookConsumerWidget {
 
     final scrollController = useScrollController();
 
-    // Tracks which section is at the top of the viewport.
-    useEffect(() {
-      void trackVisibleSection() {
-        if (!scrollController.hasClients) return;
-        int? topId;
-        double? topY;
-        for (final entry in headerKeys.value.entries) {
-          final box =
-              entry.value.currentContext?.findRenderObject() as RenderBox?;
-          if (box == null || !box.attached) continue;
-          final y = box.localToGlobal(Offset.zero).dy;
-          // The active pinned header sits at or just above the viewport's top
-          // edge; of those, the largest y (closest to it) is the current one.
-          if (y <= 1 && (topY == null || y > topY)) {
-            topY = y;
-            topId = entry.key;
-          }
+    void trackVisibleSection() {
+      if (!scrollController.hasClients) return;
+      int? topId;
+      double? topY;
+      int? firstId;
+      double? firstY;
+      for (final entry in headerKeys.value.entries) {
+        final box =
+            entry.value.currentContext?.findRenderObject() as RenderBox?;
+        if (box == null || !box.attached) continue;
+        final viewport = RenderAbstractViewport.of(box) as RenderBox;
+        final viewportTop = viewport.localToGlobal(Offset.zero).dy;
+        final y = box.localToGlobal(Offset.zero).dy;
+        // The closest header at or above the viewport top is the active pinned section.
+        if (y <= viewportTop + 1 && (topY == null || y > topY)) {
+          topY = y;
+          topId = entry.key;
         }
-        if (topId != null && topId != ref.read(libraryVisibleSectionProvider)) {
-          ref.read(libraryVisibleSectionProvider.notifier).update(topId);
+        if (firstY == null || y < firstY) {
+          firstY = y;
+          firstId = entry.key;
         }
       }
+      final visible = topId ?? firstId;
+      if (visible != ref.read(libraryVisibleSectionProvider)) {
+        ref.read(libraryVisibleSectionProvider.notifier).update(visible);
+      }
+    }
 
+    useEffect(() {
       scrollController.addListener(trackVisibleSection);
-      // Seed after the first layout: no scroll event fires at the very top, so
-      // the tracked section would otherwise stay null until the user scrolled.
+      // Initial layout emits no scroll event; seed the visible section after layout.
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (context.mounted) trackVisibleSection();
       });
       return () => scrollController.removeListener(trackVisibleSection);
-      // Re-seed on section-count changes: a group appearing or disappearing
-      // shifts what's on screen at the current offset.
+      // Group changes shift the section at the current offset.
     }, [scrollController, sections.length]);
 
     return RefreshIndicator(
-      // No single group under the finger here, so pull runs a whole-library
-      // source check — same rule the grouped tabs use.
       onRefresh: () async {
-        // A pull means "try the server again" — drop the offline pin.
         ref.read(viewOfflineNowProvider.notifier).set(false);
         ref.read(serverUnreachableProvider.notifier).set(false);
         ref.read(updateOptimisticProvider.notifier).arm();
@@ -109,25 +157,31 @@ class LibrarySectionsView extends HookConsumerWidget {
         ref.invalidate(libraryMangaListProvider);
         await ref.read(libraryMangaListProvider.future);
       },
-      child: CustomScrollView(
-        controller: scrollController,
-        slivers: [
-          for (final section in sections)
-            _Section(
-              key: ValueKey(section.id),
-              headerKey: headerKeys.value[section.id]!,
-              section: section,
-              byCategory: byCategory,
-              showCount: showCounts,
-            ),
-        ],
+      // Sections that finish loading change the extent without a scroll event.
+      child: NotificationListener<ScrollMetricsNotification>(
+        onNotification: (_) {
+          trackVisibleSection();
+          return false;
+        },
+        child: CustomScrollView(
+          controller: scrollController,
+          slivers: [
+            for (final section in sections)
+              _Section(
+                key: ValueKey(section.id),
+                headerKey: headerKeys.value[section.id]!,
+                section: section,
+                byCategory: byCategory,
+                showCount: showCounts,
+              ),
+          ],
+        ),
       ),
     );
   }
 }
 
-/// A header + its manga, as a [SliverMainAxisGroup] so the header un-pins
-/// exactly when its own group scrolls away.
+// SliverMainAxisGroup unpins a header when its own group scrolls away.
 class _Section extends ConsumerWidget {
   const _Section({
     super.key,
@@ -141,8 +195,6 @@ class _Section extends ConsumerWidget {
   final bool byCategory;
   final bool showCount;
 
-  /// Attached to the rendered header so [LibrarySectionsView]'s scroll
-  /// listener can read its on-screen position.
   final GlobalKey headerKey;
 
   @override
@@ -155,9 +207,12 @@ class _Section extends ConsumerWidget {
             groupedMangaListWithQueryAndFilterProvider(tabId: section.id),
           );
     final items = listAsync.value ?? const [];
+    final showEmpty =
+        byCategory &&
+        listAsync.value != null &&
+        ref.watch(useCategoryLibraryOptionsProvider);
 
-    // A lone header over no rows just looks broken.
-    if (items.isEmpty) {
+    if (items.isEmpty && !showEmpty) {
       return const SliverToBoxAdapter(child: SizedBox.shrink());
     }
 
@@ -170,17 +225,25 @@ class _Section extends ConsumerWidget {
             title: showCount
                 ? '${section.name} (${items.length})'
                 : section.name,
-            // Opaque, so rows scrolling under a pinned header stay hidden.
+            // Opaque headers hide rows scrolling underneath.
             background: context.theme.colorScheme.surface,
             foreground: context.theme.colorScheme.primary,
           ),
         ),
+        if (items.isEmpty)
+          SliverToBoxAdapter(
+            child: Emoticons(title: context.l10n.noCategoryMangaFound),
+          ),
         LibraryMangaSliver(
           items: items,
           onOpen: (manga) => MangaRoute(
             mangaId: manga.id,
             categoryId: byCategory ? section.id : null,
           ).push(context),
+          linkLocationFor: (manga) => MangaRoute(
+            mangaId: manga.id,
+            categoryId: byCategory ? section.id : null,
+          ).location,
         ),
       ],
     );
@@ -213,24 +276,177 @@ class _SectionHeaderDelegate extends SliverPersistentHeaderDelegate {
     BuildContext context,
     double shrinkOffset,
     bool overlapsContent,
-  ) {
-    return Container(
-      key: headerKey,
-      height: _height,
-      color: background,
-      alignment: AlignmentDirectional.centerStart,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      child: Text(
-        title,
-        overflow: TextOverflow.ellipsis,
-        style: context.theme.textTheme.titleSmall?.copyWith(color: foreground),
-      ),
-    );
-  }
+  ) => _sectionHeaderBox(
+    context,
+    key: headerKey,
+    title: title,
+    background: background,
+    foreground: foreground,
+  );
 
   @override
   bool shouldRebuild(_SectionHeaderDelegate old) =>
       old.title != title ||
       old.background != background ||
       old.foreground != foreground;
+}
+
+typedef _FlatSectionEntry = ({
+  int sectionId,
+  String sectionName,
+  int sectionCount,
+  MangaDto? manga,
+});
+
+class _EinkLibrarySectionsView extends HookConsumerWidget {
+  const _EinkLibrarySectionsView({
+    required this.sections,
+    required this.byCategory,
+    required this.showCounts,
+  });
+
+  final List<LibrarySection> sections;
+  final bool byCategory;
+  final bool showCounts;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final usePerCategoryOptions =
+        byCategory && ref.watch(useCategoryLibraryOptionsProvider);
+    final entries = <_FlatSectionEntry>[];
+    final perCategoryOptionValues = <CategoryLibraryOptions>[];
+    var anyLoading = false;
+    for (final section in sections) {
+      if (usePerCategoryOptions) {
+        perCategoryOptionValues.add(
+          ref.watch(effectiveCategoryLibraryOptionsProvider(section.id)),
+        );
+      }
+      final listAsync = byCategory
+          ? ref.watch(
+              categoryMangaListWithQueryAndFilterProvider(
+                categoryId: section.id,
+              ),
+            )
+          : ref.watch(
+              groupedMangaListWithQueryAndFilterProvider(tabId: section.id),
+            );
+      if (listAsync.isLoading && listAsync.value == null) {
+        anyLoading = true;
+      }
+      final items = listAsync.value ?? const <MangaDto>[];
+      if (items.isEmpty && usePerCategoryOptions && listAsync.value != null) {
+        entries.add((
+          sectionId: section.id,
+          sectionName: section.name,
+          sectionCount: 0,
+          manga: null,
+        ));
+        continue;
+      }
+      for (final manga in items) {
+        entries.add((
+          sectionId: section.id,
+          sectionName: section.name,
+          sectionCount: items.length,
+          manga: manga,
+        ));
+      }
+    }
+
+    final currentStart = useRef(0);
+    final activeSectionId = entries.isEmpty
+        ? null
+        : entries[currentStart.value.clamp(0, entries.length - 1)].sectionId;
+    useEffect(() {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!context.mounted) return;
+        if (ref.read(libraryVisibleSectionProvider) != activeSectionId) {
+          ref
+              .read(libraryVisibleSectionProvider.notifier)
+              .update(activeSectionId);
+        }
+      });
+      return null;
+    }, [activeSectionId]);
+
+    if (entries.isEmpty) {
+      if (anyLoading) return const CenterTsumiruShimmerIndicator();
+      return Emoticons(title: context.l10n.noCategoryMangaFound);
+    }
+
+    return EinkPagedList<_FlatSectionEntry>(
+      items: entries,
+      pageBreaksFor: (c, list) => librarySectionedPageBreaks<_FlatSectionEntry>(
+        context,
+        ref,
+        c,
+        list,
+        sectionKey: (e) => e.sectionId,
+        headerHeight: _SectionHeaderDelegate._height,
+        isEmptyPlaceholder: (e) => e.manga == null,
+      ),
+      resetKey: Object.hashAll([
+        libraryPagingResetKey(ref),
+        byCategory,
+        ref.watch(libraryGroupTypeProvider),
+        for (final s in sections) s.id,
+        ...perCategoryOptionValues,
+      ]),
+      onPageChanged: (startIndex) {
+        currentStart.value = startIndex;
+        if (startIndex < 0 || startIndex >= entries.length) return;
+        final id = entries[startIndex].sectionId;
+        if (ref.read(libraryVisibleSectionProvider) != id) {
+          ref.read(libraryVisibleSectionProvider.notifier).update(id);
+        }
+      },
+      pageBuilder: (context, pageItems, _) {
+        final runs =
+            <({int id, String name, int count, List<MangaDto> items})>[];
+        for (final e in pageItems) {
+          if (runs.isEmpty || runs.last.id != e.sectionId) {
+            runs.add((
+              id: e.sectionId,
+              name: e.sectionName,
+              count: e.sectionCount,
+              items: [if (e.manga != null) e.manga!],
+            ));
+          } else if (e.manga != null) {
+            runs.last.items.add(e.manga!);
+          }
+        }
+        return CustomScrollView(
+          slivers: [
+            for (final run in runs) ...[
+              SliverToBoxAdapter(
+                child: _sectionHeaderBox(
+                  context,
+                  title: showCounts ? '${run.name} (${run.count})' : run.name,
+                  background: context.theme.colorScheme.surface,
+                  foreground: context.theme.colorScheme.primary,
+                ),
+              ),
+              if (run.items.isEmpty)
+                SliverToBoxAdapter(
+                  child: Emoticons(title: context.l10n.noCategoryMangaFound),
+                )
+              else
+                LibraryMangaSliver(
+                  items: run.items,
+                  onOpen: (manga) => MangaRoute(
+                    mangaId: manga.id,
+                    categoryId: byCategory ? run.id : null,
+                  ).push(context),
+                  linkLocationFor: (manga) => MangaRoute(
+                    mangaId: manga.id,
+                    categoryId: byCategory ? run.id : null,
+                  ).location,
+                ),
+            ],
+          ],
+        );
+      },
+    );
+  }
 }

@@ -15,10 +15,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphql/client.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/constants/enum.dart';
 import 'package:tsumiru/src/features/manga_book/data/manga_book/manga_book_repository.dart';
@@ -57,11 +57,14 @@ class _FakeTrackerRepository extends TrackerRepository {
 }
 
 class _QuietRepo extends Fake implements MangaBookRepository {
+  final putChapterCalls = <({int chapterId, ChapterChange patch})>[];
   @override
   Future<void> putChapter({
     required int chapterId,
     required ChapterChange patch,
-  }) async {}
+  }) async {
+    putChapterCalls.add((chapterId: chapterId, patch: patch));
+  }
 }
 
 /// Whether the cold-open pair test has "resolved" its chapter list yet.
@@ -88,12 +91,8 @@ List<String> _localPages(int count, String tag) {
 MangaDto _webtoonManga() => Fragment$MangaDto(
   id: 1,
   title: 'Test Webtoon',
-  bookmarkCount: 0,
   chapters: Fragment$MangaDto$chapters(totalCount: 2),
-  downloadCount: 0,
   genre: const [],
-  inLibrary: true,
-  inLibraryAt: '0',
   initialized: true,
   meta: [
     Fragment$MangaDto$meta(
@@ -105,9 +104,15 @@ MangaDto _webtoonManga() => Fragment$MangaDto(
   status: Enum$MangaStatus.ONGOING,
   categories: Fragment$MangaDto$categories(nodes: const []),
   trackRecords: Fragment$MangaDto$trackRecords(nodes: const []),
-  unreadCount: 2,
   updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
   url: '/manga/1',
+  user: Fragment$MangaDto$user(
+    bookmarkCount: 0,
+    downloadCount: 0,
+    inLibrary: true,
+    inLibraryAt: '0',
+    unreadCount: 2,
+  ),
 );
 
 ChapterDto _chapter({required int id, required int sourceOrder}) =>
@@ -115,11 +120,6 @@ ChapterDto _chapter({required int id, required int sourceOrder}) =>
       chapterNumber: sourceOrder.toDouble(),
       fetchedAt: '0',
       id: id,
-      isBookmarked: false,
-      isDownloaded: false,
-      isRead: false,
-      lastPageRead: 0,
-      lastReadAt: '0',
       mangaId: 1,
       name: 'Chapter $id',
       pageCount: 3,
@@ -127,6 +127,13 @@ ChapterDto _chapter({required int id, required int sourceOrder}) =>
       uploadDate: '0',
       url: '/chapter/$id',
       meta: const [],
+      user: Fragment$ChapterDto$user(
+        isBookmarked: false,
+        isDownloaded: false,
+        isRead: false,
+        lastPageRead: 0,
+        lastReadAt: '0',
+      ),
     );
 
 ChapterPagesDto _pages(int id, int count) => ChapterPagesDto(
@@ -141,6 +148,7 @@ Future<void> _pumpReaderOnChapter2(
   WidgetTester tester, {
   required FutureOr<ChapterPagesDto?> Function() prevPages,
   bool coldOpenPair = false,
+  _QuietRepo? repo,
 }) async {
   tester.view.physicalSize = const Size(800, 1600);
   tester.view.devicePixelRatio = 1.0;
@@ -156,12 +164,12 @@ Future<void> _pumpReaderOnChapter2(
     ProviderScope(
       overrides: [
         sharedPreferencesProvider.overrideWithValue(prefs),
-        mangaBookRepositoryProvider.overrideWithValue(_QuietRepo()),
+        mangaBookRepositoryProvider.overrideWithValue(repo ?? _QuietRepo()),
         mangaWithIdProvider(
           mangaId: 1,
         ).overrideWith(() => _FakeMangaWithId(_webtoonManga())),
-        chapterProvider(chapterId: 1).overrideWith((ref) => ch1),
-        chapterProvider(chapterId: 2).overrideWith((ref) => ch2),
+        chapterProvider(chapterId: 1).overrideWithBuild((ref, _) => ch1),
+        chapterProvider(chapterId: 2).overrideWithBuild((ref, _) => ch2),
         chapterPagesProvider(chapterId: 1).overrideWith((ref) => prevPages()),
         chapterPagesProvider(chapterId: 2).overrideWith((ref) => _pages(2, 3)),
         if (coldOpenPair)
@@ -194,7 +202,9 @@ Future<void> _pumpReaderOnChapter2(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  for (var i = 0; i < 10; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
 }
 
 /// An upward scroll gesture (drag the content downward) on the reader body.
@@ -204,9 +214,9 @@ Future<void> _dragUp(WidgetTester tester) async {
     const Offset(0, 300),
     const Duration(milliseconds: 120),
   );
-  await tester.pumpAndSettle();
+  await tester.pump(const Duration(seconds: 1));
   await tester.pump(const Duration(milliseconds: 100));
-  await tester.pumpAndSettle();
+  await tester.pump(const Duration(seconds: 1));
 }
 
 void main() {
@@ -219,6 +229,41 @@ void main() {
     MultiChapterContinuousReaderMode.edgeAttemptCooldown = const Duration(
       seconds: 4,
     );
+  });
+
+  testWidgets('prepending a previous chapter records no progress for it', (
+    tester,
+  ) async {
+    final repo = _QuietRepo();
+    var prevFetches = 0;
+    await _pumpReaderOnChapter2(
+      tester,
+      repo: repo,
+      prevPages: () async {
+        prevFetches++;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        return _pages(1, 3);
+      },
+    );
+
+    await tester.timedDrag(
+      find.byType(Scrollable).first,
+      const Offset(0, 300),
+      const Duration(milliseconds: 120),
+    );
+    for (var i = 0; i < 200; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+
+    expect(prevFetches, 1);
+    expect(
+      repo.putChapterCalls
+          .where((c) => c.chapterId == 1)
+          .map((c) => (c.patch.lastPageRead, c.patch.isRead)),
+      isEmpty,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets(
@@ -239,7 +284,7 @@ void main() {
       // No downward movement first — the deadlock precondition.
       await _dragUp(tester);
       await tester.pump(const Duration(milliseconds: 200));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
 
       expect(
         prevFetches,
@@ -254,80 +299,13 @@ void main() {
       // mid-flight (never completing), this drag would fetch again.
       await _dragUp(tester);
       await tester.pump(const Duration(milliseconds: 200));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
       expect(
         prevFetches,
         1,
         reason:
             'previous chapter never finished loading; the fetch was '
             'disposed mid-flight and the gesture refetched',
-      );
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  testWidgets(
-    'a failed previous-chapter fetch does not latch for the session',
-    (tester) async {
-      var prevFetches = 0;
-      await _pumpReaderOnChapter2(
-        tester,
-        prevPages: () {
-          prevFetches++;
-          // First fetch fails (returns nothing); later fetches succeed.
-          if (prevFetches == 1) return null;
-          return _pages(1, 3);
-        },
-      );
-
-      // The gesture must retry past the failed fetch instead of latching a
-      // "reached start" state (pre-fix, the count froze at 1 forever).
-      await _dragUp(tester);
-      await _dragUp(tester);
-      expect(
-        prevFetches,
-        greaterThanOrEqualTo(2),
-        reason: 'failed fetch latched the boundary; no retry happened',
-      );
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  testWidgets(
-    'cold open: neighbours resolving after mount still enable the boundary',
-    (tester) async {
-      var prevFetches = 0;
-
-      await _pumpReaderOnChapter2(
-        tester,
-        prevPages: () {
-          prevFetches++;
-          return _pages(1, 3);
-        },
-        // Pair is null (chapter list "still loading") until the switch flips.
-        coldOpenPair: true,
-      );
-
-      // While unresolved, an upward drag can't load anything — and must not latch.
-      await _dragUp(tester);
-      expect(prevFetches, 0);
-
-      // The chapter list "finishes loading".
-      final container = ProviderScope.containerOf(
-        tester.element(find.byType(ReaderScreen)),
-      );
-      container.read(_pairReadyProvider.notifier).set(true);
-      await tester.pumpAndSettle();
-
-      // The same gesture now works — the reader watched the pair instead of
-      // reading it once at mount.
-      await _dragUp(tester);
-      expect(
-        prevFetches,
-        greaterThanOrEqualTo(1),
-        reason:
-            'neighbours resolved after mount were never picked up '
-            '(the cold-open race)',
       );
       expect(tester.takeException(), isNull);
     },

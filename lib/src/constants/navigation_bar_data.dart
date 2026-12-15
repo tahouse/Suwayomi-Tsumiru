@@ -4,104 +4,139 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:animated_vector/animated_vector.dart';
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../utils/extensions/custom_extensions.dart';
-import 'animated_nav_vectors.dart';
+
+/// Which approved motion a destination icon plays on selection changes.
+enum NavMotion { library, updates, history, browse, downloads, more }
 
 class NavigationBarData {
   final String Function(BuildContext context) label;
   final IconData icon;
   final IconData activeIcon;
-  final AnimatedVectorData animatedIcon;
+  final NavMotion motion;
+  final int branchIndex;
 
-  // Static list for phone/small screens (History under More)
-  static final phoneNavList = [
-    NavigationBarData(
-      icon: Icons.collections_bookmark_outlined,
-      activeIcon: Icons.collections_bookmark_rounded,
-      animatedIcon: AnimatedNavVectors.library,
-      label: (context) => context.l10n.library,
-    ),
-    NavigationBarData(
-      icon: Icons.new_releases_outlined,
-      activeIcon: Icons.new_releases_rounded,
-      animatedIcon: AnimatedNavVectors.updates,
-      label: (context) => context.l10n.updates,
-    ),
-    NavigationBarData(
-      icon: Icons.explore_outlined,
-      activeIcon: Icons.explore_rounded,
-      animatedIcon: AnimatedNavVectors.browse,
-      label: (context) => context.l10n.browse,
-    ),
-    NavigationBarData(
-      icon: Icons.download_outlined,
-      activeIcon: Icons.download_rounded,
-      animatedIcon: AnimatedNavVectors.downloads,
-      label: (context) => context.l10n.downloads,
-    ),
-    NavigationBarData(
-      icon: Icons.more_horiz_outlined,
-      activeIcon: Icons.more_horiz_rounded,
-      animatedIcon: AnimatedNavVectors.more,
-      label: (context) => context.l10n.more,
-    ),
-  ];
-
-  // Static list for tablet/large screens (History between Updates and Browse)
   static final tabletNavList = [
     NavigationBarData(
-      icon: Icons.collections_bookmark_outlined,
-      activeIcon: Icons.collections_bookmark_rounded,
-      animatedIcon: AnimatedNavVectors.library,
+      icon: FluentIcons.library_24_regular,
+      activeIcon: FluentIcons.library_24_filled,
+      motion: NavMotion.library,
+      branchIndex: 0,
       label: (context) => context.l10n.library,
     ),
     NavigationBarData(
-      icon: Icons.new_releases_outlined,
-      activeIcon: Icons.new_releases_rounded,
-      animatedIcon: AnimatedNavVectors.updates,
+      icon: FluentIcons.news_24_regular,
+      activeIcon: FluentIcons.news_24_filled,
+      motion: NavMotion.updates,
+      branchIndex: 1,
       label: (context) => context.l10n.updates,
     ),
     NavigationBarData(
-      icon: Icons.history_outlined,
-      activeIcon: Icons.history_rounded,
-      animatedIcon: AnimatedNavVectors.history,
+      icon: FluentIcons.history_24_regular,
+      activeIcon: FluentIcons.history_24_filled,
+      motion: NavMotion.history,
+      branchIndex: 2,
       label: (context) => context.l10n.history,
     ),
     NavigationBarData(
-      icon: Icons.explore_outlined,
-      activeIcon: Icons.explore_rounded,
-      animatedIcon: AnimatedNavVectors.browse,
+      icon: FluentIcons.compass_northwest_24_regular,
+      activeIcon: FluentIcons.compass_northwest_24_filled,
+      motion: NavMotion.browse,
+      branchIndex: 3,
       label: (context) => context.l10n.browse,
     ),
     NavigationBarData(
-      icon: Icons.download_outlined,
-      activeIcon: Icons.download_rounded,
-      animatedIcon: AnimatedNavVectors.downloads,
+      icon: FluentIcons.arrow_download_24_regular,
+      activeIcon: FluentIcons.arrow_download_24_filled,
+      motion: NavMotion.downloads,
+      branchIndex: 4,
       label: (context) => context.l10n.downloads,
     ),
     NavigationBarData(
-      icon: Icons.more_horiz_outlined,
-      activeIcon: Icons.more_horiz_rounded,
-      animatedIcon: AnimatedNavVectors.more,
+      icon: FluentIcons.more_horizontal_24_regular,
+      activeIcon: FluentIcons.more_horizontal_24_filled,
+      motion: NavMotion.more,
+      branchIndex: 5,
       label: (context) => context.l10n.more,
     ),
   ];
 
-  // Dynamic navigation list based on context
-  static List<NavigationBarData> getNavList(BuildContext context) {
-    return context.isTablet ? tabletNavList : phoneNavList;
-  }
+  // Branch order must match the shell so navigation indices need no translation.
+  static final desktopNavList = [
+    NavigationBarData(
+      icon: FluentIcons.library_24_regular,
+      activeIcon: FluentIcons.library_24_filled,
+      motion: NavMotion.library,
+      branchIndex: 0,
+      label: (context) => context.l10n.library,
+    ),
+    NavigationBarData(
+      icon: FluentIcons.news_24_regular,
+      activeIcon: FluentIcons.news_24_filled,
+      motion: NavMotion.updates,
+      branchIndex: 1,
+      label: (context) => context.l10n.updates,
+    ),
+    NavigationBarData(
+      icon: FluentIcons.history_24_regular,
+      activeIcon: FluentIcons.history_24_filled,
+      motion: NavMotion.history,
+      branchIndex: 2,
+      label: (context) => context.l10n.history,
+    ),
+    NavigationBarData(
+      icon: FluentIcons.compass_northwest_24_regular,
+      activeIcon: FluentIcons.compass_northwest_24_filled,
+      motion: NavMotion.browse,
+      branchIndex: 3,
+      label: (context) => context.l10n.browse,
+    ),
+    NavigationBarData(
+      icon: FluentIcons.arrow_download_24_regular,
+      activeIcon: FluentIcons.arrow_download_24_filled,
+      motion: NavMotion.downloads,
+      branchIndex: 4,
+      label: (context) => context.l10n.downloads,
+    ),
+  ];
 
-  // Legacy navList for backward compatibility - defaults to phone layout
-  static final navList = phoneNavList;
+  static bool isHistoryInCompactNav({
+    required bool showUpdates,
+    required bool showHistory,
+    required bool showDownloads,
+  }) => showHistory && !(showUpdates && showDownloads);
+
+  static List<NavigationBarData> visibleNavList(
+    BuildContext context, {
+    required bool showUpdates,
+    bool showHistory = false,
+    required bool showDownloads,
+  }) {
+    final compact = context.windowSizeClass < WindowSizeClass.medium;
+    final includeHistory =
+        !compact ||
+        isHistoryInCompactNav(
+          showUpdates: showUpdates,
+          showHistory: showHistory,
+          showDownloads: showDownloads,
+        );
+    return [
+      for (final item in tabletNavList)
+        if ((showUpdates || item.motion != NavMotion.updates) &&
+            (includeHistory || item.motion != NavMotion.history) &&
+            (showDownloads || item.motion != NavMotion.downloads))
+          item,
+    ];
+  }
 
   NavigationBarData({
     required this.label,
     required this.icon,
     required this.activeIcon,
-    required this.animatedIcon,
+    required this.motion,
+    required this.branchIndex,
   });
 }

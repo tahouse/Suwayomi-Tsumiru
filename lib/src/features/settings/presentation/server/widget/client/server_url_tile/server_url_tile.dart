@@ -8,24 +8,34 @@ import 'dart:async';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:http/http.dart' as http;
+import 'package:material_ui/material_ui.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../../../../../constants/db_keys.dart';
 import '../../../../../../../constants/endpoints.dart';
+import '../../../../../../../features/account/data/signed_out.dart';
 import '../../../../../../../features/auth/data/auth_credentials_store.dart';
+import '../../../../../../../features/auth/data/auth_state.dart';
+import '../../../../../../../features/auth/data/custom_headers_store.dart';
 import '../../../../../../../global_providers/global_providers.dart';
 import '../../../../../../../utils/crash/diagnostics.dart';
 import '../../../../../../../utils/extensions/custom_extensions.dart';
+import '../../../../../../../utils/misc/single_flight.dart';
 import '../../../../../../../utils/mixin/shared_preferences_client_mixin.dart';
+import '../../../../../../../utils/network/endpoint_selection.dart';
+import '../../../../../../../utils/network/first_endpoint_selection.dart';
 import '../../../../../../../widgets/input_popup/domain/settings_prop_type.dart';
 import '../../../../../../../widgets/input_popup/settings_prop_tile.dart';
+import '../../../../../../../widgets/popup_widgets/confirm_action.dart';
+import '../../../../../../about/data/hosted_web_update.dart';
 import '../../../../../../offline/data/background/background_download_controller_shim.dart';
 import '../../../../connection/prompt_sign_in.dart';
 import '../../credential_popup/credentials_popup.dart';
+import '../server_port_tile/server_port_tile.dart';
+import 'hosted_base_uri.dart';
 import 'server_search_button.dart';
+import 'web_default_server_url.dart';
 
 part 'server_url_tile.g.dart';
 
@@ -34,7 +44,7 @@ class ServerUrl extends _$ServerUrl with SharedPreferenceClientMixin<String> {
   @override
   String? build() => initialize(
     DBKeys.serverUrl,
-    initial: kIsWeb ? Uri.base.origin : DBKeys.serverUrl.initial,
+    initial: kIsWeb ? webInitialServerUrl() : DBKeys.serverUrl.initial,
   );
 
   @override
@@ -72,8 +82,7 @@ class ServerUrl extends _$ServerUrl with SharedPreferenceClientMixin<String> {
   }
 }
 
-/// User-configured remote URL. Existing installations migrate their old single
-/// URL into this preference on first read.
+/// Migrates the legacy single URL on first read.
 @riverpod
 class ServerExternalUrl extends _$ServerExternalUrl
     with SharedPreferenceClientMixin<String> {
@@ -83,8 +92,41 @@ class ServerExternalUrl extends _$ServerExternalUrl
     return initialize(
       DBKeys.serverExternalUrl,
       initial:
-          prefs.getString(DBKeys.serverUrl.name) ?? DBKeys.serverUrl.initial,
+          prefs.getString(DBKeys.serverUrl.name) ??
+          (kIsWeb ? webInitialServerUrl() : DBKeys.serverUrl.initial),
     );
+  }
+
+  Future<void> migrateLegacyPort() async {
+    if (ref.read(serverPortToggleProvider) != true) return;
+    final lease = ref.keepAlive();
+    try {
+      await ref.read(backgroundDownloadControllerProvider).changeIdentity(
+        () async {
+          if (ref.read(serverPortToggleProvider) != true) return;
+          final String url = state ?? DBKeys.serverUrl.initial;
+          final port = ref.read(serverPortProvider);
+          if (port != null && url.isNotBlank) {
+            final merged = Endpoints.baseApi(
+              baseUrl: url,
+              port: port,
+              addPort: true,
+              appendApiToUrl: false,
+            );
+            super.update(merged);
+            ref.read(serverPortToggleProvider.notifier)
+                .updateWithPreviousState((_) => false);
+            await ref.read(serverUrlProvider.notifier).setActive(merged);
+          } else {
+            ref.read(serverPortToggleProvider.notifier)
+                .updateWithPreviousState((_) => false);
+          }
+        },
+        preserveSession: true,
+      );
+    } finally {
+      lease.close();
+    }
   }
 
   @override
@@ -106,10 +148,24 @@ class ServerExternalUrl extends _$ServerExternalUrl
       lease.close();
     }
   }
+
+  Future<void> replaceForHostedServer(String target) async {
+    final lease = ref.keepAlive();
+    try {
+      await ref.read(backgroundDownloadControllerProvider).changeIdentity(
+        () async {
+          await clearCredentialsForServerChange(ref);
+          super.update(target);
+          await ref.read(serverUrlProvider.notifier).setActive(target);
+        },
+      );
+    } finally {
+      lease.close();
+    }
+  }
 }
 
-/// Optional LAN URL for the same Suwayomi instance. Changing it never clears
-/// credentials: its entire purpose is to share the remote endpoint's login.
+/// LAN address for the same server; changing it preserves the shared credentials.
 @riverpod
 class ServerLanUrl extends _$ServerLanUrl
     with SharedPreferenceClientMixin<String> {
@@ -119,71 +175,45 @@ class ServerLanUrl extends _$ServerLanUrl
   @override
   void update(String? value) {
     super.update(_normaliseUrl(value));
-    // The active resolver observes this preference and re-checks immediately.
   }
 }
 
-String? _normaliseUrl(String? value) {
-  final trimmed = value?.trim();
-  if (trimmed == null || trimmed.isEmpty) return null;
-  return trimmed.endsWith('/')
-      ? trimmed.substring(0, trimmed.length - 1)
-      : trimmed;
-}
-
-/// Chooses an endpoint. Kept pure apart from the injected probe so it can be
-/// tested without a device network or a real Suwayomi server.
-Future<String> selectServerUrl({
-  required String externalUrl,
-  required String? lanUrl,
-  required Future<bool> Function(String url) isReachable,
-}) async {
-  final lan = _normaliseUrl(lanUrl);
-  if (lan == null) return externalUrl;
-  return await isReachable(lan) ? lan : externalUrl;
-}
-
-Future<bool> serverUrlIsReachable(String url, {http.Client? client}) async {
-  final httpClient = client ?? http.Client();
-  try {
-    // An auth-required response proves that this host is reachable too. Do not
-    // follow this with a GraphQL request: the shared session may be expired.
-    await httpClient
-        .head(Uri.parse(Endpoints.baseApi(baseUrl: url, appendApiToUrl: false)))
-        .timeout(const Duration(seconds: 2));
-    return true;
-  } catch (_) {
-    return false;
-  } finally {
-    if (client == null) {
-      httpClient.close();
-    }
+String webInitialServerUrl() {
+  final candidate = webDefaultServerUrl(readHostedBaseUri());
+  final parsed = Uri.tryParse(candidate);
+  if (parsed != null && parsed.hasScheme && parsed.host.isNotEmpty) {
+    return candidate;
   }
+  return Uri.base.origin;
 }
 
-/// Subscribes to connectivity changes without letting a platform failure
-/// escape. On a sandboxed Linux build there is no system D-Bus to reach
-/// NetworkManager through, and that failure arrives after listen() returns,
-/// so a try/catch around the call cannot see it. An uncaught async error
-/// before the first frame is treated as a fatal startup failure.
+String? _normaliseUrl(String? value) => normaliseServerUrl(value);
+
+/// Handles asynchronous connectivity failures, including missing D-Bus in sandboxed Linux.
 @visibleForTesting
 StreamSubscription<List<ConnectivityResult>> listenToConnectivity(
   Stream<List<ConnectivityResult>> changes,
   void Function() onChange,
 ) => changes.listen((_) => onChange(), onError: (_) {}, cancelOnError: false);
 
-/// Keeps [serverUrlProvider] pointed at the preferred endpoint. It runs at
-/// startup and each interface change, so moving between Wi-Fi and mobile data
-/// automatically re-evaluates the LAN address.
 @Riverpod(keepAlive: true)
 class ServerEndpointResolver extends _$ServerEndpointResolver {
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
-  bool _refreshing = false;
+  final _flight = SingleFlight();
+
+  /// Bumped by every selection, so a late LAN answer from an older one is ignored.
+  int _generation = 0;
 
   @override
   String? build() {
     final external =
         ref.watch(serverExternalUrlProvider) ?? DBKeys.serverUrl.initial;
+    // Settled once the first selection is over, whatever its outcome.
+    final firstSelection = ref.read(firstEndpointSelectionProvider)..announce();
+    if (ref.watch(hostedWebProvider)) {
+      firstSelection.settle();
+      return external;
+    }
     ref.watch(serverLanUrlProvider);
     ref.watch(
       authCredentialsStoreProvider.select(
@@ -193,29 +223,48 @@ class ServerEndpointResolver extends _$ServerEndpointResolver {
         ),
       ),
     );
-    // Desktop and widget-test platforms may not register connectivity_plus,
-    // and a sandboxed Linux build (Flatpak) has no system D-Bus to reach
-    // NetworkManager through. That failure arrives asynchronously, after
-    // listen() returns, so it needs onError rather than a try/catch: an
-    // uncaught async error before the first frame is treated as a fatal
-    // startup failure. Startup selection still works without the stream;
-    // only later interface-change callbacks are lost.
+    // Connectivity plugins or D-Bus may be unavailable; startup selection must still work.
     try {
       _connectivitySubscription ??= listenToConnectivity(
         Connectivity().onConnectivityChanged,
         () => unawaited(refresh(trigger: 'connectivity')),
       );
     } catch (_) {}
-    ref.onDispose(() => _connectivitySubscription?.cancel());
+    // Rebuilds also dispose; clear the field so the next build subscribes again.
+    ref.onDispose(() {
+      _connectivitySubscription?.cancel();
+      _connectivitySubscription = null;
+    });
     Future.microtask(() => refresh(trigger: 'startup'));
     return external;
   }
 
-  /// [trigger] only labels the debug-log line: what made us re-probe.
-  Future<void> refresh({String trigger = 'connection-failure'}) async {
-    if (_refreshing) return;
+  /// Callers arriving during a probe await it, so a connection-failure
+  /// handover reads the endpoint that probe selects rather than the stale one.
+  Future<void> refresh({String trigger = 'connection-failure'}) {
+    final firstSelection = ref.read(firstEndpointSelectionProvider);
+    if (ref.read(hostedWebProvider)) {
+      firstSelection.settle();
+      return Future<void>.value();
+    }
+    var attemptTrigger = trigger;
+    final run = _flight.run(() async {
+      final rerun = await _refreshOnce(attemptTrigger);
+      attemptTrigger = 'settings-changed';
+      return rerun;
+    });
+    unawaited(
+      run
+          .then((_) {}, onError: (Object _) {})
+          .whenComplete(firstSelection.settle),
+    );
+    return run;
+  }
+
+  /// Returns true when the inputs changed mid-probe and selection must run again.
+  Future<bool> _refreshOnce(String trigger) async {
     final credentials = ref.read(authCredentialsStoreProvider.notifier);
-    if (credentials.sessionChanging) return;
+    if (credentials.sessionChanging) return false;
     final epoch = credentials.sessionEpoch;
     final external =
         ref.read(serverExternalUrlProvider) ?? DBKeys.serverUrl.initial;
@@ -227,35 +276,32 @@ class ServerEndpointResolver extends _$ServerEndpointResolver {
         (ref.read(serverExternalUrlProvider) ?? DBKeys.serverUrl.initial) ==
             external &&
         ref.read(serverLanUrlProvider) == lan;
-    _refreshing = true;
+    // Inputs that changed mid-probe make the selection stale, so it runs again.
+    bool inputsChanged() =>
+        ref.mounted && !credentials.sessionChanging && !current();
+    final customHeaders = ref.read(customHttpHeadersProvider).value;
+    final generation = ++_generation;
     try {
-      final probe = Stopwatch();
-      bool? lanReachable;
-      final selected = await selectServerUrl(
+      final watch = Stopwatch()..start();
+      final race = await selectServerEndpoint(
         externalUrl: external,
         lanUrl: lan,
-        isReachable: (url) async {
-          probe.start();
-          lanReachable = await serverUrlIsReachable(url);
-          probe.stop();
-          return lanReachable!;
-        },
+        customHeaders: customHeaders,
       );
-      if (!current()) return;
+      watch.stop();
+      if (!current()) return inputsChanged();
+      final selected = race.selected;
       final previous = ref.read(serverUrlProvider);
-      // A switch rebuilds every server client and re-fetches the library; a
-      // LAN probe failing while Wi-Fi reconnects sends requests to the remote
-      // address, which may not resolve from inside the LAN. Without a LAN
-      // address there's nothing to probe, and every failed read re-runs this:
-      // only a switch is worth a line then.
-      if (lanReachable != null || selected != previous) {
+      // Every failing request asks for a selection, so an outage would log
+      // one line per request; a failure that keeps the address adds nothing
+      // to the request's own http-retry line.
+      final quietFailure =
+          trigger == 'connection-failure' && selected == previous;
+      if (!quietFailure &&
+          (_normaliseUrl(lan) != null || selected != previous)) {
         recordDiagnostic(
           '[${DateTime.now().toIso8601String()}] endpoint: trigger=$trigger '
-          'lan=${switch (lanReachable) {
-            null => 'none',
-            true => 'reachable',
-            false => 'unreachable',
-          }} probeMs=${probe.elapsedMilliseconds} '
+          'lan=${race.lanDiagnostic} probeMs=${watch.elapsedMilliseconds} '
           'selected=${selected == external ? 'external' : 'lan'}'
           '${selected == previous ? '' : ' switched'}\n',
         );
@@ -264,11 +310,62 @@ class ServerEndpointResolver extends _$ServerEndpointResolver {
           .read(serverUrlProvider.notifier)
           .setActive(selected, isCurrent: current);
       if (current()) state = selected;
-    } finally {
-      _refreshing = false;
-      if (ref.mounted && !credentials.sessionChanging && !current()) {
-        unawaited(refresh());
+      final pendingLan = race.pendingLan;
+      if (pendingLan != null) {
+        unawaited(
+          _moveToLanWhenItAnswers(
+            pendingLan,
+            lan: _normaliseUrl(lan)!,
+            generation: generation,
+            current: current,
+          ),
+        );
       }
+      return inputsChanged();
+    } catch (_) {
+      // A rerun on the new inputs supersedes this attempt's failure.
+      if (inputsChanged()) return true;
+      rethrow;
+    }
+  }
+
+  /// Moves the session to the LAN when its probe confirms after the external
+  /// address was selected, unless a newer selection or input change came first.
+  /// Rare (a LAN slower than the external address plus [kLanGrace]), and the
+  /// same session-preserving handover as a Wi-Fi switch: requests already sent
+  /// finish on the external address, later ones use the LAN.
+  Future<void> _moveToLanWhenItAnswers(
+    Future<bool> pendingLan, {
+    required String lan,
+    required int generation,
+    required bool Function() current,
+  }) async {
+    if (!await pendingLan) return;
+    bool stillCurrent() => generation == _generation && current();
+    // The selection's own flight may still be running; once it ends, this
+    // move runs in a flight of its own so no selection interleaves with it.
+    while (stillCurrent()) {
+      var ran = false;
+      try {
+        await _flight.run(() async {
+          ran = true;
+          if (!stillCurrent() || ref.read(serverUrlProvider) == lan) {
+            return false;
+          }
+          recordDiagnostic(
+            '[${DateTime.now().toIso8601String()}] endpoint: trigger=late-lan '
+            'lan=reachable selected=lan switched\n',
+          );
+          await ref
+              .read(serverUrlProvider.notifier)
+              .setActive(lan, isCurrent: stillCurrent);
+          if (stillCurrent()) state = lan;
+          return false;
+        });
+      } catch (_) {
+        return;
+      }
+      if (ran) return;
     }
   }
 }
@@ -281,13 +378,80 @@ bool _isDifferentHost(String? a, String? b) {
   return ua.scheme != ub.scheme || ua.host != ub.host || ua.port != ub.port;
 }
 
-/// Wipe credentials and bump the epoch on an endpoint change (URL, port, or
-/// port toggle) so the old server's creds can't reach the new one.
+bool _isDifferentServerBase(String? a, String? b) {
+  if (a == null || b == null || a == b) return false;
+  final na = normaliseServerUrl(a);
+  final nb = normaliseServerUrl(b);
+  if (na == nb) return false;
+  if (na == null || nb == null) return true;
+  if (_isDifferentHost(na, nb)) return true;
+  final ua = Uri.tryParse(na);
+  final ub = Uri.tryParse(nb);
+  if (ua == null || ub == null) return true;
+  return ua.path != ub.path;
+}
+
+/// Clears credentials and bumps the epoch so an endpoint change cannot leak them to another server.
 Future<void> clearCredentialsForServerChange(Ref ref) async {
+  await ref.read(signedOutProvider.notifier).set(true);
+  ref.read(needsReauthProvider.notifier).set(false);
   await ref.read(credentialsProvider.notifier).set(null);
   await ref
       .read(authCredentialsStoreProvider.notifier)
       .clearAllForServerSwitch();
+  ref.read(serverLanUrlProvider.notifier).update(null);
+}
+
+Future<void> repairHostedServerAddress(
+  ProviderContainer container, {
+  String? pageBase,
+}) async {
+  final target =
+      _normaliseUrl(pageBase ?? webInitialServerUrl()) ?? webInitialServerUrl();
+  final currentExternal = container.read(serverExternalUrlProvider);
+  final currentUrl = container.read(serverUrlProvider);
+  final currentLan = container.read(serverLanUrlProvider);
+  final portToggleOn = container.read(serverPortToggleProvider) == true;
+  if (currentExternal == target &&
+      currentUrl == target &&
+      currentLan == null &&
+      !portToggleOn) {
+    return;
+  }
+  final differentExternal = _isDifferentServerBase(currentExternal, target);
+  final staleActiveLan =
+      !differentExternal &&
+      currentLan != null &&
+      !_isDifferentServerBase(currentUrl, currentLan);
+  final differentServer =
+      differentExternal ||
+      (_isDifferentServerBase(currentUrl, target) && !staleActiveLan);
+  if (differentServer) {
+    await container
+        .read(serverExternalUrlProvider.notifier)
+        .replaceForHostedServer(target);
+  } else {
+    if (currentExternal != target) {
+      container
+          .read(serverExternalUrlProvider.notifier)
+          .updateWithPreviousState((_) => target);
+    }
+    if (currentUrl != target) {
+      container
+          .read(serverUrlProvider.notifier)
+          .updateWithPreviousState((_) => target);
+    }
+  }
+  if (container.read(serverLanUrlProvider) != null) {
+    container
+        .read(serverLanUrlProvider.notifier)
+        .updateWithPreviousState((_) => null);
+  }
+  if (portToggleOn) {
+    container
+        .read(serverPortToggleProvider.notifier)
+        .updateWithPreviousState((_) => false);
+  }
 }
 
 class ServerUrlTile extends ConsumerWidget {
@@ -299,11 +463,19 @@ class ServerUrlTile extends ConsumerWidget {
     return SettingsPropTile(
       title: context.l10n.serverUrl,
       subtitle: serverUrl,
-      leading: const Icon(Icons.computer_rounded),
       type: SettingsPropType<void>.textField(
         hintText: context.l10n.serverUrlHintText,
         value: serverUrl,
         onChanged: (value) async {
+          if (_isDifferentHost(serverUrl, _normaliseUrl(value))) {
+            final confirmed = await confirmAction(
+              context,
+              title: context.l10n.confirmServerOriginTitle,
+              message: context.l10n.confirmServerOriginMessage,
+              action: context.l10n.save,
+            );
+            if (!confirmed || !context.mounted) return;
+          }
           stayOnConnectionAfterIdentityChange();
           await ref.read(serverExternalUrlProvider.notifier).update(value);
           return;
@@ -322,7 +494,6 @@ class ServerLanUrlTile extends ConsumerWidget {
     return SettingsPropTile(
       title: context.l10n.serverLanUrl,
       subtitle: serverUrl ?? context.l10n.serverLanUrlOptional,
-      leading: const Icon(Icons.home_rounded),
       trailing: !kIsWeb ? const ServerSearchButton() : null,
       type: SettingsPropType<void>.textField(
         hintText: context.l10n.serverLanUrlHintText,

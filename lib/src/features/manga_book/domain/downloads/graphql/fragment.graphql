@@ -3,15 +3,23 @@ fragment DownloadDto on DownloadType {
         id
         name
         sourceOrder
-        isDownloaded
+        user {
+            isDownloaded
+        }
         pageCount
     }
 
     manga {
         id
         title
-        downloadCount
+        user {
+            downloadCount
+            inLibrary
+        }
         thumbnailUrl
+        source {
+            id
+        }
     }
     progress
     state

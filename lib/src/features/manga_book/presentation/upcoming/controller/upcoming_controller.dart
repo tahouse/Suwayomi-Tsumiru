@@ -8,16 +8,39 @@ import 'dart:math' as math;
 
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
+import '../../../../../constants/db_keys.dart';
 import '../../../../../global_providers/global_providers.dart';
 import '../../../../../graphql/__generated__/schema.graphql.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
+import '../../../../../utils/mixin/shared_preferences_client_mixin.dart';
 import '../../../data/upcoming/graphql/__generated__/query.graphql.dart';
+import '../../../data/updates/updates_repository.dart';
 import '../../../domain/manga/manga_model.dart';
 import '../../../domain/next_update/next_update_predictor.dart';
 
 part 'upcoming_controller.g.dart';
 
-/// One day's worth of predicted releases.
+enum UpcomingView { month, week }
+
+@riverpod
+class UpcomingViewNotifier extends _$UpcomingViewNotifier
+    with SharedPreferenceEnumClientMixin<UpcomingView> {
+  @override
+  UpcomingView? build() => initialize(
+    DBKeys.upcomingView,
+    enumList: UpcomingView.values,
+    initial: UpcomingView.week,
+  );
+}
+
+@riverpod
+class UpcomingShowPastReleasesNotifier
+    extends _$UpcomingShowPastReleasesNotifier
+    with SharedPreferenceClientMixin<bool> {
+  @override
+  bool? build() => initialize(DBKeys.upcomingShowPastReleases);
+}
+
 class UpcomingGroup {
   const UpcomingGroup({required this.date, required this.mangas});
 
@@ -26,8 +49,7 @@ class UpcomingGroup {
   final List<MangaDto> mangas;
 }
 
-/// The Upcoming screen's data: the grouped list (one [UpcomingGroup] per future
-/// day, ascending) and the per-day counts the calendar paints as dots/badges.
+/// Future-day groups in ascending order, with per-day calendar counts.
 class UpcomingData {
   const UpcomingData({required this.groups, required this.events});
 
@@ -39,8 +61,7 @@ class UpcomingData {
   static const empty = UpcomingData(groups: [], events: {});
 }
 
-/// Pure grouping: bucket `(manga, predictedDate)` pairs into per-day groups
-/// (today onward, ascending) plus the per-day count map. Testable in isolation.
+/// Groups today-or-later predictions by day in ascending order.
 UpcomingData buildUpcomingData(
   List<({MangaDto manga, DateTime date})> entries, {
   required DateTime today,
@@ -59,28 +80,26 @@ UpcomingData buildUpcomingData(
   );
 }
 
-/// Every manga in the library (across all categories), in one query.
 @riverpod
 Future<List<MangaDto>> upcomingLibraryMangas(Ref ref) async {
   final nodes = await ref
       .watch(graphQlClientProvider)
       .query$GetLibraryMangas(
         Options$Query$GetLibraryMangas(
-          variables: Variables$Query$GetLibraryMangas(withFirstUnread: false),
+          variables: Variables$Query$GetLibraryMangas(
+            withLibraryFields: false,
+            withFirstUnread: false,
+          ),
         ),
       )
       .getData((data) => data.mangas.nodes);
   return [for (final n in nodes ?? const []) n as MangaDto];
 }
 
-/// Predicts the next release for every (non-completed) library series from its
-/// own chapter history and groups them by date. Chapter lists are loaded in
-/// bounded-concurrency batches so a large library doesn't open N sockets at
-/// once. Reuses the same [predictNextUpdate] the manga-details estimate uses.
+/// Predicts non-completed library series in bounded batches to limit concurrent chapter requests.
 @riverpod
 Future<UpcomingData> upcoming(Ref ref) async {
-  // Read before the await: this provider auto-disposes and touching ref after
-  // the async gap throws UnmountedRefException.
+  // Capture before await; this autoDispose provider may be gone when the fetch completes.
   final client = ref.watch(graphQlClientProvider);
   final mangas = await ref.watch(upcomingLibraryMangasProvider.future);
   final now = DateTime.now();
@@ -116,4 +135,41 @@ Future<UpcomingData> upcoming(Ref ref) async {
         results.whereType<({MangaDto manga, DateTime date})>());
   }
   return buildUpcomingData(entries, today: now);
+}
+
+typedef CalendarSeries = ({
+  int id,
+  String title,
+  String? thumbnailUrl,
+  String displayCoverUrl,
+  String? coverVersion,
+  String? thumbnailUrlLastFetched,
+});
+
+@riverpod
+Future<Map<DateTime, List<CalendarSeries>>> upcomingPastReleases(
+  Ref ref, {
+  required DateTime start,
+  required DateTime end,
+}) async {
+  final chapters = await ref
+      .watch(updatesRepositoryProvider)
+      .getChaptersInRange(start: start, end: end);
+  final byDay = <DateTime, Map<int, CalendarSeries>>{};
+  for (final chapter in chapters) {
+    final seconds = int.tryParse(chapter.fetchedAt);
+    if (seconds == null) continue;
+    final fetched = DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
+    final day = DateTime(fetched.year, fetched.month, fetched.day);
+    final manga = chapter.manga;
+    (byDay[day] ??= {})[manga.id] = (
+      id: manga.id,
+      title: manga.title,
+      thumbnailUrl: manga.thumbnailUrl,
+      displayCoverUrl: manga.displayCoverUrl,
+      coverVersion: manga.coverVersion,
+      thumbnailUrlLastFetched: manga.thumbnailUrlLastFetched,
+    );
+  }
+  return {for (final day in byDay.entries) day.key: day.value.values.toList()};
 }

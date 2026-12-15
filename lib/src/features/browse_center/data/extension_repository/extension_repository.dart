@@ -6,9 +6,9 @@
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:graphql/client.dart';
 import 'package:http/http.dart' as http;
+import 'package:material_ui/material_ui.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../../global_providers/global_providers.dart';
@@ -98,11 +98,18 @@ class ExtensionRepository {
       )
       .getData((data) {});
 
-  /// How many installed extensions have an update waiting.
-  ///
-  /// A plain query, unlike [getExtensionListStream] — that one is a mutation
-  /// that sends the server out to the extension repos, which is far too much to
-  /// do for a number on a navigation bar.
+  Future<void> updateAllExtensions(List<String> ids) => client
+      .mutate$UpdateExtensions(
+        Options$Mutation$UpdateExtensions(
+          variables: Variables$Mutation$UpdateExtensions(
+            ids: ids,
+            update: true,
+          ),
+        ),
+      )
+      .getData((data) {});
+
+  /// Queries the update count without triggering the server repository refresh mutation.
   Future<int> getExtensionUpdateCount() => client
       .query$ExtensionUpdateCount(
         Options$Query$ExtensionUpdateCount(

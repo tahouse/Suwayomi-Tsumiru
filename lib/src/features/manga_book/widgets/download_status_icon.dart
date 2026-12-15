@@ -4,17 +4,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
-import '../../../constants/app_sizes.dart';
 import '../../../graphql/__generated__/schema.graphql.dart';
 import '../../../utils/extensions/custom_extensions.dart';
 import '../../../utils/misc/toast/toast.dart';
-import '../../../utils/theme/brand.dart';
 import '../../../widgets/custom_circular_progress_indicator.dart';
+import '../../../widgets/popup_widgets/confirm_action.dart';
 import '../../account/data/account_providers.dart';
 import '../../auth/data/auth_credentials_store.dart';
 import '../../offline/data/offline_download_providers.dart';
@@ -123,9 +123,13 @@ class DownloadStatusIcon extends HookConsumerWidget {
     }, [downloadUpdate != null]);
 
     if (isLoading.value) {
-      return Padding(
-        padding: KEdgeInsets.h8.size,
+      final box = resolveIconButtonBox(context);
+      return SizedBox(
+        width: box.width,
+        height: box.height,
+        child: Center(
         child: MiniCircularProgressIndicator(color: context.iconColor),
+        ),
       );
     } else {
       if (downloadUpdate != null) {
@@ -135,13 +139,10 @@ class DownloadStatusIcon extends HookConsumerWidget {
             onPressed: !canDownload
                 ? null
                 : () => toggleChapterToQueue(toast, ref, isError: true),
-            icon: const Icon(Icons.replay_rounded),
+            icon: const Icon(FluentIcons.replay_24_regular),
           );
         } else if (downloadUpdate.state == DownloadState.QUEUED) {
-          // Waiting its turn, not downloading. An indeterminate spinner here
-          // repaints every frame, so queueing a series set every visible row
-          // animating until its turn came. A determinate ring doesn't animate
-          // at all, so a chapter paused partway keeps showing how far it got.
+          // Use a determinate ring for queued chapters to avoid per-frame animation on every visible row.
           return IconButton(
             tooltip: canDownload ? null : context.l10n.accountPermissionDenied,
             onPressed: !canDownload
@@ -152,7 +153,7 @@ class DownloadStatusIcon extends HookConsumerWidget {
                     value: downloadUpdate.progress,
                     color: context.iconColor,
                   )
-                : Icon(Icons.schedule_rounded, color: context.iconColor),
+                : Icon(FluentIcons.clock_24_regular, color: context.iconColor),
           );
         } else {
           return IconButton(
@@ -171,13 +172,21 @@ class DownloadStatusIcon extends HookConsumerWidget {
       } else {
         if (isDownloaded) {
           return IconButton(
-            // Cloud = the SERVER copy; solid indigo = "you have it".
-            icon: brandGradientIcon(context, Icons.cloud_done_rounded),
+            icon: Icon(
+              FluentIcons.cloud_checkmark_24_filled,
+              color: context.theme.colorScheme.primary,
+            ),
             onPressed: () async {
-              // Captured up front: the network mutation below can outlive
-              // this icon (the chapter row it belongs to can disappear once
-              // the delete resolves). `ref.read` throws once that happens; a
-              // container obtained now stays valid regardless.
+              if (!await confirmAction(
+                    context,
+                    title: context.l10n.deleteServerDownloads,
+                    message: context.l10n.confirmDeleteBothDownloadsMessage,
+                    action: context.l10n.delete,
+                  ) ||
+                  !context.mounted) {
+                return;
+              }
+              // Capture the container before awaiting deletion; the chapter row and its ref may disappear.
               final containerRead = ProviderScope.containerOf(
                 context,
                 listen: false,
@@ -194,7 +203,6 @@ class DownloadStatusIcon extends HookConsumerWidget {
               );
               result.showToastOnError(toast);
               if (!result.hasError) {
-                // Same selected set (device ⊆ server).
                 await cascadeServerDeleteToDevice(containerRead, deleteIds);
               }
               await newUpdatePair(ref, (value) => isLoading.value = value);
@@ -208,9 +216,8 @@ class DownloadStatusIcon extends HookConsumerWidget {
             );
           }
           return IconButton(
-            // Muted outline = a "get it on the server" button.
             icon: Icon(
-              Icons.cloud_download_outlined,
+              FluentIcons.cloud_arrow_down_24_regular,
               color: context.theme.colorScheme.onSurfaceVariant,
             ),
             tooltip: canDownload ? null : context.l10n.accountPermissionDenied,
@@ -218,8 +225,7 @@ class DownloadStatusIcon extends HookConsumerWidget {
                 ? null
                 : () async {
                     isEnqueuing.value = true;
-                    // Held until the queue feed reports the chapter, but not forever
-                    // if the feed is down or the server skips it.
+                    // Wait for the queue feed, bounded to handle a disconnected feed or a skipped chapter.
                     if (await toggleChapterToQueue(toast, ref, isAdd: true)) {
                       await Future.delayed(const Duration(seconds: 10));
                     }

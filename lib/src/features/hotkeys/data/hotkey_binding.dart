@@ -14,10 +14,7 @@ class GoBackIntent extends Intent {
   const GoBackIntent();
 }
 
-/// Esc. Closes the quick-open overlay if it's showing, else goes back. Bound
-/// directly in the host's Shortcuts (not via the framework DismissIntent,
-/// which pushed routes like the manga details screen don't propagate up to
-/// the host) so it fires reliably on every screen.
+/// Bind directly in the host: pushed routes do not propagate DismissIntent to it.
 class EscapeIntent extends Intent {
   const EscapeIntent();
 }
@@ -34,10 +31,13 @@ class OpenSearchIntent extends Intent {
   const OpenSearchIntent();
 }
 
-/// Sentinel for rows documented on the page but NOT bound via a keyboard
-/// Shortcut: Esc (routed through DismissIntent) and the mouse back-button
-/// (handled by a Listener); excluded from the Shortcuts map via
-/// [GlobalHotkey.hasKeyboardActivator].
+class ToggleFullscreenIntent extends Intent {
+  const ToggleFullscreenIntent();
+}
+
+enum HotkeyPlatform { all, desktop, nonMacDesktop, macOS }
+
+/// Sentinel for non-keyboard rows, excluded from the Shortcuts map.
 class _NoActivator extends ShortcutActivator {
   const _NoActivator();
   @override
@@ -56,14 +56,14 @@ class GlobalHotkey {
     required this.intent,
     required this.label,
     required this.displayKeys,
-    this.desktopOnly = false,
+    this.platform = HotkeyPlatform.all,
   });
 
   final ShortcutActivator activator;
   final Intent intent;
   final String Function(AppLocalizations) label;
   final List<String> displayKeys;
-  final bool desktopOnly;
+  final HotkeyPlatform platform;
 
   bool get hasKeyboardActivator => activator is! _NoActivator;
 }
@@ -72,10 +72,9 @@ String _backLabel(AppLocalizations l) => l.hotkeyGoBack;
 String _searchLabel(AppLocalizations l) => l.hotkeyOpenSearch;
 String _libraryLabel(AppLocalizations l) => l.hotkeyOpenLibrary;
 String _downloadsLabel(AppLocalizations l) => l.hotkeyOpenDownloads;
+String _fullscreenLabel(AppLocalizations l) => l.hotkeyToggleFullscreen;
 
-// Entries sharing a label render as one grouped row on the Hotkeys page
-// (e.g. all three "Go back" bindings on a single line). Order here is the
-// page order.
+// Shared labels group bindings into one row; registry order determines page order.
 const List<GlobalHotkey> globalHotkeys = [
   GlobalHotkey(
     activator: SingleActivator(LogicalKeyboardKey.escape),
@@ -112,24 +111,49 @@ const List<GlobalHotkey> globalHotkeys = [
     intent: OpenLibraryIntent(),
     label: _libraryLabel,
     displayKeys: ['Ctrl', 'L'],
-    desktopOnly: true,
+    platform: HotkeyPlatform.desktop,
   ),
   GlobalHotkey(
     activator: SingleActivator(LogicalKeyboardKey.keyJ, control: true),
     intent: OpenDownloadsIntent(),
     label: _downloadsLabel,
     displayKeys: ['Ctrl', 'J'],
-    desktopOnly: true,
+    platform: HotkeyPlatform.desktop,
+  ),
+  GlobalHotkey(
+    activator: noActivator,
+    intent: ToggleFullscreenIntent(),
+    label: _fullscreenLabel,
+    displayKeys: ['F11'],
+    platform: HotkeyPlatform.nonMacDesktop,
+  ),
+  GlobalHotkey(
+    activator: noActivator,
+    intent: ToggleFullscreenIntent(),
+    label: _fullscreenLabel,
+    displayKeys: ['Ctrl', '⌘', 'F'],
+    platform: HotkeyPlatform.macOS,
   ),
 ];
 
-List<GlobalHotkey> activeGlobalHotkeys() =>
-    globalHotkeys.where((h) => !h.desktopOnly || isDesktopPlatform).toList();
+List<GlobalHotkey> activeGlobalHotkeys() => globalHotkeys.where((h) {
+  return switch (h.platform) {
+    HotkeyPlatform.all => true,
+    HotkeyPlatform.desktop => isDesktopPlatform,
+    HotkeyPlatform.nonMacDesktop => isDesktopPlatform && !isMacOSRuntime,
+    HotkeyPlatform.macOS => isDesktopPlatform && isMacOSRuntime,
+  };
+}).toList();
 
 class HotkeyDisplay {
-  const HotkeyDisplay({required this.label, required this.displayKeys});
+  const HotkeyDisplay({
+    required this.label,
+    required this.displayKeys,
+    this.additionalChords = const [],
+  });
   final String Function(AppLocalizations) label;
   final List<String> displayKeys;
+  final List<List<String>> additionalChords;
 }
 
 String _rPrevPage(AppLocalizations l) => l.hotkeyReaderPrevPage;
@@ -139,13 +163,34 @@ String _rLastPage(AppLocalizations l) => l.hotkeyReaderLastPage;
 String _rPrevChapter(AppLocalizations l) => l.hotkeyReaderPrevChapter;
 String _rNextChapter(AppLocalizations l) => l.hotkeyReaderNextChapter;
 String _rToggleMenu(AppLocalizations l) => l.hotkeyReaderToggleMenu;
+String _rOffsetDoublePages(AppLocalizations l) => l.offsetDoublePages;
+String _rZoom(AppLocalizations l) => l.hotkeyReaderZoom;
 
 const List<HotkeyDisplay> readerHotkeyDisplays = [
   HotkeyDisplay(label: _rPrevPage, displayKeys: ['←', 'A']),
   HotkeyDisplay(label: _rNextPage, displayKeys: ['→', 'D']),
   HotkeyDisplay(label: _rFirstPage, displayKeys: ['Home']),
   HotkeyDisplay(label: _rLastPage, displayKeys: ['End']),
-  HotkeyDisplay(label: _rPrevChapter, displayKeys: [',']),
-  HotkeyDisplay(label: _rNextChapter, displayKeys: ['.']),
+  HotkeyDisplay(label: _rPrevChapter, displayKeys: [',', 'P']),
+  HotkeyDisplay(label: _rNextChapter, displayKeys: ['.', 'N']),
+  HotkeyDisplay(label: _rOffsetDoublePages, displayKeys: ['O']),
   HotkeyDisplay(label: _rToggleMenu, displayKeys: ['Esc']),
+];
+
+List<HotkeyDisplay> readerHotkeyDisplaysForPlatform(
+  TargetPlatform platform, {
+  required bool isDesktopTarget,
+}) => [
+  ...readerHotkeyDisplays,
+  if (isDesktopTarget)
+    HotkeyDisplay(
+      label: _rZoom,
+      displayKeys: [
+        platform == TargetPlatform.macOS ? '⌘' : 'Ctrl',
+        'Scroll',
+      ],
+      additionalChords: const [
+        ['Pinch'],
+      ],
+    ),
 ];

@@ -1,9 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gql/ast.dart';
 import 'package:graphql/client.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/misc.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/features/account/data/account_providers.dart';
 import 'package:tsumiru/src/features/account/domain/account_access.dart';
@@ -13,6 +14,7 @@ import 'package:tsumiru/src/features/settings/presentation/koreader_sync/koreade
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:tsumiru/src/graphql/__generated__/schema.graphql.dart';
 import 'package:tsumiru/src/l10n/generated/app_localizations.dart';
+import 'package:tsumiru/src/widgets/desktop/desktop_top_bar.dart';
 
 class KoSyncLink extends Link {
   KoSyncLink({this.connectSucceeds = true});
@@ -91,6 +93,17 @@ Future<void> pumpScreen(
 }) async {
   SharedPreferences.setMockInitialValues({});
   final prefs = await SharedPreferences.getInstance();
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(const MethodChannel('window_manager'), (
+        call,
+      ) async {
+        if (call.method == 'isMaximized') return false;
+        return null;
+      });
+  addTearDown(
+    () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('window_manager'), null),
+  );
   final client = GraphQLClient(
     link: link,
     cache: GraphQLCache(store: InMemoryStore()),
@@ -109,10 +122,20 @@ Future<void> pumpScreen(
           ),
         ...overrides,
       ],
-      child: const MaterialApp(
+      // Native desktop draws the toolbar in the shell bar above the page.
+      child: MaterialApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
-        home: KoreaderSyncSettingsScreen(),
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => Column(
+              children: [
+                if (showsMergedTopBar(context)) const DesktopTopBar(),
+                const Expanded(child: KoreaderSyncSettingsScreen()),
+              ],
+            ),
+          ),
+        ),
       ),
     ),
   );
@@ -125,7 +148,7 @@ Future<void> openConnectDialog(WidgetTester tester) async {
 }
 
 void main() {
-  testWidgets('shows Disconnected and the four settings rows', (tester) async {
+  testWidgets('load, unsupported server and connect states', (tester) async {
     await pumpScreen(tester, KoSyncLink());
 
     expect(find.text('KOReader Sync'), findsOneWidget);
@@ -137,11 +160,9 @@ void main() {
     expect(find.text('Prompt'), findsNWidgets(2));
     expect(find.text('Binary'), findsOneWidget);
     expect(find.text('0'), findsOneWidget);
-  });
 
-  testWidgets('a server without KOReader Sync fields shows the update message', (
-    tester,
-  ) async {
+    // A server without KOReader Sync fields shows the update message.
+    await tester.pumpWidget(const SizedBox.shrink());
     await pumpScreen(
       tester,
       KoSyncLink(),
@@ -159,21 +180,17 @@ void main() {
       ),
       findsOneWidget,
     );
-  });
 
-  testWidgets('a failed connect keeps the dialog open and saves nothing', (
-    tester,
-  ) async {
-    final link = KoSyncLink(connectSucceeds: false);
-    await pumpScreen(tester, link);
+    // A failed connect keeps the dialog open and saves nothing.
+    await tester.pumpWidget(const SizedBox.shrink());
+    final failing = KoSyncLink(connectSucceeds: false);
+    await pumpScreen(tester, failing);
     await openConnectDialog(tester);
-
     expect(find.text('Connect to KOReader Sync server'), findsOneWidget);
     await tester.enterText(find.byType(TextFormField).at(1), 'tsumiru');
     await tester.enterText(find.byType(TextFormField).at(2), 'secret');
     await tester.tap(find.text('Connect'));
     await tester.pumpAndSettle();
-
     expect(find.text('Connect to KOReader Sync server'), findsOneWidget);
     expect(find.text('tsumiru'), findsOneWidget);
     expect(
@@ -183,22 +200,18 @@ void main() {
       ),
       findsOneWidget,
     );
-    expect(link.operations, ['KoSyncStatus', 'ConnectKoSyncAccount']);
-  });
+    expect(failing.operations, ['KoSyncStatus', 'ConnectKoSyncAccount']);
 
-  testWidgets('a successful connect shows the connected status', (
-    tester,
-  ) async {
-    final link = KoSyncLink();
-    await pumpScreen(tester, link);
+    // A successful connect shows the connected status.
+    await tester.pumpWidget(const SizedBox.shrink());
+    final succeeding = KoSyncLink();
+    await pumpScreen(tester, succeeding);
     await openConnectDialog(tester);
-
     await tester.enterText(find.byType(TextFormField).at(0), 'http://example');
     await tester.enterText(find.byType(TextFormField).at(1), 'tsumiru');
     await tester.enterText(find.byType(TextFormField).at(2), 'secret');
     await tester.tap(find.text('Connect'));
     await tester.pumpAndSettle();
-
     expect(find.text('Connect to KOReader Sync server'), findsNothing);
     expect(find.text('Connected as tsumiru to http://example'), findsOneWidget);
   });

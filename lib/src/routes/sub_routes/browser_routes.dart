@@ -14,16 +14,15 @@ class BrowseShellRoute extends StatefulShellRouteData {
     BuildContext context,
     StatefulNavigationShell navigationShell,
     List<Widget> children,
-  ) =>
-      BrowseScreen(
-        key: const ValueKey('browse'),
-        currentIndex: navigationShell.currentIndex,
-        onDestinationSelected: (index) => navigationShell.goBranch(
-          index,
-          initialLocation: index == navigationShell.currentIndex,
-        ),
-        children: children,
-      );
+  ) => BrowseScreen(
+    key: const ValueKey('browse'),
+    currentIndex: navigationShell.currentIndex,
+    onDestinationSelected: (index) => navigationShell.goBranch(
+      index,
+      initialLocation: index == navigationShell.currentIndex,
+    ),
+    children: children,
+  );
 
   @override
   Widget builder(context, state, navigationShell) => navigationShell;
@@ -62,7 +61,8 @@ class BrowseMigrateRoute extends GoRouteData with $BrowseMigrateRoute {
   const BrowseMigrateRoute();
 
   @override
-  Widget build(context, state) => const MigrationSourcePickerBody();
+  Widget build(context, state) =>
+      const MigrationSourcePickerBody(hideInnerSearchOnDesktop: true);
 }
 
 class SourceTypeRoute extends GoRouteData with $SourceTypeRoute {
@@ -77,19 +77,24 @@ class SourceTypeRoute extends GoRouteData with $SourceTypeRoute {
 
   static final $parentNavigatorKey = _quickOpenNavigatorKey;
 
+  Widget get _screen => SourceMangaListScreen(
+    key: ValueKey('$sourceId-$sourceType'),
+    sourceId: sourceId,
+    sourceType: sourceType,
+    initialQuery: query,
+  );
+
   @override
-  Widget build(context, state) => SourceMangaListScreen(
-        key: ValueKey('$sourceId-$sourceType'),
-        sourceId: sourceId,
-        sourceType: sourceType,
-        initialQuery: query,
-      );
+  Widget build(context, state) =>
+      DetailNavigationShellScreen(child: _screen);
+
+  @override
+  Page<void> buildPage(BuildContext context, GoRouterState state) =>
+      detailNavigationPage(context, state, _screen);
 }
 
-class SourceFilterRoute extends GoRouteData with $SourceFilterRoute {
+class SourceFilterRoute extends DetailShellRouteData with $SourceFilterRoute {
   const SourceFilterRoute();
-
-  static final $parentNavigatorKey = _quickOpenNavigatorKey;
 
   @override
   Widget build(context, state) => const SourceFilterScreen();
@@ -101,6 +106,25 @@ class SourcePreferenceRoute extends GoRouteData with $SourcePreferenceRoute {
   static final $parentNavigatorKey = _quickOpenNavigatorKey;
   final String sourceId;
 
+  Widget get _screen => SourcePreferenceScreen(sourceId: sourceId);
+
   @override
-  Widget build(context, state) => SourcePreferenceScreen(sourceId: sourceId);
+  Widget build(context, state) =>
+      DetailNavigationShellScreen(child: _screen);
+
+  @override
+  Page<void> buildPage(BuildContext context, GoRouterState state) =>
+      detailNavigationPage(context, state, _screen);
+}
+
+class ExtensionInfoRoute extends GoRouteData with $ExtensionInfoRoute {
+  const ExtensionInfoRoute({required this.pkgName});
+  final String pkgName;
+  static final $parentNavigatorKey = _quickOpenNavigatorKey;
+  Widget get _screen => ExtensionInfoScreen(pkgName: pkgName);
+  @override
+  Widget build(context, state) => DetailNavigationShellScreen(child: _screen);
+  @override
+  Page<void> buildPage(BuildContext context, GoRouterState state) =>
+      detailNavigationPage(context, state, _screen);
 }

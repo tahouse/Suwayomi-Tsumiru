@@ -5,20 +5,25 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 enum AppUrls {
-  sorayomiGithubUrl(url: "https://github.com/Suwayomi/Suwayomi-Tsumiru"),
-  sorayomiLatestReleaseUrl(
-      url: "https://github.com/Suwayomi/Suwayomi-Tsumiru/releases/latest"),
-  tachideskHelp(url: "https://tsumiru.app/docs/guides/getting-started"),
-  // What's New points at the GitHub Releases page so it always shows the
-  // current release notes — the old docs-site changelog was hand-maintained and
-  // went stale (stuck at v0.6.1 while the app shipped v0.7.1).
-  sorayomiWhatsNew(url: "https://github.com/Suwayomi/Suwayomi-Tsumiru/releases"),
-  sorayomiLatestReleaseApiUrl(
-    url: "https://api.github.com/repos/Suwayomi/Suwayomi-Tsumiru/releases/latest",
+  githubUrl(url: "https://github.com/Suwayomi/Suwayomi-Tsumiru"),
+  latestReleaseUrl(
+    url: "https://github.com/Suwayomi/Suwayomi-Tsumiru/releases/latest",
   ),
+  downloadPage(url: "https://tsumiru.app/download/"),
+  flathub(url: "https://flathub.org/apps/app.tsumiru.Tsumiru"),
+  iosInstallGuide(url: "https://tsumiru.app/docs/guides/install-ios"),
+  privacyPolicy(url: "https://tsumiru.app/privacy/"),
+  tachideskHelp(url: "https://tsumiru.app/docs/guides/getting-started"),
+  whatsNew(url: "https://github.com/Suwayomi/Suwayomi-Tsumiru/releases"),
+  latestReleaseApiUrl(
+    url:
+        "https://api.github.com/repos/Suwayomi/Suwayomi-Tsumiru/releases/latest",
+  ),
+  weblateTranslate(url: "https://hosted.weblate.org/engage/suwayomi/"),
   flareSolverr(
-      url:
-          "https://github.com/FlareSolverr/FlareSolverr?tab=readme-ov-file#installation");
+    url:
+        "https://github.com/FlareSolverr/FlareSolverr?tab=readme-ov-file#installation",
+  );
 
   const AppUrls({required this.url});
 

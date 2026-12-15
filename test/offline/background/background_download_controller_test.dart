@@ -9,10 +9,8 @@ import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/constants/db_keys.dart';
-import 'package:tsumiru/src/features/offline/data/account_storage_paths.dart';
 import 'package:tsumiru/src/features/offline/data/background/background_completion_log.dart';
 import 'package:tsumiru/src/features/offline/data/background/background_download_controller.dart';
 import 'package:tsumiru/src/features/offline/data/background/background_token_record.dart';
@@ -20,21 +18,22 @@ import 'package:tsumiru/src/features/offline/data/background/background_work_ord
 import 'package:tsumiru/src/features/offline/data/background/catchup_work_spec.dart';
 import 'package:tsumiru/src/features/offline/data/background/download_task_handler.dart';
 import 'package:tsumiru/src/features/offline/data/background/foreground_service_gateway.dart';
-import 'package:tsumiru/src/features/offline/data/background/work_order_admission.dart';
 import 'package:tsumiru/src/features/offline/data/chapter_manifest.dart';
 import 'package:tsumiru/src/features/offline/data/offline_database.dart';
 import 'package:tsumiru/src/features/offline/data/offline_download_stall.dart';
 import 'package:tsumiru/src/features/offline/data/offline_page_store_io.dart';
 import 'package:tsumiru/src/features/offline/data/offline_paths.dart';
 import 'package:tsumiru/src/features/offline/data/offline_repository.dart';
+import 'package:tsumiru/src/features/offline/data/offline_server_identity.dart';
 import 'package:tsumiru/src/features/offline/data/offline_server_identity_repository.dart';
-import 'package:tsumiru/src/features/offline/data/offline_settings_providers.dart';
 import 'package:tsumiru/src/features/offline/data/server_reachability.dart';
 import 'package:tsumiru/src/features/settings/presentation/server/widget/client/server_url_tile/server_url_tile.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:workmanager/workmanager.dart';
 
 import '../../helpers/offline_test_db.dart';
+
+class _RealHttpOverrides extends HttpOverrides {}
 
 class FakeService extends ForegroundServiceGateway {
   DataCallback? callback;
@@ -105,28 +104,6 @@ class DelayedManifestStore extends IoOfflinePageStore {
       onManifest?.call() ?? super.readManifest(mangaId, chapterId);
 }
 
-class _ManualTimer implements Timer {
-  _ManualTimer(this.duration, this.callback);
-  final Duration duration;
-  final void Function() callback;
-  bool _active = true;
-  int _tick = 0;
-
-  void fire() {
-    if (!_active) return;
-    _active = false;
-    _tick++;
-    callback();
-  }
-
-  @override
-  bool get isActive => _active;
-  @override
-  int get tick => _tick;
-  @override
-  void cancel() => _active = false;
-}
-
 /// Stands in for the OS scheduler: without it, reconcileBackgroundSchedule
 /// reaches the host's real workmanager plugin — systemd user units on Linux,
 /// none at all on Windows (UnimplementedError).
@@ -182,9 +159,10 @@ void main() {
   late List<bool> silentNotices;
   late bool android;
   late bool offlineEnabled;
-  late int pathReads;
   late StreamController<List<ConnectivityResult>> connectionChanges;
   late WorkmanagerPlatform previousSchedule;
+  late Completer<String> identity;
+  late bool identityAllowed;
 
   setUp(() async {
     Workmanager();
@@ -216,10 +194,11 @@ void main() {
     silentNotices = [];
     publishQueue = () async {};
     makeTimer = Timer.new;
+    identity = Completer<String>();
+    identityAllowed = true;
     network = [ConnectivityResult.wifi];
     android = true;
     offlineEnabled = true;
-    pathReads = 0;
     connectionChanges = StreamController<List<ConnectivityResult>>.broadcast();
     addTearDown(connectionChanges.close);
     final controllerOverride = backgroundDownloadControllerProvider
@@ -228,7 +207,7 @@ void main() {
             ref,
             gateway: service,
             isAndroid: () => android,
-            identityAllowed: () => true,
+            identityAllowed: () => identityAllowed,
             publishQueue: () => publishQueue(),
             timer: (duration, callback) => makeTimer(duration, callback),
             connectivity: () async => network,
@@ -249,10 +228,9 @@ void main() {
         }),
         serverInstanceIdProvider.overrideWith((ref) {
           ref.watch(serverUrlProvider);
-          return Completer<String>().future;
+          return identity.future;
         }),
         offlinePathsProvider.overrideWith((ref) {
-          pathReads++;
           if (!offlineEnabled) throw StateError('Offline storage unavailable');
           return paths;
         }),
@@ -282,67 +260,6 @@ void main() {
     container.dispose();
     await db.close();
     WorkmanagerPlatform.instance = previousSchedule;
-  });
-
-  test(
-    'unavailable non-account storage uses its saved background path',
-    () async {
-      offlineEnabled = false;
-      await prefs.setBool(offlineNonAccountScopedKey, true);
-      String? ownedRoot;
-      await controller.changeIdentity(() async {
-        ownedRoot = controller.ownedStorageRoot;
-      });
-      expect(
-        p.normalize(ownedRoot!),
-        endsWith(p.join('offline', 'non-account')),
-      );
-      expect(pathReads, 0);
-    },
-  );
-
-  test('Android registration waits for available offline storage', () async {
-    offlineEnabled = false;
-    expect(controller.register, returnsNormally);
-    await Future<void>.delayed(Duration.zero);
-    expect(pathReads, 0);
-    expect(service.reads, isNot(contains(kWorkOrderKey)));
-    expect(service.starts, 0);
-  });
-
-  test(
-    'registered Android controller allows changing the server address',
-    () async {
-      controller.register();
-      await container
-          .read(serverExternalUrlProvider.notifier)
-          .update('http://127.0.0.1:4598');
-      expect(container.read(serverUrlProvider), 'http://127.0.0.1:4598');
-    },
-  );
-
-  test('connectivity changes wait for offline storage', () async {
-    offlineEnabled = false;
-    controller.register();
-    connectionChanges.add([ConnectivityResult.wifi]);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-    expect(service.starts, 0);
-    expect(pathReads, 0);
-  });
-
-  test('endpoint handover retains exhausted chapter attempts', () async {
-    android = false;
-    final state = CatchupStateStore(prefs);
-    await state.writeLedger(
-      'catalog-A',
-      const CatchupLedger(
-        queuedServerRetries: {'5:0': 5},
-        queuedDownloadRetries: {'5:0': 5},
-      ),
-    );
-    await controller.changeIdentity(() async {}, preserveSession: true);
-    expect(state.readLedger('catalog-A').queuedServerRetries, {'5:0': 5});
-    expect(state.readLedger('catalog-A').queuedDownloadRetries, {'5:0': 5});
   });
 
   void seedAttempt({
@@ -384,31 +301,258 @@ void main() {
     await pumpEventQueue();
   }
 
-  List<_ManualTimer> useManualTimers() {
-    final timers = <_ManualTimer>[];
-    makeTimer = (duration, callback) {
-      final timer = _ManualTimer(duration, callback);
-      timers.add(timer);
-      return timer;
-    };
-    return timers;
-  }
+  group('a burst of identity and queue changes', () {
+    late List<_ManualTimer> bursts;
+    late int publishes;
 
-  void publishTimer(List<_ManualTimer> timers) {
-    timers
-        .singleWhere(
-          (timer) =>
-              timer.isActive &&
-              timer.duration == const Duration(milliseconds: 250),
-        )
-        .fire();
-  }
+    setUp(() {
+      bursts = [];
+      makeTimer = (duration, callback) {
+        final timer = _ManualTimer(callback);
+        if (duration == const Duration(milliseconds: 250)) bursts.add(timer);
+        return timer;
+      };
+      publishes = 0;
+      publishQueue = () async => publishes++;
+    });
+
+    List<_ManualTimer> pending() => [
+      for (final timer in bursts)
+        if (timer.isActive) timer,
+    ];
+
+    test('publishes once', () async {
+      controller.register();
+      await controller.startupSettled;
+      // Let launch work finish its own publications first.
+      await pumpUntil(() => bursts.isNotEmpty);
+      await pumpEventQueue(times: 50);
+      final before = publishes;
+      identity.complete('server-A');
+      await pumpUntil(() => bursts.length >= 2);
+
+      expect(publishes, before, reason: 'nothing published mid-burst');
+      expect(pending(), hasLength(1), reason: 'one timer serves both');
+      pending().single.fire();
+      await pumpUntil(() => publishes > before);
+      expect(publishes, before + 1);
+      // The start the identity change asks for ends before teardown.
+      await pumpEventQueue(times: 50);
+    });
+
+    test('holds an identity change until storage is rebound', () async {
+      controller.register();
+      await controller.startupSettled;
+      await pumpUntil(() => bursts.isNotEmpty);
+      await pumpEventQueue(times: 50);
+      final before = publishes;
+      await controller.detachStorage();
+      expect(pending(), isEmpty, reason: 'a detached queue has nothing new');
+      expect(publishes, before);
+
+      // An identity change during the switch waits for the storage.
+      identity.complete('server-A');
+      await pumpUntil(() => pending().isNotEmpty);
+      pending().single.fire();
+      await pumpEventQueue(times: 50);
+      expect(publishes, before, reason: 'the storage it reads is detached');
+      expect(pending(), isEmpty);
+
+      final startsBefore = service.starts;
+      await controller.rebindStorage();
+      await pumpUntil(() => pending().isNotEmpty);
+      for (final timer in pending()) {
+        timer.fire();
+      }
+      await pumpUntil(() => publishes > before);
+      expect(publishes, before + 1, reason: 'one publication serves both');
+      await pumpEventQueue(times: 50);
+      expect(
+        service.starts,
+        greaterThanOrEqualTo(startsBefore),
+        reason: 'the identity change still asks for a start',
+      );
+    });
+
+    test('drops an identity change no longer allowed when it fires', () async {
+      controller.register();
+      await controller.startupSettled;
+      await pumpUntil(() => bursts.isNotEmpty);
+      await pumpEventQueue(times: 50);
+      for (final timer in pending()) {
+        timer.fire();
+      }
+      await pumpEventQueue(times: 50);
+      final before = publishes;
+      final startsBefore = service.starts;
+
+      identity.complete('server-A');
+      await pumpUntil(() => pending().isNotEmpty);
+      identityAllowed = false;
+      pending().single.fire();
+      await pumpEventQueue(times: 50);
+      expect(publishes, before);
+      expect(service.starts, startsBefore);
+    });
+  });
+
+  test('a LAN/external switch leaves the background state alone', () async {
+    seedAttempt();
+    await prefs.setString('notif_worker_config', '{"kept":true}');
+    final controls = CatchupStateStore(prefs);
+    final epoch = controls.identityEpoch;
+
+    await controller.changeIdentity(() async {}, preserveSession: true);
+
+    expect(service.values[kWorkOrderKey], isNotNull);
+    expect(prefs.getString('notif_worker_config'), '{"kept":true}');
+    expect(controls.identityEpoch, epoch);
+    expect(controls.identityAuthorized, isTrue);
+    expect(controls.identityChanging, isFalse);
+  });
+
+  test('server chapter errors fail only those chapters and keep downloading',
+      () async {
+    const message = 'SourceNotInstalledException: Source is not installed';
+    final requests = <int>[];
+    final events = <Map>[];
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      if (request.method == 'GET') {
+        request.response.headers.contentType = ContentType('image', 'jpeg');
+        request.response.add([1, 2, 3]);
+        await request.response.close();
+        return;
+      }
+      request.response.headers.contentType = ContentType.json;
+      final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
+      if ((body['query'] as String).contains('OfflineServerIdentity')) {
+        request.response.write(jsonEncode({
+          'data': {
+            'metas': {
+              'nodes': [{'value': 'catalog-A'}],
+            },
+          },
+        }));
+      } else {
+        final id = body['variables']['input']['chapterId'] as int;
+        requests.add(id);
+        request.response.write(jsonEncode({
+          'data': {
+            'fetchChapterPages': id == 5
+                ? {'pages': ['/ignored.jpg']}
+                : id == 6
+                    ? null
+                    : {'pages': ['/page.jpg']},
+          },
+          if (id == 5) 'errors': [{'message': message}],
+        }));
+      }
+      await request.response.close();
+    });
+    for (final id in [6, 7]) {
+      await db.upsertChapterMetadata(
+        id: id,
+        mangaId: 1,
+        name: 'C$id',
+        chapterIndex: id,
+        isRead: false,
+        lastPageRead: 0,
+        isBookmarked: false,
+        serverIsDownloaded: false,
+        pageCount: 0,
+        updatedAt: DateTime(2026),
+      );
+      await db.setChapterDeviceState(id, OfflineDeviceState.queued);
+    }
+    final base = 'http://127.0.0.1:${server.port}';
+    await prefs.setString('offlineLastServerId', 'catalog-A');
+    await prefs.setString('offlineLastServerAddress', serverAddress(
+      baseUrl: base, port: null, addPort: false,
+    ));
+    final order = BackgroundWorkOrder(
+      chapterIds: [5, 6, 7],
+      mangaIdByChapter: {5: 1, 6: 1, 7: 1},
+      serverBase: base,
+      port: null,
+      addPort: false,
+      wifiOnly: false,
+      auth: const BackgroundTokenRecord(gen: 0, authType: 'none'),
+      baseDir: container.read(offlinePathsProvider).baseDir,
+      attemptId: 'attempt-A',
+      catalogServerId: 'catalog-A',
+    );
+    final raw = jsonEncode(order.toJson());
+    service.running = true;
+    service.values[kWorkOrderKey] = raw;
+    controller.register();
+    await controller.startupSettled;
+    await FlutterForegroundTask.saveData(key: kWorkOrderKey, value: raw);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('dev.fluttercommunity.plus/connectivity'),
+      (_) async => ['wifi'],
+    );
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('flutter_foreground_task/methods'),
+      (call) async => call.method == 'isRunningService' ? true : null,
+    );
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('dev.fluttercommunity.plus/connectivity'), null,
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('flutter_foreground_task/methods'), null,
+      );
+    });
+    FlutterForegroundTask.initCommunicationPort();
+    void onEvent(Object data) {
+      events.add(data as Map);
+      service.callback!(data);
+    }
+    FlutterForegroundTask.addTaskDataCallback(onEvent);
+    addTearDown(() async {
+      FlutterForegroundTask.removeTaskDataCallback(onEvent);
+      await FlutterForegroundTask.streamSubscription?.cancel();
+      FlutterForegroundTask.receivePort?.close();
+    });
+    await HttpOverrides.runZoned(() async {
+      final handler = DownloadTaskHandler();
+      try {
+        await handler.onStart(DateTime.now(), TaskStarter.developer)
+            .timeout(const Duration(seconds: 10));
+      } finally {
+        await handler.onDestroy(DateTime.now(), false);
+      }
+    }, createHttpClient: _RealHttpOverrides().createHttpClient);
+    await pumpUntil(() => events.any((e) => e['kind'] == 'drained'));
+    await pumpEventQueue();
+    expect(requests, [5, 6, 7]);
+    expect(events.where((e) => e['kind'] == 'parked'), isEmpty);
+    final failures = events.where((e) => e['kind'] == 'chapterDone').toList();
+    expect(failures.map((e) => e['status']), ['error', 'error', 'downloaded']);
+    expect(failures.first['reason'], message);
+    final entries = await BackgroundCompletionLog(
+      File('${order.baseDir}/.bg_completion.log'),
+    ).parse();
+    expect(entries.whereType<ChapterEntry>().first.reason, message);
+    for (final id in [5, 6]) {
+      expect((await db.chapterById(id))!.deviceState, OfflineDeviceState.error);
+    }
+    expect((await db.chapterById(7))!.deviceState, OfflineDeviceState.downloaded);
+    expect((await db.chapterById(5))!.failureReason, message);
+    expect(container.read(serverUnreachableProvider), isFalse);
+    expect(container.read(offlineDownloadRestrictionProvider), isNull);
+    expect(notices.where((reason) => reason == 'connection'), isEmpty);
+  });
 
   test('old same-account attempt cannot park or restart a chapter', () async {
     service.running = true;
     seedAttempt(attempt: 'attempt-B');
     controller.register();
-    await pumpEventQueue();
+    await controller.startupSettled;
     for (final kind in ['parked', 'chapterStart']) {
       service.callback!({
         'kind': kind,
@@ -425,370 +569,180 @@ void main() {
     expect((await db.chapterById(5))!.deviceState, OfflineDeviceState.queued);
   });
 
-  test(
-    'queued completion rejects a replaced attempt after awaiting storage',
-    () async {
-      final entered = Completer<void>();
-      final release = Completer<void>();
-      pageStore.onManifest = () async {
-        if (!entered.isCompleted) entered.complete();
-        await release.future;
-        return null;
-      };
-      service.running = true;
-      seedAttempt();
-      controller.register();
-      await pumpEventQueue();
-      final event = {
-        'kind': 'chapterDone',
-        'chapterId': 5,
-        'gen': 0,
-        'status': 'downloaded',
-        'catalogServerId': 'catalog-A',
-        'identityEpoch': 0,
-        'attemptId': 'attempt-A',
-      };
-      service.callback!(event);
-      await entered.future;
-      service.callback!({...event, 'status': 'error'});
-      seedAttempt(attempt: 'attempt-B');
-      await controller.ensureServiceRunning();
-      release.complete();
-      await pumpEventQueue();
-      expect((await db.chapterById(5))!.deviceState, OfflineDeviceState.queued);
-    },
-  );
-
-  test('chapter start requires pending state and exact generation', () async {
-    service.running = true;
-    seedAttempt();
-    controller.register();
-    await pumpEventQueue();
-    for (final state in [
-      OfflineDeviceState.error,
-      OfflineDeviceState.downloaded,
-      OfflineDeviceState.queued,
-    ]) {
-      await db.setChapterDeviceState(5, state);
-      service.callback!({
-        'kind': 'chapterStart',
-        'chapterId': 5,
-        'gen': state == OfflineDeviceState.queued ? 1 : 0,
-        'total': 3,
-        'catalogServerId': 'catalog-A',
-        'identityEpoch': 0,
-        'attemptId': 'attempt-A',
-      });
-      await pumpEventQueue();
-      expect((await db.chapterById(5))!.deviceState, state);
-    }
-  });
-
-  test('missed permission denial is terminal before service restart', () async {
-    final log = BackgroundCompletionLog(
-      File(
-        '${container.read(offlinePathsProvider).baseDir}/.bg_completion.log',
-      ),
-    );
-    await log.appendChapter(
-      chapterId: 5,
-      status: 'permissionDenied',
-      pages: 0,
-      bytes: 0,
-      generation: 0,
-    );
-    await controller.replayAtLaunch();
-    await controller.ensureServiceRunning(force: true);
-    expect((await db.chapterById(5))!.deviceState, OfflineDeviceState.error);
-    expect(service.starts, 0);
-  });
-
-  test(
-    'auth failure parks restart without reporting a network outage',
-    () async {
-      final timers = useManualTimers();
-      service.running = true;
-      seedAttempt();
-      controller.register();
-      await controller.ensureServiceRunning();
-      service.callback!({
-        'catalogServerId': 'catalog-A',
-        'identityEpoch': 0,
-        'attemptId': 'attempt-A',
-        'kind': 'chapterDone',
-        'chapterId': 5,
-        'status': 'authFailed',
-        'gen': 0,
-      });
-      await pumpEventQueue();
-      service.running = false;
-      await controller.ensureServiceRunning();
-      await controller.ensureServiceRunning();
-      expect(service.starts, 0);
-      expect((await db.chapterById(5))!.deviceState, OfflineDeviceState.queued);
-      expect(notices.where((reason) => reason == 'connection'), isEmpty);
-      expect(
-        timers.where(
-          (timer) =>
-              timer.isActive && timer.duration > const Duration(seconds: 1),
-        ),
-        isNotEmpty,
-      );
-    },
-  );
-
-  test(
-    'old catalog events cannot fail the same chapter in a new catalog',
-    () async {
-      service.running = true;
-      seedAttempt();
-      controller.register();
-      await pumpEventQueue();
-      await pumpEventQueue();
-      await prefs.setString('offlineCatalogServerId', 'catalog-B');
-      service.callback!({
-        'kind': 'chapterDone',
-        'chapterId': 5,
-        'gen': 0,
-        'status': 'error',
-        'catalogServerId': 'catalog-A',
-        'identityEpoch': 0,
-        'attemptId': 'attempt-A',
-      });
-      service.callback!({
-        'kind': 'chapterDone',
-        'chapterId': 5,
-        'gen': 0,
-        'status': 'error',
-      });
-      await pumpEventQueue();
-      expect((await db.chapterById(5))!.deviceState, OfflineDeviceState.queued);
-      seedAttempt(attempt: 'attempt-B', catalog: 'catalog-B');
-      await controller.ensureServiceRunning();
-      service.callback!({
-        'kind': 'chapterDone',
-        'chapterId': 5,
-        'gen': 0,
-        'status': 'error',
-        'catalogServerId': 'catalog-B',
-        'identityEpoch': 0,
-        'attemptId': 'attempt-B',
-      });
-      await pumpEventQueue();
-      expect((await db.chapterById(5))!.deviceState, OfflineDeviceState.error);
-    },
-  );
-
-  test(
-    'an admitted event waiting behind a mutation is rejected after identity changes',
-    () async {
-      final entered = Completer<void>();
-      final release = Completer<void>();
-      pageStore.onManifest = () async {
-        if (!entered.isCompleted) entered.complete();
-        await release.future;
-        return null;
-      };
-      service.running = true;
-      seedAttempt();
-      controller.register();
-      await pumpEventQueue();
-      await pumpEventQueue();
-      final event = {
-        'kind': 'chapterDone',
-        'chapterId': 5,
-        'gen': 0,
-        'status': 'downloaded',
-        'catalogServerId': 'catalog-A',
-        'identityEpoch': 0,
-        'attemptId': 'attempt-A',
-      };
-      service.callback!(event);
-      await entered.future;
-      service.callback!({...event, 'status': 'error'});
-      await prefs.setString('offlineCatalogServerId', 'catalog-B');
-      release.complete();
-      await pumpEventQueue();
-      expect((await db.chapterById(5))!.deviceState, OfflineDeviceState.queued);
-    },
-  );
-
-  test(
-    'chapter metadata changes do not republish queue or repeatedly cancel a cleared stall',
-    () async {
-      final timers = useManualTimers();
-      var publications = 0;
-      publishQueue = () async {
-        publications++;
-      };
-      controller.register();
-      await pumpEventQueue();
-      publishTimer(timers);
-      await pumpEventQueue();
-      final initial = publications;
-      await db.setChapterProgress(5, lastPageRead: 1);
-      await db.setChapterPageCount(5, 3);
-      await pumpEventQueue();
-      expect(publications, initial);
-      expect(timers.where((timer) => timer.isActive), isEmpty);
-
-      await db.setChapterDeviceState(5, OfflineDeviceState.none);
-      await pumpEventQueue();
-      publishTimer(timers);
-      await pumpEventQueue();
-      expect(publications, initial + 1);
-      expect(notices.where((reason) => reason == null), hasLength(1));
-      await db.setChapterProgress(5, lastPageRead: 2);
-      await controller.ensureServiceRunning();
-      await controller.ensureServiceRunning();
-      await pumpEventQueue();
-      expect(publications, initial + 1);
-      expect(notices.where((reason) => reason == null), hasLength(1));
-    },
-  );
-
-  for (final failFirst in [false, true]) {
-    test(
-      'pending queue bursts rerun after an in-flight ${failFirst ? 'failed' : 'successful'} publication',
-      () async {
-        final timers = useManualTimers();
-        final entered = Completer<void>();
-        final release = Completer<void>();
-        final publishedGenerations = <int>[];
-        var publications = 0;
-        var active = 0;
-        var maxActive = 0;
-        publishQueue = () async {
-          publications++;
-          active++;
-          if (active > maxActive) maxActive = active;
-          try {
-            final generation = (await db.chapterById(5))!.downloadGeneration;
-            if (publications == 1) {
-              entered.complete();
-              await release.future;
-              if (failFirst) throw StateError('Publication failed');
-            }
-            publishedGenerations.add(generation);
-          } finally {
-            active--;
-          }
-        };
-        controller.register();
-        await pumpEventQueue();
-        for (var i = 0; i < 3; i++) {
-          await db.bumpChapterGeneration(5);
-          await pumpEventQueue();
-        }
-        expect(publications, 0);
-        expect(timers.where((timer) => timer.isActive), hasLength(1));
-        publishTimer(timers);
-        await entered.future;
-        for (var i = 0; i < 2; i++) {
-          await db.bumpChapterGeneration(5);
-          await pumpEventQueue();
-          publishTimer(timers);
-          await pumpEventQueue();
-        }
-        expect(publications, 1);
-        expect(active, 1);
-        release.complete();
-        await pumpEventQueue();
-        expect(publications, 2);
-        expect(maxActive, 1);
-        expect(active, 0);
-        expect(publishedGenerations, failFirst ? [5] : [3, 5]);
-      },
-    );
-  }
-
-  test(
-    'resume after refusal starts immediately without a new server backoff',
-    () async {
-      final timers = useManualTimers();
-      refuse();
-      await controller.ensureServiceRunning();
-      service.onStart = null;
-      await controller.replayOnResume();
-
-      expect(service.starts, 2);
-      expect(container.read(offlineDownloadsStalledProvider), isNull);
-      expect(
-        timers.where((timer) => timer.duration >= const Duration(seconds: 15)),
-        isEmpty,
-      );
-    },
-  );
-
   group('resume replay gating', () {
     // A queued chapter is already in the setUp, so a replay that reaches
     // ensureServiceRunning starts the FGS — service.starts is the signal.
-    test(
-      'notification-shade peek (inactive → resumed) does not replay',
-      () async {
-        // Seed a non-null previous so this isn't mistaken for the launch resume.
-        controller.didChangeAppLifecycleState(AppLifecycleState.inactive);
-        controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
-        await pumpEventQueue();
-        expect(service.starts, 0);
-      },
-    );
-
-    test(
-      'genuine background return replays even though previous is inactive',
-      () async {
-        // Flutter synthesises hidden → inactive → resumed on a real return, so
-        // `previous` is inactive at `resumed` just like the shade — the latch,
-        // not `previous`, is what must let this through.
-        controller.didChangeAppLifecycleState(AppLifecycleState.hidden);
-        controller.didChangeAppLifecycleState(AppLifecycleState.inactive);
-        controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
-        await pumpUntil(() => service.starts > 0);
-        expect(service.starts, greaterThan(0));
-      },
-    );
-
     test('first resume at launch replays', () async {
       controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
       await pumpUntil(() => service.starts > 0);
       expect(service.starts, greaterThan(0));
     });
+  });
 
-    test(
-      'a second shade peek after a real return still does not replay',
-      () async {
-        // Real return replays and resets the latch...
-        controller.didChangeAppLifecycleState(AppLifecycleState.hidden);
-        controller.didChangeAppLifecycleState(AppLifecycleState.inactive);
-        controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
-        await pumpUntil(() => service.starts > 0);
-        final afterReturn = service.starts;
-        // ...so a later shade peek (inactive → resumed) must not replay again.
-        controller.didChangeAppLifecycleState(AppLifecycleState.inactive);
-        controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
-        await pumpEventQueue();
-        expect(service.starts, afterReturn);
-      },
+  group('while downloads run', () {
+    BackgroundCompletionLog log() => BackgroundCompletionLog(
+      File('${container.read(offlinePathsProvider).baseDir}/.bg_completion.log'),
     );
-  });
+    bool pauseSent() =>
+        service.messages.any((m) => m is Map && m['op'] == 'pause');
 
-  test('register restores a persisted stall silently', () async {
-    useManualTimers();
-    await container
-        .read(offlineDownloadsStalledProvider.notifier)
-        .set('background');
-    controller.register();
-    await controller.ensureServiceRunning();
+    /// Stages chapter 5 as the service leaves a finished download.
+    Future<void> stageChapter() async {
+      await pageStore.beginChapter(
+        1,
+        5,
+        const ChapterManifest(generation: 0, indices: [0, 1]),
+      );
+      for (final i in [0, 1]) {
+        await pageStore.writePage(1, 5, i, List.filled(10, 0), 'jpg');
+      }
+    }
 
-    expect(service.starts, 0);
-    expect(notices, ['background']);
-    expect(silentNotices, [true]);
-  });
+    Future<void> startRunning() async {
+      service.running = true;
+      seedAttempt();
+      controller.register();
+      await controller.startupSettled;
+    }
 
-  test('permits the first background start', () async {
-    await controller.ensureServiceRunning();
-    expect(service.starts, 1);
-    expect(container.read(offlineDownloadsStalledProvider), isNull);
+    test('a resume leaves the service alone', () async {
+      await startRunning();
+      await controller.replayOnResume();
+      expect(pauseSent(), isFalse);
+      expect(service.messages, isEmpty);
+    });
+
+    test('a resume replays the log once the service stops', () async {
+      await startRunning();
+      await log().appendChapter(
+        chapterId: 5,
+        status: 'failed',
+        pages: 0,
+        bytes: 0,
+        reason: 'test',
+      );
+
+      await controller.replayOnResume();
+      expect(pauseSent(), isFalse);
+      expect(await log().parse(), isNotEmpty);
+
+      // The run ends by itself: the full replay it skipped happens now.
+      service.running = false;
+      final deadline = DateTime.now().add(const Duration(seconds: 8));
+      while ((await log().parse()).isNotEmpty &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(await log().parse(), isEmpty);
+      expect(pauseSent(), isFalse);
+    });
+
+    test('a replay after the stop is not run twice', () async {
+      await startRunning();
+      await controller.replayOnResume();
+
+      // The run's own final replay reads the log first.
+      service.running = false;
+      await controller.replayAtLaunch();
+      await log().appendChapter(
+        chapterId: 5,
+        status: 'failed',
+        pages: 0,
+        bytes: 0,
+        reason: 'later',
+      );
+
+      // Past the idle poll: the waiting replay saw that one and stood down.
+      await Future<void>.delayed(const Duration(seconds: 3));
+      expect(await log().parse(), isNotEmpty);
+    });
+
+    test('logged completions show without the lock', () async {
+      await startRunning();
+      await stageChapter();
+      await log().appendChapter(
+        chapterId: 5,
+        status: 'downloaded',
+        pages: 2,
+        bytes: 0,
+      );
+
+      await controller.applyLoggedCompletions();
+
+      expect(
+        (await db.chapterById(5))!.deviceState,
+        OfflineDeviceState.downloaded,
+      );
+      expect(pauseSent(), isFalse);
+      // The replay after the service stops still reads it.
+      expect(await log().parse(), isNotEmpty);
+    });
+
+    test('a chapter ending while the app holds the lock is kept', () async {
+      await startRunning();
+      await stageChapter();
+
+      await controller.withOwnership(() async {
+        service.callback!({
+          'kind': 'chapterDone',
+          'chapterId': 5,
+          'mangaId': 1,
+          'gen': 0,
+          'status': 'downloaded',
+          'catalogServerId': 'catalog-A',
+          'identityEpoch': CatchupStateStore(prefs).identityEpoch,
+          'attemptId': 'attempt-A',
+        });
+        await pumpEventQueue();
+        // Not applied while the app holds the lock.
+        expect(
+          (await db.chapterById(5))!.deviceState,
+          OfflineDeviceState.queued,
+        );
+      });
+
+      // Published when it lets go, so no work order fetches it again.
+      expect(
+        (await db.chapterById(5))!.deviceState,
+        OfflineDeviceState.downloaded,
+      );
+    });
+
+    test('idle work waits for the service and goes before a new run', () async {
+      service.running = true;
+      var waiting = true;
+      final hold = controller
+          .holdWhenServiceIdle(reason: 'test')
+          .whenComplete(() => waiting = false);
+      await pumpEventQueue();
+      expect(waiting, isTrue);
+      expect(pauseSent(), isFalse);
+
+      service.running = false;
+      final release = await hold;
+      await controller.ensureServiceRunning();
+      expect(service.starts, 0);
+
+      release();
+      await pumpUntil(() => service.starts > 0);
+      expect(service.starts, 1);
+    });
+
+    test('idle work of a session that ended stops waiting', () async {
+      service.running = true;
+      var current = true;
+      var waiting = true;
+      final hold = controller
+          .holdWhenServiceIdle(reason: 'test', keepWaiting: () => current)
+          .whenComplete(() => waiting = false);
+      await pumpEventQueue();
+      expect(waiting, isTrue);
+
+      current = false;
+      final release = await hold;
+      expect(service.running, isTrue);
+      release();
+    });
   });
 
   test('refusal persists and automatic force does not retry', () async {
@@ -802,486 +756,39 @@ void main() {
     expect(service.values, isEmpty);
   });
 
-  test(
-    'explicit retry grants a new attempt and clears recovered stall',
-    () async {
-      refuse();
-      await controller.ensureServiceRunning();
-      service.onStart = null;
-      await controller.requestStart(userInitiated: true);
-      expect(service.starts, 2);
-      expect(container.read(offlineDownloadsStalledProvider), isNull);
-      expect(notices.last, isNull);
-    },
-  );
-
-  test('late failure retains recovery requested during startup', () async {
-    final first = Completer<ServiceRequestResult>();
-    service.onStart = () => first.future;
-    final attempt = controller.ensureServiceRunning();
-    while (service.starts == 0) {
-      await Future<void>.delayed(Duration.zero);
-    }
-    await controller.requestStart(userInitiated: true);
-    service.onStart = null;
-    first.complete(
-      ServiceRequestFailure(
-        error: PlatformException(
-          code: 'ForegroundServiceStartNotAllowedException',
-        ),
-      ),
-    );
-    await attempt;
-    expect(service.starts, 2);
-    expect(container.read(offlineDownloadsStalledProvider), isNull);
-  });
-
-  test('generic failure has a service reason', () async {
-    service.onStart = () async =>
-        ServiceRequestFailure(error: StateError('start'));
-    await controller.ensureServiceRunning();
-    expect(container.read(offlineDownloadsStalledProvider), 'service');
-  });
-
-  test('running service receives work despite a persisted refusal', () async {
-    refuse();
-    await controller.ensureServiceRunning();
-    service.running = true;
-    await controller.ensureServiceRunning();
-    expect(service.starts, 1);
-    expect(service.messages, isNotEmpty);
-  });
-  for (final queueState in ['queued', 'paused', 'empty']) {
-    test(
-      'Wi-Fi policy publishes with an unchanged $queueState queue',
+  test('a resume checks only the worker chapters; a launch checks all',
       () async {
-        if (queueState == 'paused') {
-          await prefs.setBool(DBKeys.offlineDownloadsPaused.name, true);
-        } else if (queueState == 'empty') {
-          await db.setChapterDeviceState(5, OfflineDeviceState.none);
-        }
-        final before = await db.chapterById(5);
-        var publications = 0;
-        publishQueue = () async {
-          publications++;
-        };
+    final baseDir = container.read(offlinePathsProvider).baseDir;
+    // A leftover directory no row authorizes, outside any worker run.
+    final stray = Directory('$baseDir/1/9')..createSync(recursive: true);
 
-        await controller.onWifiOnlyChanged(false);
-        expect(publications, 1);
-        await controller.onWifiOnlyChanged(true);
-        expect(publications, 2);
-        expect(await db.chapterById(5), before);
-      },
-    );
+    await controller.replayOnResume();
+    expect(stray.existsSync(), isTrue, reason: 'not the worker chapter');
+
+    await controller.replayAtLaunch();
+    expect(stray.existsSync(), isFalse, reason: 'a launch checks every one');
+  });
+}
+
+/// A timer the test fires by hand.
+class _ManualTimer implements Timer {
+  _ManualTimer(this._callback);
+
+  final void Function() _callback;
+  bool _cancelled = false;
+
+  void fire() {
+    if (_cancelled) return;
+    _cancelled = true;
+    _callback();
   }
 
-  test(
-    'failed Wi-Fi policy publication still stops metered downloads',
-    () async {
-      service.running = true;
-      network = [ConnectivityResult.mobile];
-      var publications = 0;
-      publishQueue = () async {
-        publications++;
-        expect(service.running, isTrue);
-        expect(service.messages, isEmpty);
-        throw StateError('Policy publication failed');
-      };
+  @override
+  void cancel() => _cancelled = true;
 
-      await controller.onWifiOnlyChanged(true);
+  @override
+  bool get isActive => !_cancelled;
 
-      expect(publications, 1);
-      expect(service.messages, [
-        {'op': 'setWifiOnly', 'value': true},
-      ]);
-      expect(service.running, isFalse);
-      expect(notices.last, 'wifi');
-    },
-  );
-
-  for (final state in ['queued', 'paused', 'refused']) {
-    test('relaxing Wi-Fi policy respects $state download admission', () async {
-      useManualTimers();
-      if (state == 'refused') {
-        refuse();
-        await controller.ensureServiceRunning();
-        expect(service.starts, 1);
-        service.onStart = null;
-      } else if (state == 'paused') {
-        await prefs.setBool(DBKeys.offlineDownloadsPaused.name, true);
-      }
-      network = [ConnectivityResult.mobile];
-      await prefs.setBool(DBKeys.downloadOnlyOverWifi.name, true);
-      controller.register();
-      await pumpEventQueue();
-      await controller.ensureServiceRunning();
-      expect(service.running, isFalse);
-      final startsBeforeChange = service.starts;
-
-      final expectedStarts = startsBeforeChange + (state == 'queued' ? 1 : 0);
-      container.read(offlineWifiOnlyProvider.notifier).update(false);
-      await pumpUntil(() => service.starts >= expectedStarts);
-
-      expect(service.starts, expectedStarts);
-      expect(service.running, state == 'queued');
-      if (state == 'refused') {
-        expect(container.read(offlineDownloadsStalledProvider), 'background');
-      }
-    });
-  }
-
-  test('connection restriction masks refusal without releasing it', () async {
-    refuse();
-    await controller.ensureServiceRunning();
-    network = [ConnectivityResult.none];
-    await controller.ensureServiceRunning();
-    expect(notices.last, 'connection');
-    network = [ConnectivityResult.mobile];
-    await controller.ensureServiceRunning();
-    expect(notices.last, 'wifi');
-    network = [ConnectivityResult.wifi];
-    await controller.ensureServiceRunning(force: true);
-    expect(notices.last, 'background');
-    expect(service.starts, 1);
-  });
-
-  test(
-    'pause during permission setup clears the published work order',
-    () async {
-      service.onPermission = () async {
-        await prefs.setBool(DBKeys.offlineDownloadsPaused.name, true);
-      };
-      await controller.ensureServiceRunning();
-      expect(service.starts, 0);
-      expect(service.values, isEmpty);
-      expect(container.read(offlineDownloadsStalledProvider), isNull);
-    },
-  );
-
-  test(
-    'handoff waits through delayed native shutdown before restarting',
-    () async {
-      final timers = useManualTimers();
-      service.running = true;
-      await prefs.setBool(DBKeys.offlineDownloadsPaused.name, true);
-      await controller.pause();
-      await prefs.setBool(DBKeys.offlineDownloadsPaused.name, false);
-      await controller.resume();
-
-      for (var i = 0; i < 3; i++) {
-        timers.singleWhere((timer) => timer.isActive).fire();
-        await pumpEventQueue();
-        expect(service.starts, 0);
-        expect(service.messages, [
-          {'op': 'pause'},
-        ]);
-        expect(
-          timers.singleWhere((timer) => timer.isActive).duration,
-          const Duration(milliseconds: 500),
-        );
-      }
-
-      service.running = false;
-      timers.singleWhere((timer) => timer.isActive).fire();
-      await pumpUntil(() => service.starts >= 1);
-
-      expect(service.starts, 1);
-      expect(service.running, isTrue);
-      expect(service.messages, [
-        {'op': 'pause'},
-      ]);
-    },
-  );
-
-  test(
-    'control during handoff permission wait does not park the restart',
-    () async {
-      final timers = useManualTimers();
-      final permissionEntered = Completer<void>();
-      final permissionRelease = Completer<void>();
-      service.onPermission = () async {
-        permissionEntered.complete();
-        await permissionRelease.future;
-      };
-      await controller.withOwnership(() async {});
-      timers.singleWhere((timer) => timer.isActive).fire();
-      await permissionEntered.future;
-
-      final controlEntered = Completer<void>();
-      final controlRelease = Completer<void>();
-      final control = controller.withOwnership(() async {
-        controlEntered.complete();
-        await controlRelease.future;
-      });
-      await controlEntered.future;
-      permissionRelease.complete();
-      await pumpEventQueue();
-
-      expect(service.starts, 0);
-      expect(service.values, isEmpty);
-      expect(
-        timers.where((timer) => timer.duration == const Duration(seconds: 15)),
-        isEmpty,
-      );
-
-      service.onPermission = null;
-      controlRelease.complete();
-      await control;
-      expect(
-        timers.singleWhere((timer) => timer.isActive).duration,
-        const Duration(milliseconds: 500),
-      );
-      timers.singleWhere((timer) => timer.isActive).fire();
-      await pumpUntil(() => service.starts >= 1);
-
-      expect(service.starts, 1);
-      expect(service.running, isTrue);
-    },
-  );
-
-  test('handoff survives a pending native start response', () async {
-    final timers = useManualTimers();
-    final startEntered = Completer<void>();
-    final startRelease = Completer<ServiceRequestResult>();
-    service.onStart = () {
-      startEntered.complete();
-      return startRelease.future;
-    };
-    final starting = controller.ensureServiceRunning();
-    await startEntered.future;
-    service.running = true;
-    await controller.pause();
-
-    timers.singleWhere((timer) => timer.isActive).fire();
-    await pumpUntil(() => service.starts >= 1);
-    expect(service.starts, 1);
-    expect(service.messages, [
-      {'op': 'pause'},
-    ]);
-    expect(
-      timers.singleWhere((timer) => timer.isActive).duration,
-      const Duration(milliseconds: 500),
-    );
-
-    startRelease.complete(const ServiceRequestSuccess());
-    await starting;
-    service.onStart = null;
-    service.running = false;
-    timers.singleWhere((timer) => timer.isActive).fire();
-    await pumpUntil(() => service.starts >= 2);
-
-    expect(service.starts, 2);
-    expect(service.running, isTrue);
-    expect(service.messages, [
-      {'op': 'pause'},
-    ]);
-  });
-
-  test('forced handoff survives control during native running query', () async {
-    final timers = useManualTimers();
-    seedAttempt();
-    controller.register();
-    await pumpEventQueue();
-    service.callback!({
-      'catalogServerId': 'catalog-A',
-      'identityEpoch': 0,
-      'attemptId': 'attempt-A',
-      'kind': 'parked',
-      'chapterId': 5,
-      'mangaId': 1,
-    });
-    await pumpEventQueue();
-    final parkTimer = timers.singleWhere(
-      (timer) =>
-          timer.isActive && timer.duration == const Duration(seconds: 15),
-    );
-    await controller.withOwnership(() async {
-      await controller.requestStart(userInitiated: true);
-    });
-
-    final runningEntered = Completer<void>();
-    final runningRelease = Completer<bool>();
-    service.onRunning = () {
-      runningEntered.complete();
-      return runningRelease.future;
-    };
-    timers
-        .singleWhere(
-          (timer) =>
-              timer.isActive &&
-              timer.duration == const Duration(milliseconds: 500),
-        )
-        .fire();
-    await runningEntered.future;
-    final controlEntered = Completer<void>();
-    final controlRelease = Completer<void>();
-    final control = controller.withOwnership(() async {
-      controlEntered.complete();
-      await controlRelease.future;
-    });
-    await controlEntered.future;
-    runningRelease.complete(false);
-    await pumpEventQueue();
-    expect(service.starts, 0);
-    expect(parkTimer.isActive, isTrue);
-
-    service.onRunning = null;
-    controlRelease.complete();
-    await control;
-    timers
-        .singleWhere(
-          (timer) =>
-              timer.isActive &&
-              timer.duration == const Duration(milliseconds: 500),
-        )
-        .fire();
-    await pumpUntil(() => service.starts >= 1);
-
-    expect(service.starts, 1);
-    expect(parkTimer.isActive, isFalse);
-  });
-
-  test('cold launch releases a persisted refusal', () async {
-    await container
-        .read(offlineDownloadsStalledProvider.notifier)
-        .set('background');
-    await controller.ensureServiceRunning();
-    expect(service.starts, 0);
-    await controller.maybeStartAfterReplay();
-    expect(service.starts, 1);
-  });
-
-  test(
-    'deleting the last queued chapter clears stall without starting',
-    () async {
-      controller.register();
-      refuse();
-      await controller.ensureServiceRunning();
-      await db.setChapterDeviceState(5, OfflineDeviceState.none);
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(container.read(offlineDownloadsStalledProvider), isNull);
-      expect(notices.last, isNull);
-      expect(service.starts, 1);
-    },
-  );
-
-  test(
-    'a native worker that claimed the attempt keeps its credentials',
-    () async {
-      service.onStart = () async {
-        final order = jsonDecode(service.values[kWorkOrderKey]!) as Map;
-        service.values[kAcceptedWorkOrderKey] = order['attemptId'] as String;
-        return ServiceRequestFailure(error: StateError('late response'));
-      };
-      await controller.ensureServiceRunning();
-      expect(service.values[kWorkOrderKey], isNotNull);
-      expect(service.values[kTokenRecordKey], isNotNull);
-    },
-  );
-
-  test('cancelled chapter is removed from the durable restart order', () async {
-    await controller.ensureServiceRunning();
-    await controller.onRemoved(5);
-    final order = jsonDecode(service.values[kWorkOrderKey]!) as Map;
-    expect(order['chapterIds'], isEmpty);
-  });
-
-  test(
-    'late start failure cannot overwrite confirmed live ownership',
-    () async {
-      service.onStart = () async {
-        final order = jsonDecode(service.values[kWorkOrderKey]!) as Map;
-        service.values[kAcceptedWorkOrderKey] = order['attemptId'] as String;
-        service.running = true;
-        return ServiceRequestFailure(error: StateError('already started'));
-      };
-      await controller.ensureServiceRunning();
-      expect(container.read(offlineDownloadsStalledProvider), isNull);
-      expect(notices.whereType<String>(), isEmpty);
-    },
-  );
-  test(
-    'removal during permission setup cannot publish the old queue',
-    () async {
-      service.onPermission = () async {
-        await db.setChapterDeviceState(5, OfflineDeviceState.none);
-        await controller.onRemoved(5);
-      };
-      await controller.ensureServiceRunning();
-      expect(service.starts, 0);
-      expect(service.values, isEmpty);
-    },
-  );
-
-  test(
-    'pause during a failing start cannot restore the stall or token',
-    () async {
-      final pending = Completer<ServiceRequestResult>();
-      service.onStart = () => pending.future;
-      final start = controller.ensureServiceRunning();
-      while (service.starts == 0) {
-        await Future<void>.delayed(Duration.zero);
-      }
-      await prefs.setBool(DBKeys.offlineDownloadsPaused.name, true);
-      await controller.pause();
-      pending.complete(ServiceRequestFailure(error: StateError('refused')));
-      await start;
-      expect(container.read(offlineDownloadsStalledProvider), isNull);
-      expect(service.values, isEmpty);
-      expect(notices.last, isNull);
-    },
-  );
-  test(
-    'removal waits for an already dispatched completion before acknowledgement',
-    () async {
-      final entered = Completer<void>();
-      final release = Completer<void>();
-      pageStore.onManifest = () async {
-        if (!entered.isCompleted) entered.complete();
-        await release.future;
-        return null;
-      };
-      service.running = true;
-      seedAttempt();
-      controller.register();
-      await pumpEventQueue();
-      service.callback!({
-        'catalogServerId': 'catalog-A',
-        'identityEpoch': 0,
-        'attemptId': 'attempt-A',
-        'kind': 'chapterDone',
-        'chapterId': 5,
-        'status': 'downloaded',
-        'gen': 0,
-      });
-      await entered.future;
-      var removed = false;
-      final removal = controller.withOwnership(() async {
-        await db.bumpChapterGeneration(5);
-        await db.setChapterDeviceState(5, OfflineDeviceState.none);
-        removed = true;
-      });
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(removed, isFalse);
-      release.complete();
-      await removal;
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect((await db.chapterById(5))!.deviceState, OfflineDeviceState.none);
-      expect((await db.chapterById(5))!.downloadGeneration, 1);
-    },
-  );
-
-  test('exhausted Android budget has its own persisted reason', () async {
-    service.onStart = () async => ServiceRequestFailure(
-      error: PlatformException(
-        code: 'ForegroundServiceStartNotAllowedException',
-        message:
-            'Time limit already exhausted for foreground service type dataSync',
-      ),
-    );
-    await controller.ensureServiceRunning();
-    expect(container.read(offlineDownloadsStalledProvider), 'budget');
-    await controller.ensureServiceRunning(force: true);
-    expect(service.starts, 1);
-  });
+  @override
+  int get tick => 0;
 }

@@ -4,80 +4,45 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tsumiru/src/constants/db_keys.dart';
-import 'package:tsumiru/src/constants/enum.dart';
-import 'package:tsumiru/src/features/account/domain/account_binding.dart';
 import 'package:tsumiru/src/features/onboarding/presentation/onboarding_screen.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:tsumiru/src/l10n/generated/app_localizations.dart';
-import 'package:tsumiru/src/utils/motion/reduce_motion.dart';
+
+const _aboutOk =
+    '{"data":{"aboutServer":{"name":"Suwayomi-Server","version":"2.3.2162"}}}';
+const _downloadOk = '{"data":{"downloadStatus":{"state":"STOPPED"}}}';
+
+http.Client _openServerClient() => MockClient.streaming((request, body) async {
+  final q =
+      ((jsonDecode(await body.bytesToString()) as Map)['query'] as String);
+  return http.StreamedResponse(
+    Stream.value(
+      utf8.encode(q.contains('aboutServer') ? _aboutOk : _downloadOk),
+    ),
+    200,
+  );
+});
+
+Future<void> _tap(WidgetTester tester, Finder finder) async {
+  await tester.scrollUntilVisible(
+    finder,
+    200,
+    scrollable: find.byType(Scrollable).first,
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(finder);
+  await tester.pumpAndSettle();
+}
 
 void main() {
-  testWidgets('wizard retains the server step across root replacement', (
-    tester,
-  ) async {
-    FlutterSecureStorage.setMockInitialValues({});
-    SharedPreferences.setMockInitialValues({});
-    final preferences = await SharedPreferences.getInstance();
-    Widget app() => ProviderScope(
-      overrides: [sharedPreferencesProvider.overrideWithValue(preferences)],
-      child: MaterialApp(
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
-        supportedLocales: AppLocalizations.supportedLocales,
-        home: const OnboardingScreen(),
-      ),
-    );
-    await tester.pumpWidget(app());
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Next'));
-    await tester.pumpAndSettle();
-    await tester.pumpWidget(const SizedBox());
-    await tester.pumpWidget(app());
-    await tester.pumpAndSettle();
-    expect(find.text('Connect your server'), findsOneWidget);
-    await tester.tap(find.text('Next'));
-    await tester.pumpAndSettle();
-    expect(find.text("You're all set"), findsNothing);
-  });
-
-  testWidgets('stored UI credentials do not skip the saved server step', (
-    tester,
-  ) async {
-    FlutterSecureStorage.setMockInitialValues({
-      'auth.ui.accessToken': 'access',
-      'auth.ui.refreshToken': 'refresh',
-      'auth.ui.accountBinding': const AccountBinding(
-        address: 'http://server',
-        userId: 2,
-        username: 'alice',
-        catalogId: 'alice-root',
-      ).encode(accessToken: 'access', refreshToken: 'refresh'),
-    });
-    SharedPreferences.setMockInitialValues({
-      DBKeys.authType.name: AuthType.uiLogin.index,
-      'onboarding.step': 1,
-    });
-    final preferences = await SharedPreferences.getInstance();
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [sharedPreferencesProvider.overrideWithValue(preferences)],
-        child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: const OnboardingScreen(),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text("You're all set"), findsNothing);
-    expect(find.text('Connect your server'), findsOneWidget);
-  });
-
   testWidgets(
     'wizard advances theme→server, validates an empty URL, Back returns',
     (tester) async {
@@ -99,15 +64,13 @@ void main() {
       expect(find.text('Welcome to Tsumiru'), findsOneWidget);
       expect(find.text('Next'), findsOneWidget);
       expect(find.text('Skip'), findsOneWidget);
-      expect(find.byType(Image), findsNWidgets(2));
+      expect(find.byType(Image), findsNWidgets(1));
 
-      await tester.tap(find.text('Next'));
-      await tester.pumpAndSettle();
+      await _tap(tester, find.text('Next'));
       expect(find.text('Connect your server'), findsOneWidget);
       expect(find.text('Skip'), findsOneWidget);
 
-      await tester.tap(find.text('Next'));
-      await tester.pumpAndSettle();
+      await _tap(tester, find.text('Next'));
       expect(find.text("You're all set"), findsNothing);
       expect(
         find.text("Enter your server's address, or tap Search my network."),
@@ -115,62 +78,85 @@ void main() {
       );
       expect(find.text('Connect your server'), findsOneWidget);
 
-      await tester.tap(find.text('Back'));
-      await tester.pumpAndSettle();
+      await _tap(tester, find.text('Back'));
       expect(find.text('Welcome to Tsumiru'), findsOneWidget);
     },
   );
 
-  testWidgets('reduced motion swaps the onboarding step at once', (
+  testWidgets('unparseable server address fails fast and a retest works', (
     tester,
   ) async {
-    await _pumpOnboarding(tester, reduceMotion: true);
+    SharedPreferences.setMockInitialValues({});
+    final sp = await SharedPreferences.getInstance();
 
-    await tester.tap(find.text('Next'));
-    await tester.pump();
-    expect(find.text('Welcome to Tsumiru'), findsNothing);
-    expect(find.text('Connect your server'), findsOneWidget);
-  });
-
-  testWidgets(
-    'without reduced motion the outgoing step is still on screen after one frame',
-    (tester) async {
-      await _pumpOnboarding(tester, reduceMotion: false);
-
-      await tester.tap(find.text('Next'));
-      await tester.pump();
-      expect(find.text('Welcome to Tsumiru'), findsOneWidget);
-      expect(find.text('Connect your server'), findsOneWidget);
-    },
-  );
-}
-
-class _ReduceMotionOn extends AppReduceMotion {
-  @override
-  bool build() => true;
-}
-
-Future<void> _pumpOnboarding(
-  WidgetTester tester, {
-  required bool reduceMotion,
-}) async {
-  FlutterSecureStorage.setMockInitialValues({});
-  SharedPreferences.setMockInitialValues({});
-  final preferences = await SharedPreferences.getInstance();
-  await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        sharedPreferencesProvider.overrideWithValue(preferences),
-        if (reduceMotion)
-          appReduceMotionProvider.overrideWith(_ReduceMotionOn.new),
-      ],
-      child: MaterialApp(
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
-        supportedLocales: AppLocalizations.supportedLocales,
-        builder: (context, child) => ReduceMotionScope(child: child!),
-        home: const OnboardingScreen(),
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(sp),
+          onboardingHttpClientProvider.overrideWithValue(_openServerClient),
+        ],
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: const OnboardingScreen(),
+        ),
       ),
-    ),
-  );
-  await tester.pumpAndSettle();
+    );
+    await tester.pumpAndSettle();
+
+    await _tap(tester, find.text('Next'));
+    expect(find.text('Connect your server'), findsOneWidget);
+
+    final urlField = find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.labelText == 'Server URL',
+    );
+    expect(urlField, findsOneWidget);
+    await tester.scrollUntilVisible(
+      urlField,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      urlField,
+      'http://127.0.0.1:8092http://192.168.2.5:4569',
+    );
+    await tester.pumpAndSettle();
+
+    await _tap(tester, find.text('Test connection'));
+
+    expect(find.text('Invalid Server URL'), findsOneWidget);
+    expect(find.text('Checking connection…'), findsNothing);
+    expect(
+      find.text(
+        "If it's behind a reverse proxy, try its https address instead.",
+      ),
+      findsNothing,
+    );
+
+    await tester.enterText(urlField, '');
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('Test connection'));
+    expect(
+      find.text("Enter your server's address, or tap Search my network."),
+      findsOneWidget,
+    );
+    expect(find.text('Invalid Server URL'), findsNothing);
+
+    await tester.enterText(
+      urlField,
+      'http://127.0.0.1:8092http://192.168.2.5:4569',
+    );
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('Next'));
+    expect(find.text('Invalid Server URL'), findsOneWidget);
+    expect(sp.getBool('onboarding.advanceAfterProbe'), isNot(true));
+
+    await tester.enterText(urlField, 'http://192.168.2.4:4568');
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('Test connection'));
+    expect(find.textContaining('Connected'), findsOneWidget);
+    expect(find.text('Connect your server'), findsOneWidget);
+    expect(find.text("You're all set"), findsNothing);
+  });
 }

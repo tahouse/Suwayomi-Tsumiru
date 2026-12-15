@@ -23,16 +23,13 @@ class ReadingHistory extends _$ReadingHistory {
     final items = await ref
         .watch(historyRepositoryProvider)
         .getReadingHistory(inLibrary: inLibrary);
-    // Guard the post-await ref use: the provider may have been disposed during
-    // the fetch, and keepAlive() on a dead ref throws UnmountedRefException.
+    // The provider may be disposed during fetch; keepAlive requires a mounted ref.
     if (ref.mounted) ref.keepAlive();
     return items;
   }
 
   Future<void> refresh() async {
-    // Don't reset to AsyncLoading — that blanks the list to a full-screen
-    // spinner on pull-to-refresh. Keep the current items visible until fresh
-    // data lands (the RefreshIndicator already shows the pull spinner).
+    // Retain current items while the pull-to-refresh indicator shows progress.
     final inLibrary = ref.read(historyFilterInLibraryProvider);
     final result = await AsyncValue.guard(
       () => ref
@@ -42,9 +39,7 @@ class ReadingHistory extends _$ReadingHistory {
     if (!ref.mounted) return;
     final items = result.asData?.value;
     if (items != null) state = AsyncData(items);
-    // On error keep the current list (the pull spinner has dismissed).
   }
-
 }
 
 @riverpod
@@ -66,7 +61,6 @@ class MangaReadingHistory extends _$MangaReadingHistory {
   }
 }
 
-/// The History list filters, as one value; a record so equality is structural.
 typedef HistoryFilter = ({
   bool? unfinishedSeries,
   bool? unread,
@@ -102,27 +96,26 @@ class HistoryFilterInLibrary extends _$HistoryFilterInLibrary
 
 @riverpod
 HistoryFilter historyFilter(Ref ref) => (
-      unfinishedSeries: ref.watch(historyFilterUnfinishedSeriesProvider),
-      unread: ref.watch(historyFilterUnreadProvider),
-      inLibrary: ref.watch(historyFilterInLibraryProvider),
-    );
+  unfinishedSeries: ref.watch(historyFilterUnfinishedSeriesProvider),
+  unread: ref.watch(historyFilterUnreadProvider),
+  inLibrary: ref.watch(historyFilterInLibraryProvider),
+);
 
 @riverpod
 bool historyHasActiveFilters(Ref ref) =>
     ref.watch(historyFilterProvider) != kNoHistoryFilter;
 
-/// Applies [filter] to one row. Each filter is tri-state: null passes
-/// everything, true keeps matches, false keeps non-matches.
+/// null passes all rows, true keeps matches, false keeps non-matches.
 bool historyItemMatchesFilter(HistoryItemDto item, HistoryFilter filter) {
   final unfinishedSeries = filter.unfinishedSeries;
   if (unfinishedSeries != null &&
-      unfinishedSeries != (item.manga.unreadCount > 0)) {
+      unfinishedSeries != (item.manga.user.unreadCount > 0)) {
     return false;
   }
   final unread = filter.unread;
-  if (unread != null && unread != !item.isRead) return false;
+  if (unread != null && unread != !item.user.isRead) return false;
   final inLibrary = filter.inLibrary;
-  if (inLibrary != null && inLibrary != item.manga.inLibrary) return false;
+  if (inLibrary != null && inLibrary != item.manga.user.inLibrary) return false;
   return true;
 }
 
@@ -133,8 +126,8 @@ List<HistoryGroup> historyGroupedByDate(Ref ref) {
   final historyItems = filter == kNoHistoryFilter
       ? allItems
       : allItems
-          .where((item) => historyItemMatchesFilter(item, filter))
-          .toList();
+            .where((item) => historyItemMatchesFilter(item, filter))
+            .toList();
 
   if (historyItems.isEmpty) return [];
 
@@ -146,10 +139,7 @@ List<HistoryGroup> historyGroupedByDate(Ref ref) {
   }
 
   final groups = groupedItems.entries.map((entry) {
-    return HistoryGroup(
-      title: entry.key,
-      items: entry.value,
-    );
+    return HistoryGroup(title: entry.key, items: entry.value);
   }).toList();
 
   groups.sort((a, b) {
@@ -181,7 +171,7 @@ List<HistoryGroup> filteredHistoryGroups(Ref ref) {
   return filteredGroups;
 }
 
-@riverpod
+@Riverpod(keepAlive: true)
 class HistorySearchQuery extends _$HistorySearchQuery {
   @override
   String build() => '';
@@ -195,7 +185,6 @@ class HistorySearchQuery extends _$HistorySearchQuery {
   }
 }
 
-// History settings providers
 @riverpod
 class HistoryRetentionDays extends _$HistoryRetentionDays
     with SharedPreferenceClientMixin<int> {

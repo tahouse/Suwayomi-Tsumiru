@@ -4,8 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../features/library/domain/library_search_query.dart';
 import '../utils/extensions/custom_extensions.dart';
@@ -25,48 +26,56 @@ class SearchField extends HookWidget {
     this.actions,
     this.highlightDsl = false,
     this.hintBehavior = SearchFieldHintBehavior.auto,
+    this.controller,
+    this.focusNode,
   });
   final String? labelText;
   final String? hintText;
   final String? initialText;
+  final TextEditingController? controller;
+  final FocusNode? focusNode;
   final ValueChanged<String?>? onChanged;
   final ValueChanged<String?>? onSubmitted;
   final VoidCallback? onClose;
   final bool autofocus;
   final List<Widget>? actions;
 
-  /// Colour recognized DSL metatag prefixes (`tag:`, `genre:`, `rating:`…) as
-  /// the user types, so the search box reads as a query language, not free text.
+  /// Highlight recognized DSL prefixes in the theme accent.
   final bool highlightDsl;
 
   final SearchFieldHintBehavior hintBehavior;
 
   @override
   Widget build(BuildContext context) {
-    final controller = useMemoized(
-      () => highlightDsl
-          ? DslSearchController(text: initialText)
-          : TextEditingController(text: initialText),
-      [highlightDsl],
+    final ownController = useMemoized<TextEditingController?>(
+      () {
+        if (controller != null) return null;
+        return highlightDsl
+            ? DslSearchController(text: initialText)
+            : TextEditingController(text: initialText);
+      },
+      [highlightDsl, controller],
     );
-    useEffect(() => controller.dispose, [controller]);
+    useEffect(() => ownController?.dispose, [ownController]);
+    final textController = controller ?? ownController!;
 
-    final focusNode = useFocusNode();
-    useListenable(focusNode);
+    final ownFocusNode = useFocusNode();
+    final effectiveFocusNode = focusNode ?? ownFocusNode;
+    useListenable(effectiveFocusNode);
 
     void closeAction() {
-      controller.clear();
+      textController.clear();
       onClose?.call();
       onChanged?.call(null);
       onSubmitted?.call(null);
     }
 
     void prefixAction() {
-      if (focusNode.hasFocus) {
-        focusNode.unfocus();
+      if (effectiveFocusNode.hasFocus) {
+        effectiveFocusNode.unfocus();
         closeAction();
       } else {
-        focusNode.requestFocus();
+        effectiveFocusNode.requestFocus();
       }
     }
 
@@ -76,10 +85,10 @@ class SearchField extends HookWidget {
       SearchFieldHintBehavior.auto => (unfocusedText, hintText),
       SearchFieldHintBehavior.forceHint => (
           null,
-          focusNode.hasFocus ? focusedText : unfocusedText
+          effectiveFocusNode.hasFocus ? focusedText : unfocusedText
         ),
       SearchFieldHintBehavior.forceLabel => (
-          focusNode.hasFocus ? focusedText : unfocusedText,
+          effectiveFocusNode.hasFocus ? focusedText : unfocusedText,
           null
         ),
     };
@@ -87,15 +96,15 @@ class SearchField extends HookWidget {
     final closeIcon = onClose != null
         ? IconButton(
             onPressed: closeAction,
-            icon: const Icon(Icons.close_rounded),
+            icon: const Icon(FluentIcons.dismiss_24_regular),
           )
         : null;
 
     return TextField(
       onChanged: onChanged,
       autofocus: autofocus,
-      controller: controller,
-      focusNode: focusNode,
+      controller: textController,
+      focusNode: effectiveFocusNode,
       onSubmitted: onSubmitted,
       decoration: InputDecoration(
         isDense: true,
@@ -103,9 +112,9 @@ class SearchField extends HookWidget {
         labelText: decorationLabel,
         hintText: decorationHint,
         prefixIcon: IconButton(
-          icon: Icon(focusNode.hasFocus
-              ? Icons.arrow_back_rounded
-              : Icons.search_rounded),
+          icon: Icon(effectiveFocusNode.hasFocus
+              ? FluentIcons.arrow_left_24_regular
+              : FluentIcons.search_24_regular),
           onPressed: prefixAction,
         ),
         suffixIcon: Row(
@@ -120,9 +129,6 @@ class SearchField extends HookWidget {
   }
 }
 
-/// Text controller that renders recognized DSL metatag prefixes
-/// (`tag:`, `genre:`, `rating:`…, plus a leading `-`) in the theme accent as the
-/// user types, so the library search box reads as a query language.
 class DslSearchController extends TextEditingController {
   DslSearchController({super.text});
 
@@ -145,8 +151,7 @@ class DslSearchController extends TextEditingController {
     final children = <TextSpan>[];
     var last = 0;
     for (final m in _pattern.allMatches(text)) {
-      // group(1) is the leading boundary (start/space/comma) — keep it normal;
-      // colour the `-?key:` prefix.
+      // Keep group(1), the leading boundary, outside the colored prefix.
       final keyStart = m.start + (m.group(1)?.length ?? 0);
       if (keyStart > last) {
         children.add(TextSpan(text: text.substring(last, keyStart), style: base));

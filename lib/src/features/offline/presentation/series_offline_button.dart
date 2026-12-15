@@ -4,12 +4,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../graphql/__generated__/schema.graphql.dart';
 import '../../../utils/extensions/custom_extensions.dart';
 import '../../../utils/motion/reduce_motion.dart';
+import '../../../widgets/custom_circular_progress_indicator.dart';
+import '../../../widgets/popup_widgets/confirm_action.dart';
 import '../../account/data/account_permission.dart';
 import '../../account/data/account_providers.dart';
 import '../../auth/data/auth_credentials_store.dart';
@@ -17,11 +20,8 @@ import '../../manga_book/presentation/manga_details/widgets/manga_action_button.
 import '../data/offline_database.dart';
 import '../data/offline_download_providers.dart';
 import '../data/offline_repository.dart';
+import 'offline_action_confirmations.dart';
 
-/// The prominent per-series offline control that lives in the manga-details
-/// action row (beside "In Library"). Shows whether the series is on the device
-/// and opens an action sheet to download / auto-keep / remove it. Replaces the
-/// old buried app-bar pin.
 class SeriesOfflineButton extends ConsumerWidget {
   const SeriesOfflineButton({super.key, required this.mangaId});
 
@@ -35,21 +35,19 @@ class SeriesOfflineButton extends ConsumerWidget {
     final inFlight = progress?.inFlight ?? 0;
     final onDevice = downloaded > 0;
     final downloading = inFlight > 0;
-    // Surface the active keep-rule on the button so users can see at a glance
-    // why a series keeps re-downloading, without opening the sheet (#74).
     final config = ref.watch(mangaKeepConfigProvider(mangaId)).value;
     return MangaActionButton(
       active: onDevice || downloading,
       icon: downloading
           ? const SizedBox(
-              width: 18,
-              height: 18,
-              child: CircularProgressIndicator(strokeWidth: 2),
+              width: 20,
+              height: 20,
+              child: BusyCircularProgressIndicator(strokeWidth: 2),
             )
           : Icon(
               onDevice
-                  ? Icons.offline_pin_rounded
-                  : Icons.download_for_offline_outlined,
+                  ? FluentIcons.checkmark_circle_24_filled
+                  : FluentIcons.arrow_circle_down_24_regular,
             ),
       label: downloading
           ? context.l10n.offlineDownloadingCount(inFlight)
@@ -61,13 +59,11 @@ class SeriesOfflineButton extends ConsumerWidget {
     );
   }
 
-  /// Label for an active keep-rule, or null when no rule is set (rule off) so
-  /// the caller falls back to the generic on-device / download label.
   String? _ruleLabel(BuildContext context, OfflineKeepRule? rule, int? count) =>
       switch (rule) {
-        OfflineKeepRule.all => context.l10n.keepOfflineAll,
-        OfflineKeepRule.allUnread => context.l10n.keepOfflineAllUnread,
-        OfflineKeepRule.nUnread => context.l10n.keepOfflineNextUnread(
+        OfflineKeepRule.all => context.l10n.keepOfflineAllShort,
+        OfflineKeepRule.allUnread => context.l10n.keepOfflineAllUnreadShort,
+        OfflineKeepRule.nUnread => context.l10n.keepOfflineNextUnreadShort(
           count ?? 5,
         ),
         OfflineKeepRule.off || null => null,
@@ -81,9 +77,7 @@ class SeriesOfflineButton extends ConsumerWidget {
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
-      // Scroll-controlled and scrollable: a default sheet is capped at 9/16
-      // of the space it is given, and the "Updating library" strip is a
-      // sibling of the page content, so it shrinks that space from under it.
+      // The library-update strip shrinks available height; avoid the default 9/16 sheet cap.
       isScrollControlled: true,
       builder: (sheetContext) => Consumer(
         builder: (context, sheetRef, _) {
@@ -127,11 +121,11 @@ class SeriesOfflineButton extends ConsumerWidget {
                   const Divider(height: 1),
                   for (final n in const [5, 10, 25])
                     ListTile(
-                      leading: const Icon(Icons.bookmark_add_outlined),
+                      leading: const Icon(FluentIcons.bookmark_add_24_regular),
                       title: Text(sheetContext.l10n.keepOfflineNextUnread(n)),
                       trailing:
                           (rule == OfflineKeepRule.nUnread && config.count == n)
-                          ? const Icon(Icons.check_rounded)
+                          ? const Icon(FluentIcons.checkmark_24_regular)
                           : null,
                       onTap: canDownload
                           ? () => _apply(
@@ -143,10 +137,10 @@ class SeriesOfflineButton extends ConsumerWidget {
                           : null,
                     ),
                   ListTile(
-                    leading: const Icon(Icons.menu_book_outlined),
+                    leading: const Icon(FluentIcons.book_open_24_regular),
                     title: Text(sheetContext.l10n.keepOfflineAllUnread),
                     trailing: rule == OfflineKeepRule.allUnread
-                        ? const Icon(Icons.check_rounded)
+                        ? const Icon(FluentIcons.checkmark_24_regular)
                         : null,
                     onTap: canDownload
                         ? () => _apply(
@@ -158,10 +152,10 @@ class SeriesOfflineButton extends ConsumerWidget {
                         : null,
                   ),
                   ListTile(
-                    leading: const Icon(Icons.library_books_outlined),
+                    leading: const Icon(FluentIcons.library_24_regular),
                     title: Text(sheetContext.l10n.keepOfflineAll),
                     trailing: rule == OfflineKeepRule.all
-                        ? const Icon(Icons.check_rounded)
+                        ? const Icon(FluentIcons.checkmark_24_regular)
                         : null,
                     onTap: canDownload
                         ? () => _apply(
@@ -176,7 +170,7 @@ class SeriesOfflineButton extends ConsumerWidget {
                     const Divider(height: 1),
                     ListTile(
                       leading: Icon(
-                        Icons.delete_outline_rounded,
+                        FluentIcons.delete_24_regular,
                         color: sheetContext.theme.colorScheme.error,
                       ),
                       title: Text(
@@ -185,7 +179,24 @@ class SeriesOfflineButton extends ConsumerWidget {
                           color: sheetContext.theme.colorScheme.error,
                         ),
                       ),
-                      onTap: () => _removeAll(sheetContext, ref),
+                      onTap: () async {
+                        final current = ref
+                            .read(authCredentialsStoreProvider.notifier)
+                            .captureSession();
+                        if (!await confirmAction(
+                              sheetContext,
+                              title: sheetContext.l10n.removeFromDevice,
+                              message: sheetContext
+                                  .l10n
+                                  .confirmDeleteSeriesDeviceMessage,
+                              action: sheetContext.l10n.removeFromDevice,
+                            ) ||
+                            !sheetContext.mounted ||
+                            !current()) {
+                          return;
+                        }
+                        await _removeAll(sheetContext, ref);
+                      },
                     ),
                   ],
                 ],
@@ -214,7 +225,7 @@ class SeriesOfflineButton extends ConsumerWidget {
     ref
         .read(accountPermissionGuardProvider)
         .require(Enum$UserPermission.DOWNLOAD_CHAPTERS);
-    await changeKeepRule(ref, mangaId, rule, count);
+    if (!await confirmAndChangeKeepRule(ref, mangaId, rule, count)) return;
     if (!ref.context.mounted || !current()) return;
     ref.invalidate(mangaKeepRuleProvider(mangaId));
     ref.invalidate(mangaKeepConfigProvider(mangaId));

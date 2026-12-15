@@ -4,18 +4,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../utils/extensions/custom_extensions.dart';
 import '../../../widgets/custom_circular_progress_indicator.dart';
 import '../data/offline_repository.dart';
 import '../data/server_reachability.dart';
 
-/// Library loading state with a way out: while a fallback-capable read is
-/// still waiting on its network window, a "View offline" button serves the
-/// on-device catalog immediately instead of making the user sit out the wait.
-/// Renders as the plain shimmer when there is no catalog to offer.
 class OfflineViewLoading extends ConsumerWidget {
   const OfflineViewLoading({super.key});
 
@@ -26,12 +23,12 @@ class OfflineViewLoading extends ConsumerWidget {
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        const Expanded(child: CenterSorayomiShimmerIndicator()),
+        const Expanded(child: CenterTsumiruShimmerIndicator()),
         if (hasCatalog)
           Padding(
             padding: const EdgeInsets.only(bottom: 24),
             child: TextButton.icon(
-              icon: const Icon(Icons.cloud_off_rounded),
+              icon: const Icon(FluentIcons.cloud_off_24_regular),
               label: Text(context.l10n.viewOffline),
               onPressed: () =>
                   ref.read(viewOfflineNowProvider.notifier).set(true),

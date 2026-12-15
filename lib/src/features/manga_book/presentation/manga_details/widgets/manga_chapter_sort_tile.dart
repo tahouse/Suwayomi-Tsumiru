@@ -4,8 +4,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../constants/enum.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
@@ -29,8 +29,6 @@ class MangaChapterSortTile extends ConsumerWidget {
     final sortedDirection = ref.watch(
       mangaChapterSortDirectionPreferenceProvider(mangaId: mangaId),
     );
-    // The sort is per-manga server meta: a failed write (e.g. offline) must
-    // say so rather than silently not sticking.
     void showError(AsyncValue<void> result) {
       if (context.mounted) result.showToastOnError(ref.read(toastProvider));
     }

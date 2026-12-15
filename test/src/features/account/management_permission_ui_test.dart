@@ -1,6 +1,6 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/features/account/data/account_providers.dart';
 import 'package:tsumiru/src/features/account/domain/account_access.dart';
@@ -11,6 +11,7 @@ import 'package:tsumiru/src/features/settings/presentation/browse/browse_setting
 import 'package:tsumiru/src/features/settings/presentation/browse/widgets/show_nsfw_switch/show_nsfw_switch.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:tsumiru/src/l10n/generated/app_localizations.dart';
+import 'package:tsumiru/src/widgets/compact_switch.dart';
 
 import '../settings/data/user_settings_routing_test.dart' show FixedSettings;
 
@@ -49,23 +50,24 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        final localSwitch = tester.widget<SwitchListTile>(
-          find.byType(SwitchListTile),
+        final localSwitch = tester.widget<CompactSwitchListTile>(
+          find.descendant(
+            of: find.byType(ShowNSFWTile),
+            matching: find.byType(CompactSwitchListTile),
+          ),
         );
         expect(localSwitch.onChanged, isNotNull);
         localSwitch.onChanged!(true);
         await tester.pumpAndSettle();
         expect(container.read(showNSFWProvider), true);
-        final tiles = tester
-            .widgetList<ListTile>(find.byType(ListTile))
-            .where(
-              (tile) =>
-                  tile.leading is Icon &&
-                  [
-                    (Icons.swap_vert_rounded),
-                    Icons.folder_rounded,
-                  ].contains((tile.leading! as Icon).icon),
-            );
+        // The global rows are SettingsPropTiles (no leading icons since the
+        // card regroup): find them by title instead.
+        final tiles = ['Parallel source requests', 'Local source location']
+            .map(
+              (label) =>
+                  tester.widget<ListTile>(find.widgetWithText(ListTile, label)),
+            )
+            .toList();
         expect(tiles, hasLength(2));
         expect(tiles.every((tile) => tile.onTap == null), true);
       },

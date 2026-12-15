@@ -4,30 +4,27 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../../../../constants/db_keys.dart';
-import '../../../../../../constants/endpoints.dart';
 import '../../../../../../constants/enum.dart';
 import '../../../../../../features/auth/data/auth_coordinator.dart';
-import '../../../../../../features/auth/data/auth_credentials_store.dart';
 import '../../../../../../features/auth/presentation/auth_failure_text.dart';
+import '../../../../../../features/auth/presentation/sign_in_action.dart';
 import '../../../../../../global_providers/global_providers.dart';
 import '../../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../../utils/mixin/shared_preferences_client_mixin.dart';
 import '../../../../../../utils/motion/reduce_motion.dart';
+import '../../../../../../utils/platform/web_auth_mode.dart';
+import '../../../../../../widgets/custom_circular_progress_indicator.dart';
 import '../../../../../../widgets/popup_widgets/pop_button.dart';
-import '../../../../../account/data/account_actions.dart';
-import '../../../../../account/data/account_providers.dart';
-import '../../../../../account/domain/account_access.dart';
 import '../../../../../account/presentation/account_code_dialog.dart';
-import '../../../../../offline/data/background/background_download_controller_shim.dart';
-import '../client/server_port_tile/server_port_tile.dart';
-import '../client/server_url_tile/server_url_tile.dart';
 
 part 'login_credentials_popup.g.dart';
 
@@ -39,12 +36,21 @@ class AuthUsername extends _$AuthUsername
 }
 
 class LoginCredentialsPopup extends HookConsumerWidget {
-  const LoginCredentialsPopup({super.key, required this.authType});
+  const LoginCredentialsPopup({
+    super.key,
+    required this.authType,
+    this.allowModeSelection = false,
+  });
 
   final AuthType authType;
+  final bool allowModeSelection;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final selectedMode = useState(this.authType);
+    final authType = selectedMode.value;
+    final web = ref.watch(isWebProvider);
+    final unsupported = web && isWebUnsupportedAuthMode(authType);
     final formKey = useMemoized(() => GlobalKey<FormState>());
     final username = useTextEditingController(
       text: ref.read(authUsernameProvider) ?? '',
@@ -53,27 +59,17 @@ class LoginCredentialsPopup extends HookConsumerWidget {
     final testing = useState(false);
     final testResult = useState<String?>(null);
     final testResultIsError = useState(false);
-    final showAccountCodes =
-        authType == AuthType.uiLogin &&
-        (ref.watch(authTypeKeyProvider) != AuthType.uiLogin ||
-            ref.watch(settledAccountAccessProvider).capability !=
-                AccountCapability.unsupported);
+    final probeBaseUrl = resolveSignInBaseUrl(ref, watch: true);
+    final showAccountCodes = useShowAccountCodes(
+      ref,
+      baseUrl: probeBaseUrl,
+      authType: authType,
+    );
 
     Future<void> openCodeDialog(AccountCodeMode mode) async {
-      final redeem = ref.read(accountActionsProvider).redeemCode;
-      var completed = false;
-      await showDialog<void>(
-        context: context,
-        builder: (_) => AccountCodeDialog(
-          mode: mode,
-          onSubmit: ({required code, username, required password}) async {
-            await redeem(code: code, username: username, password: password);
-            completed = true;
-          },
-        ),
-        animationStyle: context.motionStyle,
-      );
-      if (completed && context.mounted) Navigator.pop(context);
+      if (await openAccountCodeDialog(context, ref, mode) && context.mounted) {
+        Navigator.pop(context);
+      }
     }
 
     Future<bool> confirmInsecureIfNeeded(String resolvedUrl) async {
@@ -82,7 +78,7 @@ class LoginCredentialsPopup extends HookConsumerWidget {
       final proceed = await showDialog<bool>(
         context: context,
         builder: (dialogCtx) => AlertDialog(
-          icon: const Icon(Icons.warning_amber_rounded),
+          icon: const Icon(FluentIcons.warning_24_regular),
           title: Text(context.l10n.authInsecureTransportTitle),
           content: Text(context.l10n.authInsecureTransportWarning),
           actions: [
@@ -105,23 +101,12 @@ class LoginCredentialsPopup extends HookConsumerWidget {
       return proceed == true;
     }
 
-    String resolveBaseUrl() {
-      final baseUrl = ref.read(serverUrlProvider) ?? DBKeys.serverUrl.initial;
-      // The server ROOT — see the same note in inline_auth_section.
-      return Endpoints.baseApi(
-        baseUrl: baseUrl,
-        port: ref.read(serverPortProvider),
-        addPort: ref.read(serverPortToggleProvider).ifNull(),
-        appendApiToUrl: false,
-      );
-    }
-
     Future<void> doTest() async {
       if (!(formKey.currentState?.validate()).ifNull()) return;
       testing.value = true;
       testResult.value = null;
       try {
-        final resolvedUrl = resolveBaseUrl();
+        final resolvedUrl = resolveSignInBaseUrl(ref);
         if (!await confirmInsecureIfNeeded(resolvedUrl)) {
           if (!context.mounted) return;
           testing.value = false;
@@ -151,45 +136,34 @@ class LoginCredentialsPopup extends HookConsumerWidget {
     }
 
     Future<void> doSave() async {
+      if (unsupported || testing.value) return;
       if (!(formKey.currentState?.validate()).ifNull()) return;
       testing.value = true;
       testResult.value = null;
       try {
-        final resolvedUrl = resolveBaseUrl();
+        final resolvedUrl = resolveSignInBaseUrl(ref);
         if (!await confirmInsecureIfNeeded(resolvedUrl)) {
           if (!context.mounted) return;
           testing.value = false;
           return;
         }
-        await ref.read(backgroundDownloadControllerProvider).changeIdentity(
-          () async {
-            ref.read(authUsernameProvider.notifier).update(username.text);
-            final store = ref.read(authCredentialsStoreProvider.notifier);
-            final coordinator = ref.read(authCoordinatorProvider.notifier);
-            if (authType == AuthType.simpleLogin) {
-              await store.clearUiLoginTokens();
-              await store.clearBasicCredentials();
-              await coordinator.loginSimple(
-                serverBaseUrl: resolvedUrl,
-                username: username.text,
-                password: password.text,
-              );
-            } else if (authType == AuthType.uiLogin) {
-              await store.clearSimpleLoginCookie();
-              await store.clearBasicCredentials();
-              await coordinator.loginUi(
-                gqlClient: ref.read(unauthenticatedGraphQlClientProvider),
-                username: username.text,
-                password: password.text,
-              );
-            }
+        final failure = await submitSignIn(
+          ref,
+          authType: authType,
+          serverBaseUrl: resolvedUrl,
+          username: username.text,
+          password: password.text,
+          onAuthenticated: () {
+            if (context.mounted) TextInput.finishAutofillContext();
           },
         );
-        if (context.mounted) Navigator.pop(context);
-      } catch (e) {
         if (!context.mounted) return;
-        testResultIsError.value = true;
-        testResult.value = authFailureText(context, classifyAuthError(e).kind);
+        if (failure == null) {
+          Navigator.pop(context);
+        } else {
+          testResultIsError.value = true;
+          testResult.value = authFailureText(context, failure);
+        }
       } finally {
         if (context.mounted) testing.value = false;
       }
@@ -203,29 +177,76 @@ class LoginCredentialsPopup extends HookConsumerWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextFormField(
-              controller: username,
-              validator: (v) => v.isBlank ? context.l10n.errorUserName : null,
-              textInputAction: TextInputAction.next,
-              decoration: InputDecoration(
-                hintText: context.l10n.userName,
-                border: const OutlineInputBorder(),
+            if (allowModeSelection)
+              DropdownButtonFormField<AuthType>(
+                icon: const Icon(
+                  FluentIcons.caret_down_24_filled,
+                ),
+                initialValue: authType,
+                decoration: InputDecoration(
+                  labelText: context.l10n.serverAuthMode,
+                ),
+                items: AuthType.values
+                    .map(
+                      (mode) => DropdownMenuItem(
+                        value: mode,
+                        enabled: !(web && isWebUnsupportedAuthMode(mode)),
+                        child: Text(switch (mode) {
+                          AuthType.none => context.l10n.serverAuthNone,
+                          AuthType.basic => context.l10n.serverAuthBasic,
+                          AuthType.simpleLogin => context.l10n.serverAuthSimple,
+                          AuthType.uiLogin => context.l10n.serverAuthUi,
+                        }),
+                      ),
+                    )
+                    .toList(),
+                onChanged: testing.value
+                    ? null
+                    : (mode) {
+                        if (mode != null) selectedMode.value = mode;
+                        testResult.value = null;
+                      },
               ),
-            ),
-            const Gap(4),
-            TextFormField(
-              controller: password,
-              validator: (v) => v.isBlank ? context.l10n.errorPassword : null,
-              obscureText: true,
-              textInputAction: TextInputAction.done,
-              onFieldSubmitted: (_) {
-                if (!testing.value) doSave();
-              },
-              decoration: InputDecoration(
-                hintText: context.l10n.password,
-                border: const OutlineInputBorder(),
+            if (authType != AuthType.none)
+              AutofillGroup(
+                onDisposeAction: AutofillContextAction.cancel,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextFormField(
+                      controller: username,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      autofillHints: const [AutofillHints.username],
+                      validator: (v) =>
+                          v.isBlank ? context.l10n.errorUserName : null,
+                      textInputAction: TextInputAction.next,
+                      decoration: InputDecoration(
+                        hintText: context.l10n.userName,
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    const Gap(4),
+                    TextFormField(
+                      controller: password,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      autofillHints: const [AutofillHints.password],
+                      validator: (v) =>
+                          v.isBlank ? context.l10n.errorPassword : null,
+                      obscureText: true,
+                      textInputAction: TextInputAction.done,
+                      onFieldSubmitted: (_) {
+                        if (!testing.value) doSave();
+                      },
+                      decoration: InputDecoration(
+                        hintText: context.l10n.password,
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
             const Gap(12),
             Text(
               context.l10n.authReverseProxyHelp,
@@ -249,7 +270,7 @@ class LoginCredentialsPopup extends HookConsumerWidget {
                     onPressed: testing.value
                         ? null
                         : () => openCodeDialog(AccountCodeMode.registration),
-                    child: Text(context.l10n.accountRegistrationTitle),
+                    child: Text(context.l10n.accountUseInviteCode),
                   ),
                   TextButton(
                     onPressed: testing.value
@@ -281,17 +302,19 @@ class LoginCredentialsPopup extends HookConsumerWidget {
       actions: [
         const PopButton(),
         TextButton(
-          onPressed: testing.value ? null : doTest,
+          onPressed: testing.value || unsupported || authType == AuthType.none
+              ? null
+              : doTest,
           child: testing.value
               ? const SizedBox(
                   width: 16,
                   height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
+                  child: BusyCircularProgressIndicator(strokeWidth: 2),
                 )
               : Text(context.l10n.authTestConnection),
         ),
         ElevatedButton(
-          onPressed: testing.value ? null : doSave,
+          onPressed: testing.value || unsupported ? null : doSave,
           child: Text(context.l10n.save),
         ),
       ],
@@ -299,11 +322,7 @@ class LoginCredentialsPopup extends HookConsumerWidget {
   }
 }
 
-/// True for LAN-only hosts where plaintext HTTP is the norm: localhost,
-/// 127.x, and RFC1918 IPv4 ranges. We suppress the "Insecure connection"
-/// dialog for these because the warning was meant for the open internet,
-/// not a 192.168.x.x server. Exposed (not _-prefixed) so the test can
-/// exercise the address-matching logic without driving the dialog.
+/// Recognizes localhost, 127.x and RFC1918 IPv4 hosts that skip the insecure-HTTP warning.
 @visibleForTesting
 bool isLocalAddress(String url) {
   final host = Uri.tryParse(url)?.host.toLowerCase();

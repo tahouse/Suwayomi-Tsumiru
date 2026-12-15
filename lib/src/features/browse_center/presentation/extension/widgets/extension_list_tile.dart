@@ -4,9 +4,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../constants/app_sizes.dart';
 import '../../../../../graphql/__generated__/schema.graphql.dart';
@@ -14,11 +15,15 @@ import '../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../utils/misc/app_utils.dart';
 import '../../../../../utils/misc/toast/toast.dart';
 import '../../../../../utils/motion/reduce_motion.dart';
+import '../../../../../widgets/popup_widgets/confirm_action.dart';
 import '../../../../../widgets/server_image.dart';
 import '../../../../account/data/account_providers.dart';
+import '../../../../manga_book/presentation/manga_details/widgets/chapter_context_menu.dart';
 import '../../../domain/content_rating.dart';
 import '../../../domain/extension/extension_model.dart';
 import '../controller/extension_actions.dart';
+import 'extension_context_menu.dart';
+import 'extension_info_dialog.dart';
 
 class ExtensionListTile extends HookConsumerWidget {
   const ExtensionListTile({super.key, required this.extension});
@@ -31,6 +36,7 @@ class ExtensionListTile extends HookConsumerWidget {
     final access = ref.watch(settledAccountAccessProvider);
     return ListTile(
       key: key,
+      onTap: () => openExtensionInfo(context, pkgName: extension.pkgName),
       leading: ClipRRect(
         borderRadius: KBorderRadius.r8.radius,
         child: ServerImageWithCpi(
@@ -44,7 +50,7 @@ class ExtensionListTile extends HookConsumerWidget {
       subtitle: Text.rich(
         TextSpan(
           text: "${extension.language?.displayName} ",
-          style: const TextStyle(fontWeight: FontWeight.bold),
+          style: const TextStyle(fontWeight: FontWeight.w600),
           children: [
             if (!access.allows(
               extension.isInstalled.ifNull()
@@ -90,18 +96,26 @@ class ExtensionListTileTailing extends StatelessWidget {
 
   final Extension extension;
 
-  /// The label of the action in flight, or null when the tile is idle.
   final ValueNotifier<String?> runningAction;
   final WidgetRef ref;
 
-  /// Runs an extension action with the button's spinner and error toast.
-  /// [ExtensionActions] refreshes both the extension and the source list, so no
-  /// caller needs to pass a refresh callback down.
   Future<void> _run(
     String label,
     Future<void> Function(ExtensionActions actions) action,
   ) async {
     try {
+      if (label == ref.context.l10n.uninstalling) {
+        final context = ref.context;
+        if (!await confirmAction(
+              context,
+              title: context.l10n.uninstall,
+              message: context.l10n.confirmUninstallMessage,
+              action: context.l10n.uninstall,
+            ) ||
+            !context.mounted) {
+          return;
+        }
+      }
       runningAction.value = label;
       await AppUtils.guard(
         () => action(ref.read(extensionActionsProvider)),
@@ -109,8 +123,7 @@ class ExtensionListTileTailing extends StatelessWidget {
       );
       runningAction.value = null;
     } catch (_) {
-      // The refresh this action triggers can rebuild the list and dispose the
-      // tile out from under the spinner.
+      // Refreshing can dispose this tile before the action completes.
     }
   }
 
@@ -122,8 +135,9 @@ class ExtensionListTileTailing extends StatelessWidget {
       Enum$UserPermission.UNINSTALL_EXTENSIONS,
     );
     final running = runningAction.value;
+    final desktop = context.usesDesktopShell;
     if (extension.isObsolete.ifNull()) {
-      return OutlinedButton(
+      final button = OutlinedButton(
         onPressed:
             extension.isInstalled.ifNull() && canUninstall && running == null
             ? () => _run(
@@ -136,9 +150,17 @@ class ExtensionListTileTailing extends StatelessWidget {
           style: TextStyle(color: context.colorScheme.error),
         ),
       );
+      if (!desktop) return button;
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          button,
+          _DesktopMoreButton(extension: extension, ref: ref),
+        ],
+      );
     }
     if (!extension.isInstalled.ifNull()) {
-      return TextButton(
+      final installButton = TextButton(
         onPressed: canInstall && running == null
             ? () => _run(context.l10n.installing, (actions) async {
                 if (extension.pkgName.isBlank) {
@@ -152,49 +174,75 @@ class ExtensionListTileTailing extends StatelessWidget {
             : null,
         child: Text(running ?? context.l10n.install),
       );
+      if (!desktop) return installButton;
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          installButton,
+          _DesktopMoreButton(extension: extension, ref: ref),
+        ],
+      );
     }
     final hasUpdate = extension.hasUpdate.ifNull();
+    final actionButton = TextButton(
+      onPressed: (hasUpdate || canUninstall) && running == null
+          ? () => _run(
+              hasUpdate ? context.l10n.updating : context.l10n.uninstalling,
+              (actions) async {
+                if (extension.pkgName.isBlank) {
+                  throw context.l10n.errorExtension;
+                }
+                if (hasUpdate) {
+                  await actions.update(extension.pkgName);
+                } else {
+                  await actions.uninstall(extension.pkgName);
+                }
+              },
+            )
+          : null,
+      child: Text(
+        running ?? (hasUpdate ? context.l10n.update : context.l10n.uninstall),
+      ),
+    );
+    if (desktop) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          actionButton,
+          _DesktopMoreButton(extension: extension, ref: ref),
+        ],
+      );
+    }
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        TextButton(
-          onPressed: (hasUpdate || canUninstall) && running == null
-              ? () => _run(
-                  hasUpdate ? context.l10n.updating : context.l10n.uninstalling,
-                  (actions) async {
-                    if (extension.pkgName.isBlank) {
-                      throw context.l10n.errorExtension;
-                    }
-                    if (hasUpdate) {
-                      await actions.update(extension.pkgName);
-                    } else {
-                      await actions.uninstall(extension.pkgName);
-                    }
-                  },
-                )
-              : null,
-          child: Text(
-            running ??
-                (hasUpdate ? context.l10n.update : context.l10n.uninstall),
-          ),
-        ),
+        actionButton,
         // A third control squeezes the extension name off a phone screen.
         if (hasUpdate)
           PopupMenuButton<VoidCallback>(
+            icon: const Icon(
+              FluentIcons.more_vertical_24_regular,
+            ),
             enabled: canUninstall && running == null,
             onSelected: (selected) => selected(),
             itemBuilder: (context) => [
               PopupMenuItem(
                 enabled: canInstall && canUninstall,
                 value: _reinstall(context),
-                child: Text(context.l10n.reinstall),
+                child: ChapterMenuRow(
+                  icon: FluentIcons.arrow_clockwise_24_regular,
+                  label: context.l10n.reinstall,
+                ),
               ),
               PopupMenuItem(
                 value: () => _run(
                   context.l10n.uninstalling,
                   (actions) => actions.uninstall(extension.pkgName),
                 ),
-                child: Text(context.l10n.uninstall),
+                child: ChapterMenuRow(
+                  icon: FluentIcons.delete_24_regular,
+                  label: context.l10n.uninstall,
+                ),
               ),
             ],
             popUpAnimationStyle: context.motionStyle,
@@ -204,7 +252,7 @@ class ExtensionListTileTailing extends StatelessWidget {
             tooltip: canInstall && canUninstall
                 ? context.l10n.reinstall
                 : context.l10n.accountPermissionDenied,
-            icon: const Icon(Icons.restart_alt_rounded),
+            icon: const Icon(FluentIcons.arrow_clockwise_24_regular),
             onPressed: canInstall && canUninstall && running == null
                 ? _reinstall(context)
                 : null,
@@ -213,7 +261,6 @@ class ExtensionListTileTailing extends StatelessWidget {
     );
   }
 
-  /// Repairs an extension with no loaded sources or a phantom update (#428).
   VoidCallback _reinstall(BuildContext context) =>
       () => _run(
         context.l10n.reinstalling,
@@ -222,4 +269,32 @@ class ExtensionListTileTailing extends StatelessWidget {
           languageCode: extension.language?.code,
         ),
       );
+}
+
+class _DesktopMoreButton extends StatelessWidget {
+  const _DesktopMoreButton({required this.extension, required this.ref});
+
+  final Extension extension;
+  final WidgetRef ref;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: context.l10n.more,
+      icon: const Icon(FluentIcons.more_vertical_24_regular),
+      onPressed: () {
+        final box = context.findRenderObject() as RenderBox?;
+        if (box == null) return;
+        showExtensionContextMenu(
+          context: context,
+          ref: ref,
+          position: menuAnchorForRect(
+            context,
+            box.localToGlobal(Offset.zero) & box.size,
+          ),
+          extension: extension,
+        );
+      },
+    );
+  }
 }

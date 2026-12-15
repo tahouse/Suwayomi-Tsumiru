@@ -5,9 +5,30 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:tsumiru/src/features/manga_book/presentation/reader/utils/wheel_scroll.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/reader/widgets/mouse_wheel_speed.dart';
+
+double? _target({
+  double pixels = 500,
+  double rawDelta = 53,
+  bool reverse = false,
+  double speed = 1.7,
+  double minExtent = 0,
+  double maxExtent = 10000,
+  double? pendingTarget,
+}) =>
+    wheelScrollTarget(
+      pixels: pixels,
+      rawDelta: rawDelta,
+      reverse: reverse,
+      speed: speed,
+      minExtent: minExtent,
+      maxExtent: maxExtent,
+      pendingTarget: pendingTarget,
+    );
 
 /// Drives a real Scrollable so the platform's own wheel handling and ours are
 /// both in play — the composition is the thing that can break, not the maths.
@@ -19,6 +40,9 @@ Future<ScrollController> _pump(
 }) async {
   final controller = ScrollController();
   addTearDown(controller.dispose);
+  // Tests pump two trees in a row; without clearing, the second inherits the
+  // first one's scroll offset because the subtree shape is unchanged.
+  await tester.pumpWidget(const SizedBox.shrink());
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
@@ -47,70 +71,106 @@ Future<ScrollController> _pump(
   return controller;
 }
 
-Future<void> _wheel(WidgetTester tester, Offset delta) async {
+Future<void> _wheel(
+  WidgetTester tester,
+  Offset delta, {
+  bool shift = false,
+}) async {
+  if (shift) await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
   final center = tester.getCenter(find.byType(ListView));
   final pointer = TestPointer(1, PointerDeviceKind.mouse);
   pointer.hover(center);
   await tester.sendEventToBinding(pointer.scroll(delta));
   await tester.pumpAndSettle();
+  if (shift) await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
 }
 
 void main() {
-  testWidgets('one notch travels the multiple of the platform distance',
-      (tester) async {
-    final plain = await _pump(tester, speed: 1);
-    await _wheel(tester, const Offset(0, 53));
+  test('notches during a glide stack onto the pending target', () {
+    final first = _target(pixels: 500, speed: 1.7);
+    final second = _target(pixels: 520, pendingTarget: first, speed: 1.7);
+    expect(second, closeTo(500 + 53 * 1.7 * 2, 0.001));
+    expect(
+      _target(pixels: 9000, pendingTarget: 9950, speed: 4, maxExtent: 10000),
+      10000,
+    );
+  });
+
+  testWidgets('a burst of small wheel events moves smoothly, without jumps', (
+    tester,
+  ) async {
+    final controller = await _pump(tester, speed: 1.7);
+    final position = controller.position;
+    final center = tester.getCenter(find.byType(ListView));
+    final pointer = TestPointer(1, PointerDeviceKind.mouse);
+    pointer.hover(center);
+
+    final samples = <double>[position.pixels];
+    for (var i = 0; i < 10; i++) {
+      await tester.sendEventToBinding(pointer.scroll(const Offset(0, 8)));
+      await tester.pump(const Duration(milliseconds: 16));
+      samples.add(position.pixels);
+    }
+    await tester.pumpAndSettle();
+    samples.add(position.pixels);
+
+    for (var i = 1; i < samples.length; i++) {
+      expect(
+        samples[i],
+        greaterThan(samples[i - 1]),
+        reason: 'frame $i stalled or went backwards: $samples',
+      );
+    }
+    final total = samples.last - samples.first;
+    expect(total, closeTo(10 * 8 * 1.7, 0.5));
+    final largestStep = [
+      for (var i = 1; i < samples.length; i++) samples[i] - samples[i - 1],
+    ].reduce((a, b) => a > b ? a : b);
+    expect(
+      largestStep,
+      lessThan(total * 0.4),
+      reason: 'one frame covered too much of the move: $samples',
+    );
+  });
+
+  testWidgets('Shift plus vertical wheel scrolls a horizontal strip', (
+    tester,
+  ) async {
+    final plain = await _pump(tester, speed: 1, axis: Axis.horizontal);
+    await _wheel(tester, const Offset(0, 53), shift: true);
     final base = plain.position.pixels;
     expect(base, greaterThan(0), reason: 'the platform did not scroll at all');
 
-    final scaled = await _pump(tester, speed: 1.7);
-    await _wheel(tester, const Offset(0, 53));
+    final scaled = await _pump(tester, speed: 1.7, axis: Axis.horizontal);
+    await _wheel(tester, const Offset(0, 53), shift: true);
     expect(scaled.position.pixels, closeTo(base * 1.7, 0.5));
   });
 
-  testWidgets('a slower speed travels less than the platform would',
-      (tester) async {
-    final plain = await _pump(tester, speed: 1);
-    await _wheel(tester, const Offset(0, 53));
-    final base = plain.position.pixels;
+  testWidgets('plain vertical wheel scrolls horizontal LTR and RTL strips', (
+    tester,
+  ) async {
+    for (final reverse in [false, true]) {
+      final controller = await _pump(
+        tester,
+        speed: 1.7,
+        axis: Axis.horizontal,
+        reverse: reverse,
+      );
+      await _wheel(tester, const Offset(0, 53));
+      expect(controller.position.pixels, closeTo(53 * 1.7, 0.5));
+      await _wheel(tester, const Offset(0, -53));
+      expect(controller.position.pixels, closeTo(0, 0.5));
+    }
 
-    final slow = await _pump(tester, speed: 0.5);
-    await _wheel(tester, const Offset(0, 53));
-    expect(slow.position.pixels, closeTo(base * 0.5, 0.5));
-  });
-
-  testWidgets('a reversed list travels the same distance, not less',
-      (tester) async {
-    // A reversed list rests at 0, where a downward notch has nowhere to go.
-    // Move into the middle first so there is travel in both directions.
-    final plain = await _pump(tester, speed: 1, reverse: true);
-    plain.jumpTo(1000);
-    await tester.pumpAndSettle();
-    await _wheel(tester, const Offset(0, 53));
-    final base = 1000 - plain.position.pixels;
-    expect(base, isNot(0), reason: 'the platform did not scroll at all');
-
-    final scaled = await _pump(tester, speed: 1.7, reverse: true);
-    scaled.jumpTo(1000);
-    await tester.pumpAndSettle();
-    await _wheel(tester, const Offset(0, 53));
-    expect(1000 - scaled.position.pixels, closeTo(base * 1.7, 0.5));
-  });
-
-  testWidgets('it stops at the top instead of overshooting past it',
-      (tester) async {
-    final controller = await _pump(tester, speed: 4);
-    await _wheel(tester, const Offset(0, -53));
-    expect(controller.position.pixels, 0);
-  });
-
-  testWidgets('a trackpad is left to the platform', (tester) async {
-    final controller = await _pump(tester, speed: 4);
-    final center = tester.getCenter(find.byType(ListView));
-    final pointer = TestPointer(1, PointerDeviceKind.trackpad);
-    pointer.hover(center);
-    await tester.sendEventToBinding(pointer.scroll(const Offset(0, 53)));
-    await tester.pumpAndSettle();
-    expect(controller.position.pixels, closeTo(53, 0.5));
+    final rtl = await _pump(
+      tester,
+      speed: 1.7,
+      axis: Axis.horizontal,
+      reverse: true,
+    );
+    await _wheel(tester, const Offset(-53, 0));
+    expect(rtl.position.pixels, closeTo(53 * 1.7, 0.5));
+    await _wheel(tester, const Offset(2, 53));
+    expect(rtl.position.pixels, closeTo(53 * 1.7 * 2, 0.5));
   });
 }

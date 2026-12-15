@@ -4,19 +4,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
-import 'package:gap/gap.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../graphql/__generated__/schema.graphql.dart';
 import '../../../../routes/router_config.dart';
 import '../../../../utils/extensions/custom_extensions.dart';
+import '../../../../widgets/desktop/desktop_top_bar.dart';
 import '../../../../widgets/input_popup/domain/settings_prop_type.dart';
 import '../../../../widgets/input_popup/settings_prop_tile.dart';
+import '../../../../widgets/shell/detail_navigation_shell_screen.dart';
 import '../../../account/data/account_providers.dart';
 import '../../../browse_center/data/extension_store_repository/extension_store_repository.dart';
 import '../../controller/server_controller.dart';
 import '../../domain/settings/settings.dart';
+import '../../search/settings_search_registry.dart';
+import '../../widgets/settings_group_card/settings_group_card.dart';
+import '../../widgets/webui_switch_tile.dart';
 import 'data/browse_settings_repository.dart';
 import 'widgets/show_nsfw_switch/show_nsfw_switch.dart';
 
@@ -33,8 +37,12 @@ class BrowseSettingsScreen extends ConsumerWidget {
     final BrowserSettingsDto? browseSettings = serverSettings.value;
     onRefresh() => ref.refresh(settingsProvider.future);
     final storeCount = ref.watch(extensionStoreListProvider).value?.totalCount;
-    return Scaffold(
-      appBar: AppBar(title: Text(context.l10n.browse)),
+    final topBar = showsMergedTopBar(context);
+    final title = Text(context.l10n.browse);
+    final scaffold = Scaffold(
+      appBar: topBar
+          ? null
+          : AppBar(leading: detailNavigationBackButton(context), title: title),
       body: RefreshIndicator(
         onRefresh: onRefresh,
         child: ListTileTheme(
@@ -43,80 +51,111 @@ class BrowseSettingsScreen extends ConsumerWidget {
               color: context.theme.colorScheme.onSurfaceVariant,
             ),
           ),
-          child: ListView(
-            children: [
-              const ShowNSFWTile(),
-              Row(
-                children: [
-                  const Gap(16),
-                  Icon(
-                    Icons.info_outline_rounded,
-                    color: context.theme.colorScheme.onSurfaceVariant,
-                    size: 18,
-                  ),
-                  const Gap(10),
-                  Expanded(
-                    child: Text(
-                      context.l10n.nsfwInfo,
-                      style: context.textTheme.bodySmall?.copyWith(
-                        color: context.theme.colorScheme.onSurfaceVariant,
+          child: SettingsHighlightScope(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: settingsPageConstraints(context),
+                child: ListView(
+                  padding: settingsPagePadding(context),
+                  children: [
+                    if (!canManage)
+                      ListTile(
+                        subtitle: Text(
+                          context.l10n.manageSettingsPermissionRequired,
+                        ),
                       ),
+                    // Disabled permission-gated rows remain mounted and searchable.
+                    if (serverSettings.value != null) ...[
+                      SettingsGroupHeading(
+                        label: context.l10n.sources,
+                        first: true,
+                      ),
+                      SettingsGroupCard(
+                        children: [
+                          WebUiSwitchTile(
+                            setting: 'hideLibraryEntries',
+                            title: context.l10n.hideLibraryEntries,
+                          ),
+                          SettingsHighlightTarget(
+                            id: 'parallelSourceRequests',
+                            child: SettingsPropTile(
+                              title: context.l10n.parallelSourceRequest,
+                              subtitle: context.l10n.nSources(
+                                (browseSettings?.maxSourcesInParallel).ifNull(),
+                              ),
+                              type: SettingsPropType.numberSlider(
+                                min: 1,
+                                max: 20,
+                                value: browseSettings?.maxSourcesInParallel,
+                                onChanged: canManage
+                                    ? repository.updateSourceInParallel
+                                    : null,
+                              ),
+                            ),
+                          ),
+                          SettingsHighlightTarget(
+                            id: 'localSourceLocation',
+                            child: SettingsPropTile(
+                              title: context.l10n.localSourceLocation,
+                              type: SettingsPropType.textField(
+                                hintText: context.l10n.enterProp(
+                                  context.l10n.localSourceLocation,
+                                ),
+                                value: browseSettings?.localSourcePath,
+                                onChanged: canManage
+                                    ? repository.updateLocalSourcePath
+                                    : null,
+                              ),
+                              description:
+                                  context.l10n.localSourceLocationDescription,
+                              subtitle:
+                                  (browseSettings?.localSourcePath).isNotBlank
+                                  ? browseSettings?.localSourcePath
+                                  : context.l10n.defaultFolderPath,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    SettingsGroupHeading(
+                      label: context.l10n.extensions,
+                      first: serverSettings.value == null,
                     ),
-                  ),
-                  const Gap(10),
-                ],
+                    SettingsGroupCard(
+                      children: [
+                        if (serverSettings.value != null)
+                          SettingsHighlightTarget(
+                            id: 'extensionStores',
+                            child: ListTile(
+                              title: Text(context.l10n.extensionStores),
+                              subtitle: Text(
+                                storeCount == null
+                                    ? context.l10n.extensionStoresDescription
+                                    : context.l10n.nStores(storeCount),
+                              ),
+                              onTap: () =>
+                                  const ExtensionStoreRoute().push(context),
+                            ),
+                          ),
+                        const SettingsHighlightTarget(
+                          id: 'showNsfw',
+                          child: ShowNSFWTile(),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-              const Divider(),
-              if (!canManage)
-                ListTile(
-                  subtitle: Text(context.l10n.manageSettingsPermissionRequired),
-                ),
-              if (serverSettings.value != null) ...[
-                SettingsPropTile(
-                  leading: const Icon(Icons.swap_vert_rounded),
-                  title: context.l10n.parallelSourceRequest,
-                  subtitle: context.l10n.nSources(
-                    (browseSettings?.maxSourcesInParallel).ifNull(),
-                  ),
-                  type: SettingsPropType.numberSlider(
-                    min: 1,
-                    max: 20,
-                    value: browseSettings?.maxSourcesInParallel,
-                    onChanged: canManage
-                        ? repository.updateSourceInParallel
-                        : null,
-                  ),
-                ),
-                SettingsPropTile(
-                  leading: const Icon(Icons.folder_rounded),
-                  title: context.l10n.localSourceLocation,
-                  type: SettingsPropType.textField(
-                    hintText: context.l10n.enterProp(
-                      context.l10n.localSourceLocation,
-                    ),
-                    value: browseSettings?.localSourcePath,
-                    onChanged: canManage
-                        ? repository.updateLocalSourcePath
-                        : null,
-                  ),
-                  description: context.l10n.localSourceLocationDescription,
-                  subtitle: browseSettings?.localSourcePath,
-                ),
-                ListTile(
-                  leading: const Icon(Icons.extension_rounded),
-                  title: Text(context.l10n.extensionStores),
-                  subtitle: Text(
-                    storeCount == null
-                        ? context.l10n.extensionStoresDescription
-                        : context.l10n.nStores(storeCount),
-                  ),
-                  onTap: () => const ExtensionStoreRoute().push(context),
-                ),
-              ],
-            ],
+            ),
           ),
         ),
       ),
+    );
+    return titleTopBarSlot(
+      topBar: topBar,
+      leading: detailNavigationBackButton(context),
+      title: title,
+      child: scaffold,
     );
   }
 }

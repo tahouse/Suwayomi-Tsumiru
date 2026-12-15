@@ -4,11 +4,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
+import 'package:graphql/client.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
+import 'package:material_ui/material_ui.dart';
 
 import '../../../constants/db_keys.dart';
 import '../../../constants/enum.dart';
@@ -20,16 +22,24 @@ import '../../../utils/extensions/custom_extensions.dart';
 import '../../../utils/launch_url_in_web.dart';
 import '../../../utils/misc/toast/toast.dart';
 import '../../../utils/motion/reduce_motion.dart';
+import '../../../utils/network/graphql_errors.dart';
+import '../../../utils/platform/web_auth_mode.dart';
 import '../../../utils/theme/brand.dart';
-import '../../about/data/about_repository.dart';
+import '../../../widgets/custom_circular_progress_indicator.dart';
+import '../../../widgets/tsumiru_logo.dart';
 import '../../account/data/account_actions.dart';
 import '../../account/data/account_providers.dart';
+import '../../account/data/server_account_capability.dart';
 import '../../account/domain/account_access.dart';
 import '../../account/presentation/account_code_dialog.dart';
+import '../../auth/data/auth_coordinator.dart';
 import '../../auth/data/auth_credentials_store.dart';
 import '../../auth/data/custom_headers_store.dart';
+import '../../auth/data/ui_login_token_rejected.dart';
+import '../../auth/presentation/auth_failure_text.dart';
 import '../../auth/presentation/sign_in_action.dart';
 import '../../settings/presentation/appearance/widgets/app_theme_selector/app_theme_selector.dart';
+import '../../settings/presentation/appearance/widgets/eink_mode/eink_mode_settings.dart';
 import '../../settings/presentation/connection/custom_headers_section.dart';
 import '../../settings/presentation/server/widget/client/server_port_tile/server_port_tile.dart';
 import '../../settings/presentation/server/widget/client/server_url_tile/server_url_tile.dart';
@@ -39,9 +49,6 @@ import '../data/server_discovery.dart';
 import '../data/server_resolver.dart';
 import 'onboarding_sign_in.dart';
 
-/// First-time onboarding wizard: pick a theme, connect a Suwayomi server, done.
-/// Shown by the router until [OnboardingComplete] is set true. Matches the
-/// approved Indigo Night mockups.
 class OnboardingScreen extends HookConsumerWidget {
   const OnboardingScreen({super.key});
 
@@ -76,8 +83,6 @@ class OnboardingScreen extends HookConsumerWidget {
       if (context.mounted) step.value = next;
     }
 
-    final isLast = step.value == _stepCount - 1;
-
     void finish() {
       preferences.setInt('onboarding.step', 0);
       ref.read(onboardingCompleteProvider.notifier).update(true);
@@ -89,91 +94,32 @@ class OnboardingScreen extends HookConsumerWidget {
     return Scaffold(
       body: Stack(
         children: [
-          // Brand backdrop: indigo glow at the top fading into the scaffold.
-          Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.center,
-                  colors: [
-                    cs.primary.withValues(alpha: 0.20),
-                    context.theme.scaffoldBackgroundColor.withValues(alpha: 0),
-                  ],
+          if (!BrandColors.of(context).flat)
+            Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.center,
+                    colors: [
+                      cs.primary.withValues(alpha: 0.20),
+                      context.theme.scaffoldBackgroundColor.withValues(alpha: 0),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
           SafeArea(
-            // Wide desktop windows keep onboarding a readable column.
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 620),
-                child: Column(
-                  children: [
-                    const SizedBox(height: 12),
-                    // Brand wordmark, centered, with a top-right "Skip" escape on
-                    // every step except the final one (nothing left to skip there).
-                    Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        const _BrandHeader(),
-                        if (step.value < _stepCount - 1)
-                          Positioned(
-                            right: 4,
-                            child: TextButton(
-                              onPressed: activity.value == null ? finish : null,
-                              child: Text(context.l10n.onboardingSkip),
-                            ),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    _StepDots(count: _stepCount, active: step.value),
-                    Expanded(
-                      child: _StepSwitcher(
-                        child: SingleChildScrollView(
-                          key: ValueKey(step.value),
-                          padding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
-                          child: switch (step.value) {
-                            0 => const _ThemeStep(),
-                            1 => _ServerStep(
-                              nextRequest: nextRequest.value,
-                              onActivityChanged: (value) {
-                                if (context.mounted && step.value == 1) {
-                                  activity.value = value;
-                                }
-                              },
-                              onVerifiedChanged: (v) =>
-                                  serverVerified.value = v,
-                              onSignedIn: () {
-                                activity.value = null;
-                                serverVerified.value = true;
-                                step.value = 2;
-                              },
-                            ),
-                            _ => const _FinishStep(),
-                          },
-                        ),
-                      ),
-                    ),
-                    _NavBar(
-                      activity: step.value == 1 ? activity.value : null,
-                      showBack: step.value > 0,
-                      isLast: isLast,
-                      onBack: () => moveTo(step.value - 1),
-                      onNext: () {
-                        if (step.value == 1 && !serverVerified.value) {
-                          nextRequest.value++;
-                        } else if (isLast) {
-                          finish();
-                        } else {
-                          moveTo(step.value + 1);
-                        }
-                      },
-                    ),
-                  ],
-                ),
+                child: _OnboardingBody(
+                  stepState: step,
+                  activityState: activity,
+                  verifiedState: serverVerified,
+                  requestState: nextRequest,
+                  move: moveTo,
+                  skip: finish),
               ),
             ),
           ),
@@ -183,35 +129,10 @@ class OnboardingScreen extends HookConsumerWidget {
   }
 }
 
-/// The swirl mark for the brightness in use: the light artwork is a darker
-/// logo drawn for pale surfaces, the default one reads on dark ones.
 AssetGenImage _brandLogo(BuildContext context) =>
     Theme.of(context).brightness == Brightness.light
     ? Assets.icons.logoOnLight
     : Assets.icons.darkIcon;
-
-/// The swirl logo + "Tsumiru" wordmark shown at the top of every step.
-class _BrandHeader extends StatelessWidget {
-  const _BrandHeader();
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Image.asset(_brandLogo(context).path, height: 26),
-        const SizedBox(width: 8),
-        Text(
-          'Tsumiru',
-          style: context.textTheme.titleMedium?.copyWith(
-            fontWeight: FontWeight.w600,
-            letterSpacing: 0.2,
-          ),
-        ),
-      ],
-    );
-  }
-}
 
 class _StepSwitcher extends StatelessWidget {
   const _StepSwitcher({required this.child});
@@ -300,8 +221,6 @@ class _NavBar extends StatelessWidget {
     );
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 4, 24, 20),
-      // Back + Next share one row (Next wider) so the nav takes less vertical
-      // space; on the first step there's no Back, so Next fills the row.
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -314,7 +233,7 @@ class _NavBar extends StatelessWidget {
                   const SizedBox(
                     width: 20,
                     height: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
+                    child: BusyCircularProgressIndicator(strokeWidth: 2),
                   ),
                   const SizedBox(width: 12),
                   Flexible(
@@ -343,7 +262,176 @@ class _NavBar extends StatelessWidget {
   }
 }
 
-// --- Step 1: theme ----------------------------------------------------------
+class _OnboardingBody extends StatelessWidget {
+  const _OnboardingBody({
+    required this.stepState,
+    required this.activityState,
+    required this.verifiedState,
+    required this.requestState,
+    required this.move,
+    required this.skip,
+  });
+
+  final ValueNotifier<int> stepState;
+  final ValueNotifier<String?> activityState;
+  final ValueNotifier<bool> verifiedState;
+  final ValueNotifier<int> requestState;
+  final Future<void> Function(int next) move;
+  final VoidCallback skip;
+
+  Widget _dotsRow(BuildContext context, int step, bool desktop) {
+    return Stack(
+      alignment: Alignment.center,
+      children: [
+        _StepDots(count: OnboardingScreen._stepCount, active: step),
+        if (step < OnboardingScreen._stepCount - 1)
+          Positioned(
+            right: 4,
+            child: TextButton(
+              onPressed: activityState.value == null ? skip : null,
+              style: desktop
+                  ? TextButton.styleFrom(
+                      textStyle: const TextStyle(fontSize: 16),
+                    )
+                  : null,
+              child: Text(context.l10n.onboardingSkip),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _stepBody(BuildContext context, int step) {
+    return switch (step) {
+      0 => const _ThemeStep(),
+      1 => _ServerStep(
+        nextRequest: requestState.value,
+        onActivityChanged: (value) {
+          if (context.mounted && stepState.value == 1) {
+            activityState.value = value;
+          }
+        },
+        onVerifiedChanged: (v) => verifiedState.value = v,
+        onSignedIn: () {
+          activityState.value = null;
+          verifiedState.value = true;
+          stepState.value = 2;
+        },
+      ),
+      _ => const _FinishStep(),
+    };
+  }
+
+  Widget _navBar(int step, String? activity, bool isLast) {
+    return _NavBar(
+      activity: step == 1 ? activity : null,
+      showBack: step > 0,
+      isLast: isLast,
+      onBack: () => move(stepState.value - 1),
+      onNext: () {
+        if (step == 1) {
+          requestState.value++;
+        } else if (isLast) {
+          skip();
+        } else {
+          move(step + 1);
+        }
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final step = stepState.value;
+    final activity = activityState.value;
+    final isLast = step == OnboardingScreen._stepCount - 1;
+    if (!context.usesDesktopShell) {
+      return Column(
+        children: [
+          const SizedBox(height: 12),
+          _dotsRow(context, step, false),
+          Expanded(
+            child: _StepSwitcher(
+              child: SingleChildScrollView(
+                key: ValueKey(step),
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
+                child: _stepBody(context, step),
+              ),
+            ),
+          ),
+          _navBar(step, activity, isLast),
+        ],
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: constraints.maxHeight),
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _dotsRow(context, step, true),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  child: _StepSwitcher(
+                    child: KeyedSubtree(
+                      key: ValueKey(step),
+                      child: _stepBody(context, step),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 28),
+                _navBar(step, activity, isLast),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+
+class _EinkOnNotice extends ConsumerWidget {
+  const _EinkOnNotice();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final cs = context.theme.colorScheme;
+    final brand =
+        (ref.watch(eInkDeviceProvider) ?? '').split('/').first.trim().toLowerCase();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          context.l10n.einkModeOnTitle,
+          style: context.textTheme.titleMedium,
+        ),
+        const SizedBox(height: 8),
+        Text(
+          context.l10n.einkModeOnMessage,
+          style: TextStyle(color: cs.onSurfaceVariant),
+        ),
+        if (brand == 'onyx') ...[
+          const SizedBox(height: 8),
+          Text(
+            context.l10n.einkModeOnBooxNote,
+            style: TextStyle(color: cs.onSurfaceVariant),
+          ),
+        ],
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: () => ref.read(eInkModeProvider.notifier).turnOff(),
+            child: Text(context.l10n.einkModeTurnOff),
+          ),
+        ),
+      ],
+    );
+  }
+}
 
 class _ThemeStep extends ConsumerWidget {
   const _ThemeStep();
@@ -352,24 +440,26 @@ class _ThemeStep extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final cs = context.theme.colorScheme;
     final mode = ref.watch(appThemeModeProvider) ?? ThemeMode.system;
+    final einkOn = ref.watch(eInkModeProvider) == true;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const SizedBox(height: 12),
-        // The big brand mark — the swirl logo above the welcome heading.
         Center(
-          child: Image.asset(
-            _brandLogo(context).path,
-            // Short, wide windows (desktop, landscape) shrink the mark so the
-            // theme row still fits; portrait phones keep it full size.
-            height: _compactLogo(MediaQuery.sizeOf(context)) ? 96 : 160,
-          ),
+          child: einkOn
+              ? TsumiruLogo(
+                  size: _compactLogo(MediaQuery.sizeOf(context)) ? 96 : 160,
+                )
+              : Image.asset(
+                  _brandLogo(context).path,
+                  height: _compactLogo(MediaQuery.sizeOf(context)) ? 96 : 160,
+                ),
         ),
         const SizedBox(height: 24),
         Text(
           context.l10n.onboardingWelcomeTitle,
           style: context.textTheme.headlineMedium?.copyWith(
-            fontWeight: FontWeight.bold,
+            fontWeight: FontWeight.w600,
           ),
         ),
         const SizedBox(height: 8),
@@ -378,60 +468,62 @@ class _ThemeStep extends ConsumerWidget {
           style: TextStyle(color: cs.onSurfaceVariant),
         ),
         const SizedBox(height: 28),
-        Text(context.l10n.appearance, style: context.textTheme.titleMedium),
-        const SizedBox(height: 8),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: SegmentedButton<ThemeMode>(
-            segments: [
-              ButtonSegment(
-                value: ThemeMode.system,
-                icon: const Icon(Icons.brightness_auto_rounded),
-                label: Text(context.l10n.themeModeSystem),
-              ),
-              ButtonSegment(
-                value: ThemeMode.light,
-                icon: const Icon(Icons.light_mode_rounded),
-                label: Text(context.l10n.themeModeLight),
-              ),
-              ButtonSegment(
-                value: ThemeMode.dark,
-                icon: const Icon(Icons.dark_mode_rounded),
-                label: Text(context.l10n.themeModeDark),
-              ),
-            ],
-            selected: {mode},
-            showSelectedIcon: false,
-            onSelectionChanged: (selection) =>
-                ref.read(appThemeModeProvider.notifier).update(selection.first),
-            style: ButtonStyle(
-              backgroundColor: WidgetStateProperty.resolveWith(
-                (states) => states.contains(WidgetState.selected)
-                    ? cs.secondaryContainer
-                    : null,
-              ),
-              foregroundColor: WidgetStatePropertyAll(cs.onSurface),
-              side: WidgetStatePropertyAll(
-                BorderSide(color: cs.outlineVariant),
+        if (einkOn)
+          const _EinkOnNotice()
+        else ...[
+          Text(context.l10n.appearance, style: context.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SegmentedButton<ThemeMode>(
+              segments: [
+                ButtonSegment(
+                  value: ThemeMode.system,
+                  icon: const Icon(FluentIcons.dark_theme_24_regular),
+                  label: Text(context.l10n.themeModeSystem),
+                ),
+                ButtonSegment(
+                  value: ThemeMode.light,
+                  icon: const Icon(FluentIcons.weather_sunny_24_regular),
+                  label: Text(context.l10n.themeModeLight),
+                ),
+                ButtonSegment(
+                  value: ThemeMode.dark,
+                  icon: const Icon(FluentIcons.weather_moon_24_regular),
+                  label: Text(context.l10n.themeModeDark),
+                ),
+              ],
+              selected: {mode},
+              showSelectedIcon: false,
+              onSelectionChanged: (selection) =>
+                  ref.read(appThemeModeProvider.notifier).update(selection.first),
+              style: ButtonStyle(
+                backgroundColor: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.selected)
+                      ? cs.secondaryContainer
+                      : null,
+                ),
+                foregroundColor: WidgetStatePropertyAll(cs.onSurface),
+                side: WidgetStatePropertyAll(
+                  BorderSide(color: cs.outlineVariant),
+                ),
               ),
             ),
           ),
-        ),
-        const SizedBox(height: 20),
-        ThemeSelector(
-          title: Text(
-            context.l10n.onboardingChooseTheme,
-            style: context.textTheme.titleMedium,
+          const SizedBox(height: 20),
+          ThemeSelector(
+            title: Text(
+              context.l10n.onboardingChooseTheme,
+              style: context.textTheme.titleMedium,
+            ),
           ),
-        ),
+        ],
       ],
     );
   }
 }
 
-// --- Step 2: server ---------------------------------------------------------
 
-/// Outcome of "Test connection" (and the in-flight states for both actions).
 enum _TestState {
   idle,
   searching,
@@ -439,25 +531,21 @@ enum _TestState {
   signingIn,
   connected,
 
-  /// Reachable Suwayomi whose API is gated — reveal the auth sub-form.
   needsLogin,
 
-  /// Couldn't reach the address at all.
   failed,
 
-  /// Reached something, but it isn't a Suwayomi server.
+  /// Web cannot use this server mode across origins.
+  unsupportedAuth,
+
   notSuwayomi,
 }
 
-/// Factory for the throwaway HTTP client the resolver probes use. Overridable
-/// in widget tests so the connection flow can be driven against a MockClient.
 final onboardingHttpClientProvider = Provider<http.Client Function()>(
   (Ref ref) => http.Client.new,
 );
 
-/// Keeps a found host:port only if it answers as Suwayomi, or challenges for
-/// Basic auth (such a server can't prove what it is before sign-in, and Test
-/// connection handles its login). Closes [client].
+/// Accepts confirmed Suwayomi or Basic-gated hosts; closes [client].
 @visibleForTesting
 Future<DiscoveredServer?> confirmLanServer(
   String url, {
@@ -483,8 +571,6 @@ Future<DiscoveredServer?> confirmLanServer(
   }
 }
 
-/// The LAN sweep behind "Search my network". Overridable in widget tests so the
-/// step can be driven without touching the network.
 final lanServerScanProvider =
     Provider<Future<List<DiscoveredServer>> Function()>(
       (ref) =>
@@ -497,11 +583,9 @@ final lanServerScanProvider =
           ),
     );
 
-/// The picker row label: name and version when the server reported them, then
-/// the address, e.g. `Suwayomi-Server v2.3.2162 · 192.168.2.4:4568`.
 String _serverLabel(DiscoveredServer server) {
   final name = server.name?.trim();
-  final version = server.version?.trim();
+  final version = server.version?.trim().replaceFirst(RegExp(r'^[vV]'), '');
   if (name == null || name.isEmpty) return server.address;
   final titled = (version == null || version.isEmpty)
       ? name
@@ -509,8 +593,6 @@ String _serverLabel(DiscoveredServer server) {
   return '$titled · ${server.address}';
 }
 
-/// Picker shown when "Search my network" finds more than one Suwayomi server.
-/// Popping with a server is the only action; dismissing picks nothing.
 class _ServerPickerSheet extends StatelessWidget {
   const _ServerPickerSheet({required this.servers});
 
@@ -536,7 +618,7 @@ class _ServerPickerSheet extends StatelessWidget {
             const Divider(height: 1),
             for (final server in servers)
               ListTile(
-                leading: const Icon(Icons.dns_outlined),
+                leading: const Icon(FluentIcons.server_24_regular),
                 title: Text(_serverLabel(server)),
                 onTap: () => Navigator.pop(context, server),
               ),
@@ -562,6 +644,7 @@ class _ServerStep extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final cs = context.theme.colorScheme;
+    final isWeb = ref.watch(isWebProvider);
     final urlController = useTextEditingController(
       text: () {
         final stored = ref.read(serverExternalUrlProvider);
@@ -577,25 +660,29 @@ class _ServerStep extends HookConsumerWidget {
     final state = useState(_TestState.idle);
     final version = useState<String?>(null);
     final errorDetail = useState<String?>(null);
-    // The base URL we resolved to (after auto-fallback) — shown + persisted.
     final resolvedUrl = useState<String?>(null);
-    // Credentials + chosen auth type, revealed when the server needs a login.
     final userController = useTextEditingController();
     final passController = useTextEditingController();
-    final authChoice = useState(AuthType.basic);
-    // Once the user picks a method themselves, detection stops overriding it.
+    final authChoice = useState(onboardingAuthChoices(isWeb: isWeb).first);
+    // A manual auth choice must take precedence over detection.
     final userChangedAuth = useState(false);
     final credsRejected = useState(false);
+    final unsupportedAfterLogin = useState(false);
+    final unsupportedFromNotFound = useState(false);
+    final serverAccountCapability = useState(AccountCapability.unknown);
+    final capabilityGeneration = useRef(0);
     final showAccountCodes =
         authChoice.value == AuthType.uiLogin &&
         (ref.watch(authTypeKeyProvider) != AuthType.uiLogin ||
             ref.watch(settledAccountAccessProvider).capability !=
-                AccountCapability.unsupported);
+                AccountCapability.unsupported) &&
+        serverAccountCapability.value != AccountCapability.unsupported;
 
-    // Pre-select the sign-in method the server's responses point at; an
-    // undetectable server falls back to Basic. A manual pick always wins.
     void applyDetectedAuth(AuthType? detected) {
-      if (!userChangedAuth.value) authChoice.value = detected ?? AuthType.basic;
+      if (!userChangedAuth.value) {
+        authChoice.value =
+            detected ?? (isWeb ? AuthType.uiLogin : AuthType.basic);
+      }
     }
 
     void resetToIdle() {
@@ -605,7 +692,23 @@ class _ServerStep extends HookConsumerWidget {
       }
     }
 
-    // Persist a resolved/typed base URL as the active server URL.
+    Future<void> refreshServerAccountCapability(
+      String base,
+      http.Client client,
+    ) async {
+      if (authChoice.value != AuthType.uiLogin) return;
+      final generation = ++capabilityGeneration.value;
+      final capability = await probeServerAccountCapability(
+        base,
+        client: client,
+        headers: ref.read(customHttpHeadersProvider).value,
+      );
+      if (!context.mounted) return;
+      if (generation != capabilityGeneration.value) return;
+      if (base != resolvedUrl.value) return;
+      serverAccountCapability.value = capability;
+    }
+
     Future<void> adopt(String url) async {
       resolvedUrl.value = url;
       final ports = ref.read(serverPortToggleProvider.notifier);
@@ -619,18 +722,21 @@ class _ServerStep extends HookConsumerWidget {
     Future<void> openCodeDialog(AccountCodeMode mode) async {
       final base = resolvedUrl.value;
       if (base == null || base.isEmpty) return;
-      await adopt(base);
-      if (!context.mounted) return;
-      final redeem = ref.read(accountActionsProvider).redeemCode;
       await showDialog<void>(
         context: context,
         builder: (_) => AccountCodeDialog(
           mode: mode,
           onSubmit: ({required code, username, required password}) async {
-            await finishOnboardingSignIn(
-              ref,
-              () => redeem(code: code, username: username, password: password),
-            );
+            await finishOnboardingSignIn(ref, () async {
+              await adopt(base);
+              await ref
+                  .read(accountActionsProvider)
+                  .redeemCode(
+                    code: code,
+                    username: username,
+                    password: password,
+                  );
+            });
           },
         ),
         animationStyle: context.motionStyle,
@@ -640,22 +746,12 @@ class _ServerStep extends HookConsumerWidget {
       }
     }
 
-    // Validate + commit the entered credentials against [base] using
-    // [authChoice], via the SAME performSignIn the Connection settings screen
-    // uses — the wizard must not run its own login path. Returns true
-    // on success; a thrown rejection (bad creds / wrong auth mode) reads as
-    // false. [client] is retained for the connection-probe callers above.
     Future<bool> validateCredentials(String base, http.Client client) async {
       final user = userController.text.trim();
       final pass = passController.text;
       if (user.isEmpty || pass.isEmpty) return false;
       if (authChoice.value == AuthType.none) return false;
-      // Basic auth has no login round-trip that can fail, so the wizard
-      // pre-flights it before committing: confirm it's really Suwayomi over
-      // Basic AND that these creds actually authorise the @RequireAuth API —
-      // otherwise picking the wrong auth type would "succeed" against a server
-      // whose public aboutServer answers regardless of credentials. ui/simple
-      // need no pre-flight: performSignIn's login round-trip throws on rejection.
+      // Basic auth must confirm Suwayomi and authorize a protected query; public aboutServer is insufficient.
       if (authChoice.value == AuthType.basic) {
         final extra = ref.read(customHttpHeadersProvider).value;
         if (!await basicAuthConfirms(
@@ -677,67 +773,123 @@ class _ServerStep extends HookConsumerWidget {
         }
       }
       try {
-        await finishOnboardingSignIn(
-          ref,
-          () => performSignIn(
+        final coordinator = ref.read(authCoordinatorProvider.notifier);
+        if (authChoice.value == AuthType.uiLogin) {
+          await coordinator.verifyUiCredentials(
+            gqlClient: GraphQLClient(
+              link: HttpLink(
+                graphqlUriFor(base).toString(),
+                httpClient: client,
+                httpResponseDecoder: tsumiruHttpResponseDecoder,
+                defaultHeaders:
+                    ref.read(customHttpHeadersProvider).value ?? const {},
+              ),
+              cache: GraphQLCache(store: InMemoryStore()),
+            ),
+            username: user,
+            password: pass,
+          );
+        } else if (authChoice.value == AuthType.simpleLogin) {
+          await coordinator.verifySimpleCredentials(
+            serverBaseUrl: base,
+            username: user,
+            password: pass,
+          );
+        }
+        await finishOnboardingSignIn(ref, () async {
+          await adopt(base);
+          await performSignIn(
             ref,
             authType: authChoice.value,
             serverBaseUrl: base,
             username: user,
             password: pass,
-          ),
-        );
-      } catch (_) {
+          );
+        });
+      } catch (e) {
+        if (e is UiLoginTokenRejected) unsupportedAfterLogin.value = true;
         return false;
       }
-      if (context.mounted) onSignedIn();
+      if (context.mounted) {
+        TextInput.finishAutofillContext();
+        onSignedIn();
+      }
       return true;
+    }
+
+    Future<void> completeConnection() async {
+      final base = resolvedUrl.value;
+      if (base == null) return;
+      await finishOnboardingSignIn(ref, () => adopt(base));
+      if (context.mounted) onSignedIn();
     }
 
     Future<void> markConnected() async {
       state.value = _TestState.connected;
       onVerifiedChanged(true);
       if (preferences.getBool('onboarding.advanceAfterProbe') == true) {
-        await preferences.setString('onboarding.pendingProbe', '');
-        await preferences.setBool('onboarding.advanceAfterProbe', false);
-        await preferences.setInt('onboarding.step', 2);
-        if (context.mounted) onSignedIn();
+        await completeConnection();
       }
     }
 
-    // Web can't run the redirect-OFF candidate ladder, so test the typed
-    // address (scheme filled in — a scheme-less URL would resolve relative to
-    // the page origin) via the about query, then detect auth with the same
-    // @RequireAuth probe the native resolver uses.
     Future<void> testWeb() async {
       final typed = urlController.text.trim();
       if (typed.isBlank) return;
-      final url = normalisedFallbackUrl(typed);
-      state.value = _TestState.testing;
-      version.value = null;
-      errorDetail.value = null;
-      credsRejected.value = false;
-      onVerifiedChanged(false);
-      await ref.read(serverPortToggleProvider.notifier).update(false);
-      if (!context.mounted) return;
-      await ref.read(serverExternalUrlProvider.notifier).update(url);
-      if (!context.mounted) return;
-      await Future<void>.delayed(const Duration(milliseconds: 150));
-      if (!context.mounted) return;
-      final result = await AsyncValue.guard(
-        () => ref.read(aboutRepositoryProvider).getAbout(),
-      );
-      if (!context.mounted) return;
-      if (result.hasError || result.value == null) {
-        errorDetail.value = result.error?.toString();
+      final url = validServerBaseUrl(typed);
+      if (url == null) {
+        errorDetail.value = context.l10n.invalidProp(context.l10n.serverUrl);
         state.value = _TestState.failed;
         onVerifiedChanged(false);
         return;
       }
-      version.value = result.value?.version;
-      resolvedUrl.value = url;
+      state.value = _TestState.testing;
+      version.value = null;
+      errorDetail.value = null;
+      credsRejected.value = false;
+      unsupportedAfterLogin.value = false;
+      unsupportedFromNotFound.value = false;
+      capabilityGeneration.value++;
+      serverAccountCapability.value = AccountCapability.unknown;
+      onVerifiedChanged(false);
       final client = ref.read(onboardingHttpClientProvider)();
       try {
+        final graphQl = GraphQLClient(
+          link: HttpLink(
+            graphqlUriFor(url).toString(),
+            httpClient: client,
+            httpResponseDecoder: tsumiruHttpResponseDecoder,
+            defaultHeaders:
+                ref.read(customHttpHeadersProvider).value ?? const {},
+          ),
+          cache: GraphQLCache(store: InMemoryStore()),
+        );
+        final result = await graphQl.query(
+          QueryOptions(
+            document: gql(kAboutProbeQuery),
+            fetchPolicy: FetchPolicy.noCache,
+          ),
+        );
+        if (!context.mounted) return;
+        final about = result.data?['aboutServer'];
+        if (result.hasException || about == null) {
+          final failure = result.exception;
+          if (webServerAuthUnsupported(
+            aboutError: failure,
+            detectedAuthType: null,
+          )) {
+            unsupportedFromNotFound.value =
+                failure != null && isBasicGatedNotFound(failure);
+            state.value = _TestState.unsupportedAuth;
+            onVerifiedChanged(false);
+            return;
+          }
+          errorDetail.value = _friendlyOnboardingFailure(context, failure);
+          state.value = _TestState.failed;
+          onVerifiedChanged(false);
+          return;
+        }
+        version.value = about['version'] as String?;
+        resolvedUrl.value = url;
         final probe = await webAuthProbe(
           url,
           client: client,
@@ -747,23 +899,39 @@ class _ServerStep extends HookConsumerWidget {
           await markConnected();
           return;
         }
+        if (webServerAuthUnsupported(
+          aboutError: null,
+          detectedAuthType: probe.detected,
+        )) {
+          state.value = _TestState.unsupportedAuth;
+          onVerifiedChanged(false);
+          return;
+        }
         applyDetectedAuth(probe.detected);
         final hasCreds =
             userController.text.trim().isNotEmpty &&
             passController.text.isNotEmpty;
         if (hasCreds && await validateCredentials(url, client)) return;
         if (!context.mounted) return;
+        if (unsupportedAfterLogin.value) {
+          state.value = _TestState.unsupportedAuth;
+          onVerifiedChanged(false);
+          return;
+        }
         if (hasCreds) credsRejected.value = true;
         state.value = _TestState.needsLogin;
+        onVerifiedChanged(false);
+        await refreshServerAccountCapability(url, client);
+      } catch (e) {
+        if (!context.mounted) return;
+        errorDetail.value = _friendlyOnboardingFailure(context, e);
+        state.value = _TestState.failed;
         onVerifiedChanged(false);
       } finally {
         client.close();
       }
     }
 
-    // "Test connection": validate the address. Auto-fallback (scheme/port) runs
-    // under the hood. The first press detects whether a login is needed; once
-    // credentials are entered, pressing again validates them.
     Future<void> testConnection() async {
       final input = urlController.text.trim();
       if (input.isBlank) {
@@ -772,17 +940,31 @@ class _ServerStep extends HookConsumerWidget {
         onVerifiedChanged(false);
         return;
       }
+      if (validServerBaseUrl(input) == null) {
+        errorDetail.value = context.l10n.invalidProp(context.l10n.serverUrl);
+        state.value = _TestState.failed;
+        onVerifiedChanged(false);
+        if (context.mounted) {
+          await preferences.setString('onboarding.pendingProbe', '');
+          await preferences.setBool('onboarding.advanceAfterProbe', false);
+        }
+        return;
+      }
       state.value = _TestState.testing;
       version.value = null;
       errorDetail.value = null;
       credsRejected.value = false;
+      unsupportedAfterLogin.value = false;
+      unsupportedFromNotFound.value = false;
+      capabilityGeneration.value++;
+      serverAccountCapability.value = AccountCapability.unknown;
       onVerifiedChanged(false);
       final sessionIsCurrent = ref
           .read(authCredentialsStoreProvider.notifier)
           .captureSession();
       await preferences.setString('onboarding.pendingProbe', input);
       if (!context.mounted) return;
-      if (kIsWeb) {
+      if (isWeb) {
         try {
           await testWeb();
         } finally {
@@ -811,8 +993,10 @@ class _ServerStep extends HookConsumerWidget {
             onVerifiedChanged(false);
           case ResolveOutcome.found:
           case ResolveOutcome.basicGated:
-            await adopt(result.baseUrl);
-            if (!context.mounted) return;
+            resolvedUrl.value = result.baseUrl;
+            if (urlController.text != result.baseUrl) {
+              urlController.text = result.baseUrl;
+            }
             version.value = result.serverVersion;
             final needsLogin =
                 result.outcome == ResolveOutcome.basicGated ||
@@ -832,11 +1016,12 @@ class _ServerStep extends HookConsumerWidget {
               if (hasCreds) credsRejected.value = true;
               state.value = _TestState.needsLogin;
               onVerifiedChanged(false);
+              await refreshServerAccountCapability(result.baseUrl, client);
             }
         }
       } catch (e) {
         if (!context.mounted) return;
-        errorDetail.value = e.toString();
+        errorDetail.value = _friendlyOnboardingFailure(context, e);
         state.value = _TestState.failed;
         onVerifiedChanged(false);
       } finally {
@@ -859,11 +1044,8 @@ class _ServerStep extends HookConsumerWidget {
       return null;
     }, const []);
 
-    // "Search my network": sweep the LAN for Suwayomi servers, fill the field
-    // with the one found (or let the user pick when several answered), then
-    // test it.
     Future<void> searchNetwork() async {
-      if (kIsWeb) return;
+      if (isWeb) return;
       final noServerMsg = context.l10n.onboardingNoServerFound;
       state.value = _TestState.searching;
       errorDetail.value = null;
@@ -883,20 +1065,19 @@ class _ServerStep extends HookConsumerWidget {
       }
       var chosen = found.first;
       if (found.length > 1) {
-        // The sweep is done; nothing is "being searched" while the picker is up.
         resetToIdle();
         final picked = await showModalBottomSheet<DiscoveredServer>(
           context: context,
           showDragHandle: true,
           isScrollControlled: true,
-          shape: const RoundedRectangleBorder(
-            borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-          ),
+          shape: Theme.of(context).bottomSheetTheme.shape ??
+              const RoundedRectangleBorder(
+                borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+              ),
           builder: (_) => _ServerPickerSheet(servers: found),
           sheetAnimationStyle: context.motionStyle,
         );
         if (!context.mounted) return;
-        // Dismissed without choosing: no server picked, nothing to test.
         if (picked == null) return;
         chosen = picked;
       }
@@ -904,9 +1085,6 @@ class _ServerStep extends HookConsumerWidget {
       await testConnection();
     }
 
-    // "Sign in": validate the entered credentials against the resolved server
-    // and, on success, unlock Next. Clear, dedicated action that lives right
-    // under the credential fields.
     Future<void> signIn() async {
       final base = resolvedUrl.value ?? urlController.text.trim();
       final user = userController.text.trim();
@@ -916,6 +1094,8 @@ class _ServerStep extends HookConsumerWidget {
         return;
       }
       credsRejected.value = false;
+      unsupportedAfterLogin.value = false;
+      unsupportedFromNotFound.value = false;
       state.value = _TestState.signingIn;
       final client = ref.read(onboardingHttpClientProvider)();
       bool ok = false;
@@ -927,6 +1107,11 @@ class _ServerStep extends HookConsumerWidget {
         client.close();
       }
       if (ok || !context.mounted) return;
+      if (unsupportedAfterLogin.value) {
+        state.value = _TestState.unsupportedAuth;
+        onVerifiedChanged(false);
+        return;
+      }
       credsRejected.value = true;
       state.value = _TestState.needsLogin;
       onVerifiedChanged(false);
@@ -941,7 +1126,9 @@ class _ServerStep extends HookConsumerWidget {
             state.value == _TestState.searching) {
           return;
         }
-        if (state.value == _TestState.needsLogin) {
+        if (state.value == _TestState.connected) {
+          await completeConnection();
+        } else if (state.value == _TestState.needsLogin) {
           await signIn();
         } else {
           if (urlController.text.trim().isNotEmpty) {
@@ -986,13 +1173,8 @@ class _ServerStep extends HookConsumerWidget {
         Text(
           context.l10n.onboardingServerTitle,
           style: context.textTheme.headlineSmall?.copyWith(
-            fontWeight: FontWeight.bold,
+            fontWeight: FontWeight.w600,
           ),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          context.l10n.onboardingServerSubtitle,
-          style: TextStyle(color: cs.onSurfaceVariant),
         ),
         const SizedBox(height: 20),
         TextField(
@@ -1000,27 +1182,31 @@ class _ServerStep extends HookConsumerWidget {
           enabled: !busy,
           keyboardType: TextInputType.url,
           autocorrect: false,
+          autofillHints: null,
           decoration: InputDecoration(
             labelText: context.l10n.serverUrl,
             hintText: 'http://192.168.0.10:4567',
             border: const OutlineInputBorder(),
-            prefixIcon: const Icon(Icons.dns_rounded),
+            prefixIcon: const Icon(FluentIcons.server_24_regular),
           ),
-          onChanged: (_) => resetToIdle(),
+          onChanged: (_) {
+            capabilityGeneration.value++;
+            serverAccountCapability.value = AccountCapability.unknown;
+            resetToIdle();
+          },
         ),
-        // Discover: scan the LAN and fill the address.
-        if (!kIsWeb)
+        if (!isWeb)
           Align(
             alignment: Alignment.centerLeft,
             child: TextButton.icon(
               onPressed: busy ? null : searchNetwork,
               icon: state.value == _TestState.searching
                   ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
+                      width: 18,
+                      height: 18,
+                      child: BusyCircularProgressIndicator(strokeWidth: 2),
                     )
-                  : const Icon(Icons.search_rounded, size: 18),
+                  : const Icon(FluentIcons.search_24_regular, size: 18),
               label: Text(
                 state.value == _TestState.searching
                     ? context.l10n.onboardingSearching
@@ -1033,23 +1219,23 @@ class _ServerStep extends HookConsumerWidget {
           style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
         ),
         const SizedBox(height: 8),
-        // Zero Trust / reverse-proxy headers (e.g. Cloudflare Access) must be
-        // set BEFORE probing, or the probe can't reach the server at all.
+        // Proxy access headers must be set before probing.
         const CustomHeadersSection(compact: true),
         const SizedBox(height: 12),
-        // Validate: test the connection.
         FilledButton.tonalIcon(
           onPressed: busy ? null : testConnection,
           icon: state.value == _TestState.testing
               ? SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(
+                  width: 18,
+                  height: 18,
+                  child: BusyCircularProgressIndicator(
                     strokeWidth: 2,
-                    color: cs.onPrimary,
+                    color: BrandColors.of(context).flat
+                        ? cs.onSurfaceVariant
+                        : cs.onPrimary,
                   ),
                 )
-              : const Icon(Icons.wifi_tethering_rounded),
+              : const Icon(FluentIcons.wifi_1_24_regular),
           label: Text(
             state.value == _TestState.testing
                 ? context.l10n.onboardingCheckingConnection
@@ -1058,78 +1244,130 @@ class _ServerStep extends HookConsumerWidget {
           style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(46)),
         ),
         const SizedBox(height: 12),
-        ..._buildTestStatus(
-          context,
-          cs,
-          state.value,
-          resolvedUrl.value,
-          version.value,
-          errorDetail.value,
-          shouldSuggestHttps(urlController.text.trim()),
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: _buildTestStatus(
+            context,
+            cs,
+            state.value,
+            resolvedUrl.value,
+            version.value,
+            errorDetail.value,
+            validServerBaseUrl(urlController.text.trim()) != null &&
+                shouldSuggestHttps(urlController.text.trim()),
+            unsupportedFromNotFound.value,
+          ),
         ),
-        // Auth sub-form, revealed only when the server needs a login.
         if (state.value == _TestState.needsLogin ||
             state.value == _TestState.signingIn) ...[
           const SizedBox(height: 12),
-          // M3 DropdownMenu (not the legacy DropdownButtonFormField, whose menu
-          // anchors the selected item over the field and can open upward over
-          // other content, wider than the field). This opens below, sized to
-          // the field. Keyed by the selection so it re-seeds if changed.
+          // Key by selection so DropdownMenu reseeds after auth detection.
           DropdownMenu<AuthType>(
             key: ValueKey(authChoice.value),
             initialSelection: authChoice.value,
             expandedInsets: EdgeInsets.zero,
             requestFocusOnTap: false,
             label: Text(context.l10n.onboardingAuthMode),
-            leadingIcon: const Icon(Icons.shield_rounded),
+            leadingIcon: const Icon(FluentIcons.shield_24_regular),
+            trailingIcon: const Icon(
+              FluentIcons.caret_down_24_filled,
+            ),
             inputDecorationTheme: const InputDecorationTheme(
               border: OutlineInputBorder(),
             ),
             dropdownMenuEntries: [
-              DropdownMenuEntry(
-                value: AuthType.basic,
-                label: context.l10n.onboardingAuthModeBasic,
-              ),
-              DropdownMenuEntry(
-                value: AuthType.simpleLogin,
-                label: context.l10n.onboardingAuthModeSimple,
-              ),
-              DropdownMenuEntry(
-                value: AuthType.uiLogin,
-                label: context.l10n.onboardingAuthModeUi,
-              ),
+              for (final mode in onboardingAuthChoices(isWeb: isWeb))
+                DropdownMenuEntry(
+                  value: mode,
+                  label: switch (mode) {
+                    AuthType.basic => context.l10n.onboardingAuthModeBasic,
+                    AuthType.simpleLogin =>
+                      context.l10n.onboardingAuthModeSimple,
+                    AuthType.uiLogin => context.l10n.onboardingAuthModeUi,
+                    AuthType.none => context.l10n.authTypeNone,
+                  },
+                ),
             ],
             onSelected: (m) {
               if (m != null) {
                 userChangedAuth.value = true;
                 authChoice.value = m;
                 credsRejected.value = false;
+                unsupportedAfterLogin.value = false;
+                unsupportedFromNotFound.value = false;
+                capabilityGeneration.value++;
+                serverAccountCapability.value = AccountCapability.unknown;
+                final base = resolvedUrl.value;
+                if (m == AuthType.uiLogin &&
+                    (state.value == _TestState.needsLogin ||
+                        state.value == _TestState.signingIn) &&
+                    base != null &&
+                    base.isNotEmpty) {
+                  final probeClient = ref.read(onboardingHttpClientProvider)();
+                  refreshServerAccountCapability(
+                    base,
+                    probeClient,
+                  ).whenComplete(probeClient.close);
+                }
               }
             },
           ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: userController,
-            enabled: !busy,
-            autocorrect: false,
-            enableSuggestions: false,
-            decoration: InputDecoration(
-              labelText: context.l10n.userName,
-              border: const OutlineInputBorder(),
-              prefixIcon: const Icon(Icons.person_rounded),
+          if (isWeb &&
+              !isSameOriginServer(
+                pageOrigin: pageOriginOrNull(),
+                serverAddress:
+                    (resolvedUrl.value != null &&
+                        resolvedUrl.value!.isNotEmpty)
+                    ? resolvedUrl.value!
+                    : urlController.text.trim(),
+              ))
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                context.l10n.webUiLoginOnlyHint,
+                style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
+              ),
             ),
-          ),
           const SizedBox(height: 8),
-          TextField(
-            controller: passController,
-            enabled: !busy,
-            obscureText: true,
-            decoration: InputDecoration(
-              labelText: context.l10n.password,
-              border: const OutlineInputBorder(),
-              prefixIcon: const Icon(Icons.lock_rounded),
+          AbsorbPointer(
+            key: const ValueKey('onboarding_auth_fields'),
+            absorbing: busy,
+            child: AutofillGroup(
+              onDisposeAction: AutofillContextAction.cancel,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: userController,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    textInputAction: TextInputAction.next,
+                    autofillHints: const [AutofillHints.username],
+                    decoration: InputDecoration(
+                      labelText: context.l10n.userName,
+                      border: const OutlineInputBorder(),
+                      prefixIcon: const Icon(FluentIcons.person_24_regular),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: passController,
+                    obscureText: true,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    textInputAction: TextInputAction.done,
+                    autofillHints: const [AutofillHints.password],
+                    decoration: InputDecoration(
+                      labelText: context.l10n.password,
+                      border: const OutlineInputBorder(),
+                      prefixIcon: const Icon(FluentIcons.lock_closed_24_regular),
+                    ),
+                    onSubmitted: (_) => signIn(),
+                  ),
+                ],
+              ),
             ),
-            onSubmitted: (_) => signIn(),
           ),
           if (showAccountCodes)
             Wrap(
@@ -1138,7 +1376,7 @@ class _ServerStep extends HookConsumerWidget {
                   onPressed: busy
                       ? null
                       : () => openCodeDialog(AccountCodeMode.registration),
-                  child: Text(context.l10n.accountRegistrationTitle),
+                  child: Text(context.l10n.accountUseInviteCode),
                 ),
                 TextButton(
                   onPressed: busy
@@ -1152,24 +1390,25 @@ class _ServerStep extends HookConsumerWidget {
             const SizedBox(height: 8),
             _StatusRow(
               color: cs.error,
-              icon: Icons.error_rounded,
+              icon: FluentIcons.error_circle_24_regular,
               text: context.l10n.onboardingCredsRejected,
             ),
           ],
           const SizedBox(height: 12),
-          // The clear, dedicated action right under the credentials.
           FilledButton.icon(
             onPressed: busy ? null : signIn,
             icon: busy
                 ? SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(
+                    width: 18,
+                    height: 18,
+                    child: BusyCircularProgressIndicator(
                       strokeWidth: 2,
-                      color: cs.onPrimary,
+                      color: BrandColors.of(context).flat
+                          ? cs.onSurfaceVariant
+                          : cs.onPrimary,
                     ),
                   )
-                : const Icon(Icons.login_rounded),
+                : const Icon(FluentIcons.arrow_enter_20_regular),
             label: Text(
               state.value == _TestState.signingIn
                   ? context.l10n.onboardingSigningIn
@@ -1181,8 +1420,6 @@ class _ServerStep extends HookConsumerWidget {
           ),
         ],
         const SizedBox(height: 8),
-        // No server yet? Open the setup docs and let them proceed — Library then
-        // shows the friendly "set up a server" empty state.
         Align(
           alignment: Alignment.centerLeft,
           child: TextButton.icon(
@@ -1194,7 +1431,7 @@ class _ServerStep extends HookConsumerWidget {
               );
               onVerifiedChanged(true);
             },
-            icon: const Icon(Icons.open_in_new_rounded, size: 18),
+            icon: const Icon(FluentIcons.open_24_regular, size: 18),
             label: Text(context.l10n.onboardingNoServerLink),
           ),
         ),
@@ -1203,8 +1440,13 @@ class _ServerStep extends HookConsumerWidget {
   }
 }
 
-/// Renders the Test-connection outcome row(s) — always naming the exact
-/// address (with explicit port) we reached.
+String _friendlyOnboardingFailure(BuildContext context, Object? error) {
+  if (error == null) {
+    return authFailureText(context, TestConnectionFailureKind.unexpectedShape);
+  }
+  return authFailureText(context, classifyAuthError(error).kind);
+}
+
 List<Widget> _buildTestStatus(
   BuildContext context,
   ColorScheme cs,
@@ -1213,6 +1455,7 @@ List<Widget> _buildTestStatus(
   String? version,
   String? errorDetail,
   bool suggestHttps,
+  bool unsupportedFromNotFound,
 ) {
   final addr = (url != null && url.isNotEmpty) ? displayAddress(url) : null;
   switch (state) {
@@ -1226,9 +1469,9 @@ List<Widget> _buildTestStatus(
       return [
         _StatusRow(
           color: BrandColors.of(context).success,
-          icon: Icons.check_circle_rounded,
+          icon: FluentIcons.checkmark_circle_24_regular,
           text: (version != null && version.isNotEmpty)
-              // The server reports "v2.3.x"; the l10n string adds its own "v".
+              // The server version includes "v"; localization supplies its own prefix.
               ? context.l10n.onboardingConnected(
                   version.startsWith('v') ? version.substring(1) : version,
                 )
@@ -1238,7 +1481,7 @@ List<Widget> _buildTestStatus(
           const SizedBox(height: 6),
           _StatusRow(
             color: cs.onSurfaceVariant,
-            icon: Icons.dns_rounded,
+            icon: FluentIcons.server_24_regular,
             text: context.l10n.onboardingFoundAt(addr),
           ),
         ],
@@ -1248,24 +1491,35 @@ List<Widget> _buildTestStatus(
       return [
         _StatusRow(
           color: cs.tertiary,
-          icon: Icons.lock_rounded,
+          icon: FluentIcons.lock_closed_24_regular,
           text: context.l10n.onboardingNeedsLogin,
         ),
         if (addr != null) ...[
           const SizedBox(height: 6),
           _StatusRow(
             color: cs.onSurfaceVariant,
-            icon: Icons.dns_rounded,
+            icon: FluentIcons.server_24_regular,
             text: context.l10n.onboardingFoundAt(addr),
           ),
         ],
+      ];
+
+    case _TestState.unsupportedAuth:
+      return [
+        _StatusRow(
+          color: cs.tertiary,
+          icon: FluentIcons.lock_closed_24_regular,
+          text: unsupportedFromNotFound
+              ? context.l10n.webServerAuthUnconfirmed
+              : context.l10n.webUnsupportedAuthMode,
+        ),
       ];
 
     case _TestState.notSuwayomi:
       return [
         _StatusRow(
           color: cs.tertiary,
-          icon: Icons.help_outline_rounded,
+          icon: FluentIcons.question_circle_24_regular,
           text: context.l10n.onboardingResolvedUnconfirmed(addr ?? ''),
         ),
       ];
@@ -1274,7 +1528,7 @@ List<Widget> _buildTestStatus(
       return [
         _StatusRow(
           color: cs.error,
-          icon: Icons.error_rounded,
+          icon: FluentIcons.error_circle_24_regular,
           text: (errorDetail?.isNotEmpty ?? false)
               ? errorDetail!
               : context.l10n.onboardingNotReached,
@@ -1283,7 +1537,7 @@ List<Widget> _buildTestStatus(
           const SizedBox(height: 6),
           _StatusRow(
             color: cs.onSurfaceVariant,
-            icon: Icons.lightbulb_outline_rounded,
+            icon: FluentIcons.lightbulb_24_regular,
             text: context.l10n.onboardingNotReachedHttpsHint,
           ),
         ],
@@ -1316,7 +1570,6 @@ class _StatusRow extends StatelessWidget {
   }
 }
 
-// --- Step 3: finish ---------------------------------------------------------
 
 class _FinishStep extends StatelessWidget {
   const _FinishStep();
@@ -1328,13 +1581,13 @@ class _FinishStep extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         const SizedBox(height: 48),
-        Icon(Icons.rocket_launch_rounded, size: 64, color: cs.primary),
+        Icon(FluentIcons.rocket_24_regular, size: 64, color: cs.primary),
         const SizedBox(height: 24),
         Text(
           context.l10n.onboardingDoneTitle,
           textAlign: TextAlign.center,
           style: context.textTheme.headlineSmall?.copyWith(
-            fontWeight: FontWeight.bold,
+            fontWeight: FontWeight.w600,
           ),
         ),
         const SizedBox(height: 8),

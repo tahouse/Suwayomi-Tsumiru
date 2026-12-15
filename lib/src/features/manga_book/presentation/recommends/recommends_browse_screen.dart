@@ -4,18 +4,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../constants/app_sizes.dart';
 import '../../../../routes/navigation.dart';
 import '../../../../utils/extensions/custom_extensions.dart';
+import '../../../../widgets/desktop/desktop_top_bar.dart';
 import '../../../../widgets/emoticons.dart';
-import '../../data/recommendations/recommendation_provider.dart';
+import '../../../../widgets/shell/detail_navigation_shell_screen.dart';
 import '../../data/recommendations/recommendation_repository.dart';
+import 'recommendation_error_message.dart';
+import 'recommendation_loading.dart';
 
-/// Komikku's BrowseRecommendsScreen: one provider's full recommendation list as
-/// a cover grid, opened from a section header on the recommendations screen.
 class RecommendsBrowseScreen extends ConsumerWidget {
   const RecommendsBrowseScreen({
     super.key,
@@ -25,8 +26,7 @@ class RecommendsBrowseScreen extends ConsumerWidget {
 
   final int mangaId;
 
-  /// The provider [key] (name+category), not the display name — MangaUpdates
-  /// ships two providers under one name, so the lookup must be by key.
+  /// Uses name+category, since MangaUpdates shares a display name across two providers.
   final String providerName;
 
   @override
@@ -44,22 +44,24 @@ class RecommendsBrowseScreen extends ConsumerWidget {
         break;
       }
     }
-    return Scaffold(
-      appBar: AppBar(title: Text(title)),
+    final topBar = showsMergedTopBar(context);
+    final barTitle = Text(title);
+    final scaffold = Scaffold(
+      appBar: topBar
+          ? null
+          : AppBar(
+              leading: detailNavigationBackButton(context),
+              title: barTitle,
+            ),
       body: recs.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (e, _) => Emoticons(
-          title: e is RecommendationUnavailableOnWeb
-              ? context.l10n.recommendationsUnavailableWeb
-              : context.l10n.errorSomethingWentWrong,
-        ),
+        loading: () => const RecommendationLoading(),
+        error: (e, _) =>
+            Emoticons(title: recommendationErrorMessage(context, e, title)),
         data: (list) => list.isEmpty
             ? Emoticons(title: context.l10n.noResultFound)
             : GridView.builder(
                 padding: KEdgeInsets.a8.size,
-                // The cover is drawn straight into the cell here, no Card, so
-                // there is no margin to compensate for.
-                gridDelegate: const MangaCoverGridDelegate(
+                gridDelegate: const MangaCoverGridDelegate.maxExtent(
                   maxCrossAxisExtent: 120,
                   titleExtent: kRecommendsTitleExtent,
                   coverInset: 0,
@@ -71,7 +73,11 @@ class RecommendsBrowseScreen extends ConsumerWidget {
                   final r = list[i];
                   return InkWell(
                     borderRadius: KBorderRadius.r8.radius,
-                    onTap: () => openGlobalSearch(context, query: r.title),
+                    onTap: () => openGlobalSearch(
+                      context,
+                      query: r.title,
+                      fromSuggestion: true,
+                    ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -109,6 +115,12 @@ class RecommendsBrowseScreen extends ConsumerWidget {
                 },
               ),
       ),
+    );
+    return titleTopBarSlot(
+      topBar: topBar,
+      leading: detailNavigationBackButton(context),
+      title: barTitle,
+      child: scaffold,
     );
   }
 }

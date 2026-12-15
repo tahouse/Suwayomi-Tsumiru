@@ -7,33 +7,44 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Secure-storage key under which basic-auth credentials now live.
-const kBasicCredentialsSecureKey = 'auth.basic.credentials';
+import 'credential_snapshot.dart';
+import 'secure_credentials_provider.dart';
 
-/// Legacy SharedPreferences key (DBKeys.basicCredentials.name).
-const _kLegacyBasicCredentialsKey = 'basicCredentials';
+const kBasicCredentialsSecureKey = kBasicCredentialsKey;
 
-/// One-time, idempotent migration of basic-auth credentials from the
-/// plaintext-equivalent SharedPreferences store to platform secure storage.
-///
-/// If a credential exists in the legacy location:
-///   - And nothing is in secure storage yet → move it.
-///   - And something is already in secure storage → keep the secure-store
-///     value (user may have re-entered credentials more recently); just
-///     clear the legacy copy.
-///
-/// Either way, the legacy SharedPreferences entry is deleted at the end so
-/// the plaintext copy doesn't linger.
+const kLegacyBasicCredentialsKey = 'basicCredentials';
+
+/// Clears the legacy copy so a deferred migration cannot restore a signed-out account.
+Future<void> clearLegacyBasicCredentials(SharedPreferences prefs) =>
+    prefs.remove(kLegacyBasicCredentialsKey);
+
+/// Moves legacy Basic credentials to secure storage, preferring an existing secure value.
+/// Deletes the plaintext legacy copy only after secure storage succeeds.
 Future<void> migrateBasicAuthCredentials({
   required SharedPreferences prefs,
   required FlutterSecureStorage secure,
 }) async {
-  final legacy = prefs.getString(_kLegacyBasicCredentialsKey);
+  final legacy = prefs.getString(kLegacyBasicCredentialsKey);
   if (legacy == null) return;
 
-  final existing = await secure.read(key: kBasicCredentialsSecureKey);
-  if (existing == null) {
-    await secure.write(key: kBasicCredentialsSecureKey, value: legacy);
+  // Capture invalidation before cleanup so the legacy copy cannot undo a sign-out.
+  final invalidated = credentialsInvalidated(prefs);
+  final vault = credentialSnapshot(secure, prefs);
+  await vault.ensureLoaded(prefs);
+  // A refused keychain keeps the legacy copy for the next launch.
+  if (keychainRefusedThisRun) return;
+  if (invalidated) {
+    await clearLegacyBasicCredentials(prefs);
+    return;
   }
-  await prefs.remove(_kLegacyBasicCredentialsKey);
+  if (vault[kBasicCredentialsSecureKey] == null) {
+    // Preserve the durable legacy copy on failure without setting the invalidation marker.
+    final moved = await vault.update(
+      {kBasicCredentialsSecureKey: legacy},
+      prefs,
+      invalidateOnFailure: false,
+    );
+    if (!moved) return;
+  }
+  await clearLegacyBasicCredentials(prefs);
 }

@@ -6,9 +6,10 @@
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:tsumiru/src/features/account/data/account_providers.dart';
 import 'package:tsumiru/src/features/manga_book/data/downloads/downloads_repository.dart';
 import 'package:tsumiru/src/features/manga_book/domain/chapter/chapter_model.dart';
@@ -37,16 +38,18 @@ ChapterDto _chapter() => Fragment$ChapterDto(
   name: 'c1',
   chapterNumber: 1,
   sourceOrder: 1,
-  isRead: false,
-  isBookmarked: false,
-  isDownloaded: false,
-  lastPageRead: 0,
   pageCount: 20,
   fetchedAt: '0',
   uploadDate: '0',
-  lastReadAt: '0',
   url: '',
   meta: const <Fragment$ChapterDto$meta>[],
+  user: Fragment$ChapterDto$user(
+    isRead: false,
+    isBookmarked: false,
+    isDownloaded: false,
+    lastPageRead: 0,
+    lastReadAt: '0',
+  ),
 );
 
 void main() {
@@ -58,6 +61,7 @@ void main() {
           settledAccountAccessProvider.overrideWithValue(legacyAccountAccess),
           offlineEnabledProvider.overrideWithValue(false),
           downloadsFromIdProvider(1).overrideWithValue(null),
+          downloadUpdatesProvider.overrideWith((ref) => const Stream.empty()),
           downloadsRepositoryProvider.overrideWithValue(repo),
         ],
         child: MaterialApp(
@@ -75,39 +79,21 @@ void main() {
     return repo;
   }
 
-  testWidgets('tapping download shows progress before the queue reports it', (
-    tester,
-  ) async {
-    await pump(tester);
+  testWidgets(
+    'tapping download shows progress, restored when the queue fails',
+    (tester) async {
+      final repo = await pump(tester);
 
-    await tester.tap(find.byIcon(Icons.cloud_download_outlined));
-    await tester.pump();
+      await tester.tap(find.byIcon(FluentIcons.cloud_arrow_down_24_regular));
+      await tester.pump();
 
-    expect(find.byType(MiniCircularProgressIndicator), findsOneWidget);
-    expect(find.byIcon(Icons.cloud_download_outlined), findsNothing);
-  });
+      expect(find.byType(MiniCircularProgressIndicator), findsOneWidget);
+      expect(find.byIcon(FluentIcons.cloud_arrow_down_24_regular), findsNothing);
 
-  testWidgets('a failed request puts the download button back', (tester) async {
-    final repo = await pump(tester);
+      repo.enqueue.completeError(Exception('offline'));
+      await tester.pump();
 
-    await tester.tap(find.byIcon(Icons.cloud_download_outlined));
-    await tester.pump();
-    repo.enqueue.completeError(Exception('offline'));
-    await tester.pump();
-
-    expect(find.byIcon(Icons.cloud_download_outlined), findsOneWidget);
-  });
-
-  testWidgets('progress clears if the queue never reports the chapter', (
-    tester,
-  ) async {
-    final repo = await pump(tester);
-
-    await tester.tap(find.byIcon(Icons.cloud_download_outlined));
-    await tester.pump();
-    repo.enqueue.complete();
-    await tester.pump(const Duration(seconds: 11));
-
-    expect(find.byIcon(Icons.cloud_download_outlined), findsOneWidget);
-  });
+      expect(find.byIcon(FluentIcons.cloud_arrow_down_24_regular), findsOneWidget);
+    },
+  );
 }

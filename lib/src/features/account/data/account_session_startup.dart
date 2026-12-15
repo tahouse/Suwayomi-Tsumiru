@@ -13,6 +13,7 @@ import 'package:riverpod_annotation/riverpod_annotation.dart'
 
 import '../../../constants/enum.dart';
 import '../../../global_providers/global_providers.dart';
+import '../../../utils/crash/diagnostics.dart';
 import '../../../utils/platform/is_android_native.dart';
 import '../../auth/data/auth_credentials_store.dart';
 import '../../migration/controller/bulk_migration_providers.dart';
@@ -51,8 +52,10 @@ class AccountSessionStartup {
   bool _started = false;
   bool _disposed = false;
   bool _initialized = false;
+  bool _launchStepsFailed = false;
   bool _rerun = false;
   bool _restoreUnboundRequested = false;
+  bool _fullPassRequested = false;
   bool _endpointChanged = false;
   bool _catchupStarted = false;
   bool _notificationSyncDeferred = false;
@@ -78,7 +81,16 @@ class AccountSessionStartup {
       _background!.register();
     }
     _subscriptions.add(
+      // A new active address is only re-verified: the launch steps would take
+      // the download lock and pause a running download. The identity address
+      // listener below runs the full pass when that address changes too.
       container.listen<String>(currentServerAddressProvider, (previous, next) {
+        if (!_current || previous == null || previous == next) return;
+        unawaited(_request(verifyOnly: true));
+      }),
+    );
+    _subscriptions.add(
+      container.listen<String>(serverIdentityAddressProvider, (previous, next) {
         if (!_current || previous == null || previous == next) return;
         _endpointChanged = true;
         unawaited(_request());
@@ -101,11 +113,7 @@ class AccountSessionStartup {
     _subscriptions.add(
       container.listen<bool>(offlineActiveProvider, (previous, next) {
         if (!_current || previous == true || !next) return;
-        // At launch this flips on as soon as the server's identity loads,
-        // while the pass that awaited that identity is still running and is
-        // about to read it. Forcing a rerun then repeated the whole launch
-        // reconcile and catch-up. Only rerun if the running pass read it
-        // before it flipped.
+        // Rerun only if the active pass already read offline state before activation.
         if (_flight != null) {
           _offlineActivationPending = true;
         } else {
@@ -126,19 +134,48 @@ class AccountSessionStartup {
         if (restored) unawaited(_request());
       }),
     );
-    _lifecycle = AppLifecycleListener(onPause: _snapshot, onHide: _snapshot);
+    _lifecycle = AppLifecycleListener(
+      onPause: _snapshot,
+      onHide: _snapshot,
+      onResume: _retryFailedLaunch,
+    );
     return _request(restoreUnbound: false);
   }
 
-  Future<void> _request({bool restoreUnbound = true}) {
+  /// Launch steps that failed run again when the app comes back, instead of
+  /// waiting for a network or permission change to request another pass.
+  void _retryFailedLaunch() {
+    if (!_current ||
+        !_launchStepsFailed ||
+        _initialized ||
+        _flight != null ||
+        _deferredSteps != null) {
+      return;
+    }
+    _launchStepsFailed = false;
+    _logPass('launch-steps retry reason=resume');
+    unawaited(_request());
+  }
+
+  /// [verifyOnly] re-verifies the server without the launch steps once the
+  /// session is initialized. A pass still runs them when another request, an
+  /// offline activation or an identity address change is pending.
+  Future<void> _request({bool restoreUnbound = true, bool verifyOnly = false}) {
     if (!_current) return Future.value();
     _restoreUnboundRequested |= restoreUnbound;
+    _fullPassRequested |= !verifyOnly;
     if (_flight != null) {
       _rerun = true;
       return _flight!;
     }
     final work = Future<void>(() async {
       do {
+        final verifyOnly =
+            _initialized &&
+            !_fullPassRequested &&
+            !_offlineActivationPending &&
+            !_endpointChanged;
+        _fullPassRequested = false;
         _rerun = false;
         _offlineActivationPending = false;
         final restoreUnbound = _restoreUnboundRequested;
@@ -170,26 +207,41 @@ class AccountSessionStartup {
             await restoreAccountSession(container);
             if (!_current) return;
           }
+          // A verification that restores a revoked background identity runs
+          // the full pass, so the downloads it held back resume.
+          final wasAuthorized = CatchupStateStore(
+            container.read(sharedPreferencesProvider),
+          ).identityAuthorized;
           container.invalidate(verifiedServerInstanceIdProvider);
           final catalogId = await container.read(
             verifiedServerInstanceIdProvider.future,
           );
           if (!_current) return;
+          if (verifyOnly && wasAuthorized) continue;
           try {
             await container.read(refreshAccountAccessProvider)();
           } catch (_) {}
           if (!_current) return;
-          if (_initialized && _endpointChanged && isAndroidNative) {
+          if (_initialized && _endpointChanged) {
             _endpointChanged = false;
-            await container
-                .read(backgroundDownloadControllerProvider)
-                .restartForEndpointChange();
-            if (!_current) return;
+            if (isAndroidNative) {
+              await container
+                  .read(backgroundDownloadControllerProvider)
+                  .restartForEndpointChange();
+              if (!_current) return;
+            }
           }
           if (!_initialized) {
-            await _initialize(catalogId);
+            try {
+              await _initialize(catalogId);
+            } catch (_) {
+              _launchStepsFailed = true;
+              rethrow;
+            }
           } else {
             await pushPendingProgress(container);
+            if (!_current) return;
+            await pushPendingCategoryMeta(container);
             if (!_current) return;
             await _resume();
           }
@@ -202,32 +254,47 @@ class AccountSessionStartup {
     _flight = work;
     return work.whenComplete(() {
       _flight = null;
+      // The pending flags decide whether this rerun runs the launch steps.
       if ((_rerun || _offlineActivationPending) && _current) {
-        unawaited(_request());
+        unawaited(_request(verifyOnly: true));
       }
     });
   }
 
   Future<void> _initialize(String catalogId) async {
-    await recoverBulkMigrationsAtLaunch(container);
-    if (!_current) return;
-    try {
-      await container.read(notificationsControllerProvider).sync();
-    } catch (error) {
-      if (_current) debugPrint('Notification startup failed: $error');
+    // Launch steps already wait for the download service to stop: this pass
+    // joins them, and they run the resume steps after.
+    if (_deferredSteps != null) {
+      _deferredAgain = true;
+      return;
     }
-    if (!_current || !_offlineActiveNow()) return;
-    final runtime = container.read(offlineRuntimeStorageProvider.notifier);
-    // Settle disk FIRST: launch reconcile and the catch-up must see
-    // post-recovery device state, or overnight background downloads read as
-    // missing and get re-fetched. Android reaches this through the worker's
-    // replay; desktop/other has no replay, so it recovers here directly.
     if (isAndroidNative) {
-      await runtime.track(
-        () => container
-            .read(backgroundDownloadControllerProvider)
-            .replayAtLaunch(),
-      );
+      try {
+        await container.read(notificationsControllerProvider).sync();
+      } catch (error) {
+        if (_current) debugPrint('Notification startup failed: $error');
+      }
+    }
+    if (!_current) return;
+    if (!_offlineActiveNow()) {
+      await recoverBulkMigrationsAtLaunch(container);
+      return;
+    }
+    final runtime = container.read(offlineRuntimeStorageProvider.notifier);
+    final background = isAndroidNative
+        ? container.read(backgroundDownloadControllerProvider)
+        : null;
+    // Launched while downloads run: the chapters they finished show now, and
+    // the steps that take the download lock wait for the service to stop
+    // instead of pausing it.
+    final deferLocked = background != null && await background.serviceRunning;
+    if (!_current) return;
+    // Recover disk state before reconcile/catch-up; Android uses worker replay, other platforms recover here.
+    if (deferLocked) {
+      await runtime.track(background.applyLoggedCompletions);
+      if (!_current) return;
+    } else if (background != null) {
+      await runtime.track(background.replayAtLaunch);
       if (!_current) return;
     } else {
       await runtime.track(() => recoverDiskAtLaunch(container));
@@ -235,6 +302,87 @@ class AccountSessionStartup {
     }
     await pushPendingProgress(container);
     if (!_current) return;
+    await pushPendingCategoryMeta(container);
+    if (!_current) return;
+    // Recovery may remove sources, so it runs after pending progress is pushed.
+    await recoverBulkMigrationsAtLaunch(container);
+    if (!_current) return;
+    if (deferLocked) {
+      // The session is initialized only once these steps succeed: if one
+      // fails, the next pass runs them again, catch-up included.
+      _runWhenServiceIdle('launch-steps', () async {
+        await runtime.track(background.replayAtLaunch);
+        if (!_current) return;
+        await _lockedLaunchSteps(catalogId);
+        if (!_current) return;
+        _initialized = true;
+        _endpointChanged = false;
+      }, then: background.maybeStartAfterReplay);
+      return;
+    }
+    await _lockedLaunchSteps(catalogId);
+    if (!_current) return;
+    _initialized = true;
+    _endpointChanged = false;
+    if (isAndroidNative) {
+      await container
+          .read(backgroundDownloadControllerProvider)
+          .maybeStartAfterReplay();
+    } else {
+      await _resume();
+    }
+  }
+
+  Future<void>? _deferredSteps;
+  bool _deferredAgain = false;
+
+  /// Runs [steps] once the download service stops by itself, then [then].
+  /// A request while they wait joins them, as the launch steps include the
+  /// resume steps; one that comes while they run gets the resume steps after.
+  void _runWhenServiceIdle(
+    String reason,
+    Future<void> Function() steps, {
+    required Future<void> Function() then,
+  }) {
+    if (_deferredSteps != null) {
+      _deferredAgain = true;
+      return;
+    }
+    _logPass('$reason deferred reason=downloads-running');
+    final background = container.read(backgroundDownloadControllerProvider);
+    _deferredSteps = () async {
+      var next = steps;
+      var nextReason = reason;
+      do {
+        final release = await background.holdWhenServiceIdle(
+          reason: nextReason,
+          keepWaiting: () => _current,
+        );
+        _deferredAgain = false;
+        try {
+          if (!_current) return;
+          await next();
+        } catch (error) {
+          // As on the direct path, a failed step starts nothing after it;
+          // the next pass runs the steps again.
+          if (_current) {
+            _logPass('$nextReason failed cause=${error.runtimeType}');
+            if (!_initialized) _launchStepsFailed = true;
+          }
+          return;
+        } finally {
+          release();
+        }
+        next = _resumeSteps;
+        nextReason = 'resume-steps';
+      } while (_deferredAgain && _current);
+      if (_current) await then();
+    }().whenComplete(() => _deferredSteps = null);
+  }
+
+  /// Launch steps that take the download lock.
+  Future<void> _lockedLaunchSteps(String catalogId) async {
+    final runtime = container.read(offlineRuntimeStorageProvider.notifier);
     await reconcileAllAtLaunch(container);
     if (!_current) return;
     initChapterCatchUp(container);
@@ -258,16 +406,6 @@ class AccountSessionStartup {
       final db = container.read(offlineDatabaseProvider);
       final store = container.read(offlinePageStoreProvider);
       await runtime.track(() => recoverChaptersOnDisk(db: db, store: store));
-      if (!_current) return;
-    }
-    _initialized = true;
-    _endpointChanged = false;
-    if (isAndroidNative) {
-      await container
-          .read(backgroundDownloadControllerProvider)
-          .maybeStartAfterReplay();
-    } else {
-      await _resume();
     }
   }
 
@@ -278,23 +416,22 @@ class AccountSessionStartup {
       return;
     }
     if (isAndroidNative) {
-      await container
-          .read(offlineRuntimeStorageProvider.notifier)
-          .track(
-            () => container
-                .read(backgroundDownloadControllerProvider)
-                .replayAtLaunch(),
-          );
-      if (!_current ||
-          !await resolvedDownloadPermissionAllowed(container.read)) {
+      final background = container.read(backgroundDownloadControllerProvider);
+      // Deferred steps still waiting or running cover this pass too.
+      if (_deferredSteps != null || await background.serviceRunning) {
+        await container
+            .read(offlineRuntimeStorageProvider.notifier)
+            .track(background.applyLoggedCompletions);
+        if (!_current) return;
+        _runWhenServiceIdle(
+          'resume-steps',
+          _resumeSteps,
+          then: () => background.ensureServiceRunning(force: true),
+        );
         return;
       }
     }
-    await reconcileAllAtLaunch(container);
-    if (!_current || !await resolvedDownloadPermissionAllowed(container.read)) {
-      return;
-    }
-    await runKeepRuleCatchUp(container);
+    await _resumeSteps();
     if (!_current || !await resolvedDownloadPermissionAllowed(container.read)) {
       return;
     }
@@ -314,9 +451,49 @@ class AccountSessionStartup {
     }
   }
 
-  /// Reads whether offline is active, for the pass running now: an
-  /// activation that landed before this read is handled by this pass, so it
-  /// no longer calls for another.
+  /// Resume steps that take the download lock.
+  Future<void> _resumeSteps() async {
+    if (isAndroidNative) {
+      await container
+          .read(offlineRuntimeStorageProvider.notifier)
+          .track(
+            () => container
+                .read(backgroundDownloadControllerProvider)
+                .replayAtLaunch(),
+          );
+      if (!_current ||
+          !await resolvedDownloadPermissionAllowed(container.read)) {
+        return;
+      }
+    }
+    await reconcileAllAtLaunch(container);
+    if (!_current || !await resolvedDownloadPermissionAllowed(container.read)) {
+      return;
+    }
+    // Downloads that started meanwhile, such as ones these steps queued, make
+    // the catch-up wait for the run to end. It waits on its own then: holding
+    // this pass that long would hold back every later one, such as the
+    // re-verification after an address switch.
+    if (isAndroidNative &&
+        await container
+            .read(backgroundDownloadControllerProvider)
+            .serviceRunning) {
+      if (!_current) return;
+      unawaited(
+        runKeepRuleCatchUp(container).catchError((Object error) {
+          if (_current) _logPass('catch-up failed cause=${error.runtimeType}');
+        }),
+      );
+      return;
+    }
+    await runKeepRuleCatchUp(container);
+  }
+
+  void _logPass(String event) => recordDiagnostic(
+    '[${DateTime.now().toIso8601String()}] account-startup: $event\n',
+  );
+
+  /// Records the pass's offline-state read so earlier activations do not schedule another pass.
   bool _offlineActiveNow() {
     _offlineActivationPending = false;
     return container.read(offlineActiveProvider);
@@ -354,7 +531,7 @@ class AccountSessionStartup {
   }
 
   void _syncNotifications() {
-    if (!_current) return;
+    if (!isAndroidNative || !_current) return;
     unawaited(
       Future<void>.sync(
         () => container.read(notificationsControllerProvider).sync(),

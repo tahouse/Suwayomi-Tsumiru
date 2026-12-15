@@ -1,7 +1,6 @@
 part of '../router_config.dart';
 
-//
-class MangaRoute extends GoRouteData with $MangaRoute {
+class MangaRoute extends DetailShellRouteData with $MangaRoute {
   const MangaRoute({required this.mangaId, this.categoryId});
   final int mangaId;
   final int? categoryId;
@@ -11,7 +10,7 @@ class MangaRoute extends GoRouteData with $MangaRoute {
       MangaDetailsScreen(mangaId: mangaId, categoryId: categoryId);
 }
 
-class RecommendsRoute extends GoRouteData with $RecommendsRoute {
+class RecommendsRoute extends DetailShellRouteData with $RecommendsRoute {
   const RecommendsRoute({required this.mangaId, this.mangaTitle});
   final int mangaId;
   final String? mangaTitle;
@@ -21,7 +20,8 @@ class RecommendsRoute extends GoRouteData with $RecommendsRoute {
       RecommendsScreen(mangaId: mangaId, mangaTitle: mangaTitle);
 }
 
-class RecommendsBrowseRoute extends GoRouteData with $RecommendsBrowseRoute {
+class RecommendsBrowseRoute extends DetailShellRouteData
+    with $RecommendsBrowseRoute {
   const RecommendsBrowseRoute({
     required this.mangaId,
     required this.providerName,
@@ -34,7 +34,7 @@ class RecommendsBrowseRoute extends GoRouteData with $RecommendsBrowseRoute {
       RecommendsBrowseScreen(mangaId: mangaId, providerName: providerName);
 }
 
-class LibraryUpdateErrorsRoute extends GoRouteData
+class LibraryUpdateErrorsRoute extends DetailShellRouteData
     with $LibraryUpdateErrorsRoute {
   const LibraryUpdateErrorsRoute();
   @override
@@ -126,15 +126,33 @@ class _ReaderRouteTransition extends ConsumerWidget {
   }
 }
 
-class GlobalSearchRoute extends GoRouteData with $GlobalSearchRoute {
-  const GlobalSearchRoute({this.query});
+class GlobalSearchRoute extends DetailShellRouteData with $GlobalSearchRoute {
+  const GlobalSearchRoute({this.query, this.fromSuggestion = false});
   final String? query;
+  final bool fromSuggestion;
 
-  static final $parentNavigatorKey = _quickOpenNavigatorKey;
+  @override
+  Widget build(BuildContext context, GoRouterState state) => GlobalSearchScreen(
+    key: ValueKey(query),
+    initialQuery: query,
+    fromSuggestion: fromSuggestion,
+  );
+}
+
+class GlobalSearchSourceRoute extends DetailShellRouteData
+    with $GlobalSearchSourceRoute {
+  const GlobalSearchSourceRoute({required this.sourceId, this.query});
+  final String sourceId;
+  final String? query;
 
   @override
   Widget build(BuildContext context, GoRouterState state) =>
-      GlobalSearchScreen(key: ValueKey(query), initialQuery: query);
+      SourceMangaListScreen(
+        key: ValueKey('$sourceId-${SourceType.SEARCH}'),
+        sourceId: sourceId,
+        sourceType: SourceType.SEARCH,
+        initialQuery: query,
+      );
 }
 
 @TypedGoRoute<UpcomingRoute>(path: Routes.upcoming)
@@ -143,9 +161,25 @@ class UpcomingRoute extends GoRouteData with $UpcomingRoute {
 
   static final $parentNavigatorKey = rootNavigatorKey;
 
+  Widget get _screen => const UpcomingScreen();
+
   @override
   Widget build(BuildContext context, GoRouterState state) =>
-      const UpcomingScreen();
+      DetailNavigationShellScreen(child: _screen);
+
+  @override
+  Page<void> buildPage(BuildContext context, GoRouterState state) =>
+      context.usesDesktopShell
+      ? CustomTransitionPage<void>(
+          key: state.pageKey,
+          opaque: false,
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          transitionsBuilder: (context, animation, secondaryAnimation, child) =>
+              child,
+          child: _screen,
+        )
+      : detailNavigationPage(context, state, _screen);
 }
 
 @TypedGoRoute<OnboardingRoute>(path: Routes.onboarding)

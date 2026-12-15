@@ -4,19 +4,24 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../constants/app_sizes.dart';
 import '../../../../routes/router_config.dart';
 import '../../../../utils/extensions/custom_extensions.dart';
+import '../../../../widgets/cover_row_section.dart';
+import '../../../../widgets/desktop/desktop_top_bar.dart';
 import '../../../../widgets/emoticons.dart';
+import '../../../../widgets/shell/detail_navigation_shell_screen.dart';
+import '../../../settings/presentation/appearance/widgets/grid_cover_width_slider/grid_cover_width_slider.dart';
 import '../../data/recommendations/recommendation_provider.dart';
 import '../../data/recommendations/recommendation_repository.dart';
 import 'recommendation_card.dart';
+import 'recommendation_error_message.dart';
+import 'recommendation_loading.dart';
 
-/// Komikku's RecommendsScreen: "Similar to {title}", one section per provider,
-/// each loading, erroring, and emptying on its own.
 class RecommendsScreen extends ConsumerWidget {
   const RecommendsScreen({super.key, required this.mangaId, this.mangaTitle});
 
@@ -26,27 +31,28 @@ class RecommendsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final setup = ref.watch(recommendationSetupProvider(mangaId));
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          mangaTitle != null
-              ? context.l10n.similarTo(mangaTitle!)
-              : context.l10n.recommendations,
-        ),
-      ),
+    final topBar = showsMergedTopBar(context);
+    final title = Text(
+      mangaTitle != null
+          ? context.l10n.similarTo(mangaTitle!)
+          : context.l10n.recommendations,
+    );
+    final scaffold = Scaffold(
+      appBar: topBar
+          ? null
+          : AppBar(
+              leading: detailNavigationBackButton(context),
+              title: title,
+            ),
       body: setup.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
+        loading: () => const RecommendationLoading(),
         error: (_, _) => Emoticons(title: context.l10n.errorSomethingWentWrong),
         data: (value) {
           final providers = value?.providers ?? const [];
           if (providers.isEmpty) {
             return Emoticons(title: context.l10n.noRecommendationsForTitle);
           }
-          // Komikku shows every applicable provider — each renders its own
-          // results, "No results found", or error; sections never drop out.
-          // Sink sources that resolved empty or errored below ones with results
-          // (still-loading stay in the middle); keep original order within a
-          // rank, and key each section so a reorder doesn't reload it.
+          // Keep empty/error sections, rank results first, and preserve keys so reordering cannot reload providers.
           int rankOf(RecommendationProvider p) {
             final recs = ref.watch(
               providerRecommendationsProvider(mangaId, p.key),
@@ -75,6 +81,12 @@ class RecommendsScreen extends ConsumerWidget {
         },
       ),
     );
+    return titleTopBarSlot(
+      topBar: topBar,
+      leading: detailNavigationBackButton(context),
+      title: title,
+      child: scaffold,
+    );
   }
 }
 
@@ -93,61 +105,71 @@ class _ProviderSection extends ConsumerWidget {
     final recs = ref.watch(
       providerRecommendationsProvider(mangaId, provider.key),
     );
+    Widget section({
+      int? itemCount,
+      IndexedWidgetBuilder? itemBuilder,
+      Widget? child,
+    }) => CoverRowSection(
+      title: provider.name,
+      subtitle: provider.category,
+      onSeeAll: () => RecommendsBrowseRoute(
+        mangaId: mangaId,
+        providerName: provider.key,
+      ).push(context),
+      padding: context.usesDesktopShell
+          ? EdgeInsets.zero
+          : const EdgeInsets.symmetric(horizontal: 16),
+      height: 200,
+      itemCount: itemCount,
+      itemBuilder: itemBuilder,
+      separatorBuilder: (_, _) => const SizedBox(width: 8),
+      itemMargin: 0,
+      child: child,
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        InkWell(
-          onTap: () => RecommendsBrowseRoute(
-            mangaId: mangaId,
-            providerName: provider.key,
-          ).push(context),
-          child: Padding(
-            padding: KEdgeInsets.h16v8.size,
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(provider.name, style: context.textTheme.titleMedium),
-                      Text(
-                        provider.category,
-                        style: context.textTheme.bodySmall?.copyWith(
-                          color: context.theme.hintColor,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const Icon(Icons.arrow_forward_rounded),
-              ],
+        recs.when(
+          loading: () => section(
+            child: const SizedBox(
+              height: 200,
+              child: RecommendationLoading(),
             ),
           ),
-        ),
-        recs.when(
-          loading: () => const SizedBox(
-            height: 200,
-            child: Center(child: CircularProgressIndicator()),
-          ),
-          error: (e, _) => _SectionMessage(
-            e is RecommendationUnavailableOnWeb
-                ? context.l10n.recommendationsUnavailableWeb
-                : e is RecommendationHttpException
-                ? context.l10n.httpErrorCheckWebView(e.statusCode)
-                : context.l10n.errorSomethingWentWrong,
+          error: (e, _) => section(
+            child: _SectionMessage(
+              recommendationErrorMessage(context, e, provider.name),
+            ),
           ),
           data: (list) => list.isEmpty
-              ? _SectionMessage(context.l10n.noResultFound)
-              : SizedBox(
-                  height: 200,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
+              ? section(child: _SectionMessage(context.l10n.noResultFound))
+              : context.usesDesktopShell
+              ? section(
+                  child: GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    padding: EdgeInsets.zero,
+                    gridDelegate: MangaCoverGridDelegate(
+                      minCrossAxisExtent:
+                          ref.watch(gridMinWidthProvider) ??
+                          defaultGridCoverMinWidth(context),
+                      titleExtent: kRecommendsTitleExtent,
+                      coverInset: 0,
+                      mainAxisSpacing: 12,
+                      crossAxisSpacing: 8,
+                    ),
                     itemCount: list.length,
-                    separatorBuilder: (_, _) => const SizedBox(width: 8),
-                    itemBuilder: (context, i) =>
-                        RecommendationCard(rec: list[i]),
+                    itemBuilder: (context, i) => LayoutBuilder(
+                      builder: (context, constraints) => RecommendationCard(
+                        rec: list[i],
+                        width: constraints.maxWidth,
+                      ),
+                    ),
                   ),
+                )
+              : section(
+                  itemCount: list.length,
+                  itemBuilder: (context, i) => RecommendationCard(rec: list[i]),
                 ),
         ),
         const SizedBox(height: 8),
@@ -156,8 +178,6 @@ class _ProviderSection extends ConsumerWidget {
   }
 }
 
-/// Komikku's per-section empty/error state: a centered info icon over a short
-/// message, in place of the cover row.
 class _SectionMessage extends StatelessWidget {
   const _SectionMessage(this.text);
 
@@ -166,12 +186,12 @@ class _SectionMessage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 32, horizontal: 16),
+      padding: const EdgeInsets.symmetric(vertical: 32),
       child: Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.info_outline_rounded, color: context.theme.hintColor),
+            Icon(FluentIcons.info_24_regular, color: context.theme.hintColor),
             const SizedBox(height: 8),
             Text(
               text,

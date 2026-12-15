@@ -6,11 +6,12 @@
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_android_volume_keydown/flutter_android_volume_keydown.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/legacy.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../constants/db_keys.dart';
 import '../../../../../constants/enum.dart';
@@ -19,8 +20,10 @@ import '../../../../../routes/router_config.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../utils/motion/reduce_motion.dart';
 import '../../../../../widgets/popup_widgets/radio_list_popup.dart';
+import '../../../../../widgets/side_inset_safe_area.dart';
 import '../../../../settings/presentation/reader/widgets/reader_force_horizontal_seekbar_tile/reader_force_horizontal_seekbar_tile.dart';
 import '../../../../settings/presentation/reader/widgets/reader_general_prefs/reader_general_prefs.dart';
+import '../../../../settings/presentation/reader/widgets/reader_ignore_safe_area_tile/reader_ignore_safe_area_tile.dart';
 import '../../../../settings/presentation/reader/widgets/reader_initial_overlay_tile/reader_initial_overlay_tile.dart';
 import '../../../../settings/presentation/reader/widgets/reader_invert_tap_tile/reader_invert_tap_tile.dart';
 import '../../../../settings/presentation/reader/widgets/reader_last_page_swipe_tile/reader_last_page_swipe_tile.dart';
@@ -39,6 +42,8 @@ import '../../../domain/manga/manga_model.dart';
 import '../../manga_details/controller/manga_details_controller.dart';
 import '../controller/auto_scroll_controller.dart';
 import '../controller/reader_controller.dart';
+import '../controller/reader_settings_model.dart';
+import '../utils/koreader_progress_actions.dart';
 import '../utils/last_page_swipe_utils.dart';
 import '../utils/reader_mode_kind.dart';
 import 'chrome/reader_chrome.dart';
@@ -71,9 +76,7 @@ class ReaderInputCallbacks {
 
   final VoidCallback onTap;
 
-  /// Null when nothing consumes a long press. The recognizers are then never
-  /// registered, so a slow tap stays a tap instead of losing the gesture arena
-  /// to a handler that would have done nothing with it.
+  /// Null omits long-press recognition so slow taps are not stolen by a no-op handler.
   final ValueChanged<Offset>? onLongPressStart;
   final ValueChanged<Offset>? onLongPressMoveUpdate;
   final VoidCallback? onLongPressEnd;
@@ -86,9 +89,7 @@ class ReaderInputCallbacks {
   final TapInvert tapInvert;
   final bool smallerTapZones;
 
-  /// Whether an adjacent chapter exists to move to — lets the paged viewport
-  /// decide before animating, so it doesn't slide a page fully off-screen only
-  /// to bounce back when there's no chapter there.
+  /// Check adjacency before animating so a missing chapter cannot cause a full-page turn then bounce.
   final bool Function() hasNextBoundary;
   final bool Function() hasPreviousBoundary;
 }
@@ -112,8 +113,9 @@ class ReaderInputScope extends InheritedWidget {
 
 bool _noBoundaryNavigation() => false;
 
-/// Whether the reader chrome is on screen. Public so the long strip can hold
-/// auto-scroll while it is up.
+// Matches Mihon's readerHideThreshold LOW.
+const double _kHideMenuOnScrollThreshold = 31;
+
 final readerChromeVisibleProvider = StateProvider.autoDispose<bool?>((Ref ref) {
   final link = ref.keepAlive();
   Timer? timer;
@@ -158,6 +160,7 @@ class ReaderWrapper extends HookConsumerWidget {
     this.spreadPageIndexes,
     this.effectiveReaderMode,
     this.handlesOwnChapterNavigation = false,
+    this.viewportJumpSignal,
   });
   final Widget child;
   final MangaDto manga;
@@ -165,8 +168,8 @@ class ReaderWrapper extends HookConsumerWidget {
   final ValueChanged<int> onChanged;
   final VoidCallback onPrevious;
   final VoidCallback onNext;
-  final VoidCallback? onViewportScrollForward;
-  final VoidCallback? onViewportScrollBackward;
+  final bool Function()? onViewportScrollForward;
+  final bool Function()? onViewportScrollBackward;
   final VoidCallback? onToggleAutoScroll;
   final VoidCallback? onAutoScrollFaster;
   final VoidCallback? onAutoScrollSlower;
@@ -185,11 +188,9 @@ class ReaderWrapper extends HookConsumerWidget {
   final List<int>? spreadPageIndexes;
   final ReaderMode? effectiveReaderMode;
 
-  /// When true the child (a multi-chapter host) crosses chapter boundaries
-  /// itself inside one continuous pager, so the reading-flow boundary must NOT
-  /// `pushReplacement` a fresh chapter — it falls through to the child's
-  /// onNext/onPrevious instead.
+  /// Multi-chapter hosts own boundary navigation; fall through to their callbacks instead of pushReplacement.
   final bool handlesOwnChapterNavigation;
+  final ValueListenable<int>? viewportJumpSignal;
 
   bool _shouldUseVerticalTransition(ReaderMode readerMode) {
     switch (readerMode) {
@@ -211,6 +212,47 @@ class ReaderWrapper extends HookConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final localSync = ref.watch(
+      localKoSyncProgressProvider(chapterId: chapter.id),
+    );
+    final handledSync = useRef(<int>{});
+    final conflict = chapterPages.syncConflict;
+    final localConflict = localSync.value?.syncConflict;
+    final pulledChapter = localSync.value?.chapter;
+    useEffect(() {
+      if ((conflict == null &&
+              localConflict == null &&
+              pulledChapter == null) ||
+          handledSync.value.contains(chapter.id)) {
+        return null;
+      }
+      handledSync.value.add(chapter.id);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!context.mounted) return;
+        if (conflict == null &&
+            localConflict == null &&
+            pulledChapter != null) {
+          final count = chapterPages.pages.length;
+          if (count > 0) {
+            onChanged(pulledChapter.user.lastPageRead.clamp(0, count - 1));
+          }
+          ref.invalidate(chapterProvider(chapterId: chapter.id));
+          return;
+        }
+        unawaited(
+          applyKoSyncConflict(
+            context: context,
+            ref: ref,
+            chapter: chapter,
+            remotePage: conflict?.remotePage ?? localConflict!.remotePage,
+            deviceName: conflict?.deviceName ?? localConflict!.deviceName,
+            pageCount: chapterPages.pages.length,
+            onJump: onChanged,
+          ),
+        );
+      });
+      return null;
+    }, [chapter.id, conflict, localConflict, pulledChapter]);
     final nextPrevChapterPair = ref.watch(
       getNextAndPreviousChaptersProvider(
         mangaId: manga.id,
@@ -220,11 +262,7 @@ class ReaderWrapper extends HookConsumerWidget {
     );
     final invertTap = ref.watch(invertTapProvider).ifNull();
 
-    // Webtoon (vertical) normally uses the vertical side seek bar, but on a phone
-    // in landscape there's no vertical room for it to be usable — fall back to
-    // the standard horizontal bottom bar. Two General-tab prefs
-    // adjust the chain: force-horizontal wins everywhere; the landscape
-    // sub-toggle keeps the side seekbar on a landscape phone.
+    // Use horizontal seeking on landscape phones unless overridden; force-horizontal always wins.
     final screenSize = MediaQuery.sizeOf(context);
     final isLandscapePhone =
         screenSize.shortestSide < 600 && screenSize.width > screenSize.height;
@@ -238,8 +276,6 @@ class ReaderWrapper extends HookConsumerWidget {
         scrollDirection == Axis.vertical &&
         !forceHorizontalSeekbar &&
         (!isLandscapePhone || landscapeVerticalSeekbar);
-    // Exactly one seekbar: whenever the side seekbar is out, the horizontal
-    // bottom one serves (paged, landscape fallback, forced horizontal).
     final useBottomSeekBar = !showSideSeekBar;
 
     final bool volumeTap = ref.watch(volumeTapProvider).ifNull();
@@ -259,8 +295,6 @@ class ReaderWrapper extends HookConsumerWidget {
     final visibility = useState(
       sessionVisibility ?? ref.read(readerInitialOverlayProvider).ifNull(),
     );
-    // Komikku-style utils bar (auto-scroll control): starts collapsed each
-    // reader open, unlike chrome visibility which persists across chapters.
     final utilsBarExpanded = useState(false);
     final mangaReaderPadding = useState(
       manga.metaData.readerPadding ?? localMangaReaderPadding,
@@ -271,8 +305,6 @@ class ReaderWrapper extends HookConsumerWidget {
     final mangaReaderNavigationLayout =
         manga.metaData.readerNavigationLayout ??
         ReaderNavigationLayout.defaultNavigation;
-    // Per-series 4-value tap-invert; null lets the layout fall back to the
-    // global compat value (new key ?? legacy bool).
     final mangaTapInvert = manga.metaData.readerTapInvert;
 
     final defaultReaderMode = ref.watch(readerModeKeyProvider);
@@ -410,12 +442,6 @@ class ReaderWrapper extends HookConsumerWidget {
       ],
     );
 
-    // NOTE: The visibility→SystemUiMode transition is now driven by
-    // ReaderChrome's AnimationController status listener (Inc-1), not here.
-    // edgeToEdge is requested when the controller starts going forward;
-    // immersiveSticky is requested when it reaches dismissed — so the OS bars
-    // move *with* the animated Material bars rather than snapping at t=0 (C1).
-    // reader_screen.dart's mount/unmount immersive effect is left untouched.
 
     final canSwipeAcrossChapterBoundary =
         lastPageSwipeEnabled || readerSwipeChapterToggle;
@@ -439,9 +465,7 @@ class ReaderWrapper extends HookConsumerWidget {
         return;
       }
       gapConfirmationPending.value = true;
-      // Timers keep running behind modal routes. Stop both paged auto-advance
-      // and continuous auto-scroll before asking; the reader can restart them
-      // explicitly after deciding, without changing position behind Cancel.
+      // Stop auto-motion before modal prompts because timers keep running behind routes.
       ref.read(autoScrollActiveProvider.notifier).stop();
       unawaited(() async {
         try {
@@ -473,10 +497,7 @@ class ReaderWrapper extends HookConsumerWidget {
       return true;
     }
 
-    // openAtEnd belongs to backward boundary crossings, where the reader is
-    // still moving through the story and the last page is the next thing they
-    // should see. An explicit "previous chapter" command resumes that chapter
-    // instead, matching Komikku's loadPreviousChapter.
+    // Backward boundary crossings use openAtEnd; explicit previous-chapter commands resume saved progress.
     bool pushPreviousChapter({
       bool openAtEnd = false,
       bool visualTransitionShown = false,
@@ -502,8 +523,6 @@ class ReaderWrapper extends HookConsumerWidget {
     }
 
     bool tryNextChapter() {
-      // Host owns in-window chapter crossing: don't push a fresh route; let the
-      // reading-flow boundary fall through to the child's controller.
       if (handlesOwnChapterNavigation) return false;
       if (!canSwipeAcrossChapterBoundary) return false;
       return pushNextChapter(
@@ -565,18 +584,31 @@ class ReaderWrapper extends HookConsumerWidget {
       ],
     );
 
+    final onAdvanceNext = useCallback(() {
+      if (gapConfirmationPending.value) return;
+      if (!(onViewportScrollForward?.call() ?? false)) onReaderNext();
+    }, [onViewportScrollForward, onReaderNext]);
+
+    final onAdvancePrevious = useCallback(() {
+      if (gapConfirmationPending.value) return;
+      if (!(onViewportScrollBackward?.call() ?? false)) onReaderPrevious();
+    }, [onViewportScrollBackward, onReaderPrevious]);
+
+    // Latest advance callbacks without resubscribing the volume stream every build.
+    final advanceNextRef = useRef(onAdvanceNext);
+    advanceNextRef.value = onAdvanceNext;
+    final advancePreviousRef = useRef(onAdvancePrevious);
+    advancePreviousRef.value = onAdvancePrevious;
+
     final onNextChapter = useCallback(() {
       pushNextChapter();
     }, [nextPrevChapterPair, manga.id, resolvedReaderMode]);
 
-    // Feeds _BoundarySwipeDetector only: every call site is an overscroll past
-    // the first page, which is a backward crossing rather than a command.
     final onPreviousChapter = useCallback(() {
       pushPreviousChapter(openAtEnd: true);
     }, [nextPrevChapterPair, manga.id, resolvedReaderMode]);
 
-    // Managed (not autofocus) so re-requesting focus after the settings
-    // sheet closes (below) has a node to hand it back to.
+    // Keep a managed focus node to restore focus after settings dismissal.
     final readerFocusNode = useFocusNode(debugLabel: 'reader-scroll');
     useEffect(() {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -588,39 +620,58 @@ class ReaderWrapper extends HookConsumerWidget {
       return null;
     }, const []);
 
+    // No subscription while the menu is open, so Android handles the keys.
     useEffect(() {
       StreamSubscription<HardwareButton>? subscription;
-      if (volumeTap) {
+      if (volumeTap && !visibility.value) {
         subscription = FlutterAndroidVolumeKeydown.stream.listen(
           (event) => (switch (event) {
             HardwareButton.volume_up =>
-              volumeTapInvert ? onReaderNext() : onReaderPrevious(),
+              volumeTapInvert
+                  ? advanceNextRef.value()
+                  : advancePreviousRef.value(),
             HardwareButton.volume_down =>
-              volumeTapInvert ? onReaderPrevious() : onReaderNext(),
+              volumeTapInvert
+                  ? advancePreviousRef.value()
+                  : advanceNextRef.value(),
           }),
         );
       }
       return () => subscription?.cancel();
-    }, [volumeTap, volumeTapInvert, onReaderNext, onReaderPrevious]);
+    }, [volumeTap, volumeTapInvert, visibility.value]);
 
+    final backgroundColor =
+        (ref.watch(readerBackgroundColorKeyProvider) ??
+                DBKeys.readerBackgroundColor.initial as ReaderBackgroundColor)
+            .color(context);
     return Theme(
       data: context.theme.copyWith(
-        bottomSheetTheme: const BottomSheetThemeData(
+        bottomSheetTheme: context.theme.bottomSheetTheme.copyWith(
           backgroundColor: Colors.transparent,
           elevation: 0,
         ),
       ),
       child: Scaffold(
-        // Reader background pref; default black.
-        backgroundColor:
-            (ref.watch(readerBackgroundColorKeyProvider) ??
-                    DBKeys.readerBackgroundColor.initial
-                        as ReaderBackgroundColor)
-                .color(context),
+        backgroundColor: backgroundColor,
         extendBodyBehindAppBar: true,
         extendBody: true,
         body: Stack(
           children: [
+            // iPhone Duo's cover screen: paint the side status column like
+            // the page surround, or give it to the page when the reader
+            // ignores the safe area. Positioned, so the Stack keeps sizing
+            // to its positioned children.
+            Positioned(
+              width: 0,
+              height: 0,
+              child: SideInsetStyler(
+                style: SideInsetStyle(
+                  fill: backgroundColor,
+                  drawUnder: ref.watch(readerIgnoreSafeAreaProvider).ifNull(),
+                ),
+                child: const SizedBox.shrink(),
+              ),
+            ),
             Positioned.fill(
               child: Shortcuts.manager(
                 manager: readerShortcutManager(
@@ -632,11 +683,11 @@ class ReaderWrapper extends HookConsumerWidget {
                   actions: {
                     PreviousScrollIntent: CallbackAction<PreviousScrollIntent>(
                       onInvoke: (intent) =>
-                          invertTap ? onReaderNext() : onReaderPrevious(),
+                          invertTap ? onAdvanceNext() : onAdvancePrevious(),
                     ),
                     NextScrollIntent: CallbackAction<NextScrollIntent>(
                       onInvoke: (intent) =>
-                          invertTap ? onReaderPrevious() : onReaderNext(),
+                          invertTap ? onAdvancePrevious() : onAdvanceNext(),
                     ),
                     PreviousChapterIntent:
                         CallbackAction<PreviousChapterIntent>(
@@ -657,25 +708,39 @@ class ReaderWrapper extends HookConsumerWidget {
                         return null;
                       },
                     ),
-                    // Null falls back to page nav so paged/other modes that
-                    // don't supply viewport scroll keep working. Intentionally
-                    // ignores invertTap — arrow-down always scrolls down.
+                    ToggleOffsetDoublePagesIntent:
+                        CallbackAction<ToggleOffsetDoublePagesIntent>(
+                          onInvoke: (intent) {
+                            final s = ref.read(readerSettingsModelProvider(manga.id));
+                            if (!isPagedReaderMode(resolvedReaderMode) ||
+                                !s.pageLayout.showsDoublePages(
+                                  horizontal: scrollDirection == Axis.horizontal,
+                                  landscape: context.width > context.height,
+                                  trueDualPageSpread: s.trueDualPageSpread,
+                                )) {
+                              return null;
+                            }
+                            unawaited(ref
+                                .read(readerSettingsModelProvider(manga.id).notifier)
+                                .setOffsetDoublePages(!s.offsetDoublePages));
+                            return null;
+                          },
+                        ),
+                    // Without a viewport callback, fall back to page navigation; down always means down regardless of tap inversion.
                     ViewportScrollForwardIntent:
                         CallbackAction<ViewportScrollForwardIntent>(
                           onInvoke: (intent) {
-                            (onViewportScrollForward ?? onReaderNext)();
+                            onAdvanceNext();
                             return null;
                           },
                         ),
                     ViewportScrollBackwardIntent:
                         CallbackAction<ViewportScrollBackwardIntent>(
                           onInvoke: (intent) {
-                            (onViewportScrollBackward ?? onReaderPrevious)();
+                            onAdvancePrevious();
                             return null;
                           },
                         ),
-                    // Nullable callbacks: any non-continuous vertical mode
-                    // that doesn't supply these is a safe no-op.
                     AutoScrollToggleIntent:
                         CallbackAction<AutoScrollToggleIntent>(
                           onInvoke: (intent) {
@@ -722,8 +787,7 @@ class ReaderWrapper extends HookConsumerWidget {
                             final gate = ref.read(
                               readerTapArrestsFlingProvider.notifier,
                             );
-                            // Cleared on use: only the long strip arms it, so a
-                            // stale true would swallow taps in the paged reader.
+                            // Consume and clear the fling-arrest flag so it cannot suppress a later paged-reader tap.
                             if (gate.state) {
                               gate.state = false;
                               return;
@@ -734,8 +798,8 @@ class ReaderWrapper extends HookConsumerWidget {
                           mangaId: manga.id,
                           readerScanlatorGroup: readerScanlatorGroup ?? '',
                           mangaReaderPadding: mangaReaderPadding.value,
-                          onNext: onReaderNext,
-                          onPrevious: onReaderPrevious,
+                          onNext: onAdvanceNext,
+                          onPrevious: onAdvancePrevious,
                           onNextBoundary: tryNextChapter,
                           onPreviousBoundary: tryPreviousChapter,
                           hasNextBoundary: () =>
@@ -766,6 +830,11 @@ class ReaderWrapper extends HookConsumerWidget {
                             resolvedReaderMode,
                             scrollDirection,
                             childHandlesGestures,
+                            onHideMenu: () {
+                              if (visibility.value) visibility.value = false;
+                            },
+                            hideMenuOnScroll:
+                                !isPagedReaderMode(resolvedReaderMode),
                           ),
                         ),
                       ),
@@ -774,10 +843,6 @@ class ReaderWrapper extends HookConsumerWidget {
                 ),
               ),
             ),
-            // Chrome: top bar, bottom controls, and optional side seek bar.
-            // All chrome is managed by ReaderChrome, which applies the same
-            // visibility conditional as before (still instant show/hide; the
-            // synchronized animation is a later increment).
             Positioned.fill(
               child: ReaderChrome(
                 readerScanlatorGroup: readerScanlatorGroup ?? '',
@@ -801,6 +866,7 @@ class ReaderWrapper extends HookConsumerWidget {
                 autoScrollSupported: onToggleAutoScroll != null,
                 reverseSeekBar: isRTLReaderMode(resolvedReaderMode),
                 onChanged: onChanged,
+                viewportJumpSignal: viewportJumpSignal,
                 onOpenSettings: () async {
                   await showReaderSettingsSheet(
                     context: context,
@@ -834,12 +900,17 @@ class ReaderWrapper extends HookConsumerWidget {
     VoidCallback onPreviousChapter,
     ReaderMode resolvedReaderMode,
     Axis scrollDirection,
-    bool childHandlesGestures,
-  ) {
+    bool childHandlesGestures, {
+    required VoidCallback onHideMenu,
+    required bool hideMenuOnScroll,
+  }) {
+    final Widget scrolledChild = hideMenuOnScroll
+        ? _HideMenuOnUserScroll(onHide: onHideMenu, child: child)
+        : child;
     if (childHandlesGestures ||
         !lastPageSwipeEnabled ||
         readerSwipeChapterToggle) {
-      return child;
+      return scrolledChild;
     }
 
     return _BoundarySwipeDetector(
@@ -849,7 +920,51 @@ class ReaderWrapper extends HookConsumerWidget {
       resolvedReaderMode: resolvedReaderMode,
       scrollDirection: scrollDirection,
       lastPageSwipeEnabled: lastPageSwipeEnabled,
-      child: child,
+      child: scrolledChild,
+    );
+  }
+}
+
+class _HideMenuOnUserScroll extends StatefulWidget {
+  const _HideMenuOnUserScroll({required this.onHide, required this.child});
+
+  final VoidCallback onHide;
+  final Widget child;
+
+  @override
+  State<_HideMenuOnUserScroll> createState() => _HideMenuOnUserScrollState();
+}
+
+class _HideMenuOnUserScrollState extends State<_HideMenuOnUserScroll> {
+  var _armed = false;
+  var _accum = 0.0;
+
+  @override
+  Widget build(BuildContext context) {
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        if (notification is ScrollStartNotification) {
+          // Only a finger drag arms tracking; taps, keys and auto-scrolls never set dragDetails.
+          if (notification.dragDetails != null) {
+            _armed = true;
+            _accum = 0;
+          }
+        } else if (notification is ScrollUpdateNotification) {
+          if (_armed) {
+            _accum += notification.scrollDelta?.abs() ?? 0;
+            if (_accum > _kHideMenuOnScrollThreshold) {
+              _armed = false;
+              _accum = 0;
+              widget.onHide();
+            }
+          }
+        } else if (notification is ScrollEndNotification) {
+          _armed = false;
+          _accum = 0;
+        }
+        return false;
+      },
+      child: widget.child,
     );
   }
 }
@@ -906,9 +1021,7 @@ class _BoundarySwipeDetectorState extends State<_BoundarySwipeDetector> {
 
   void _checkScrollAttemptAtBoundary(ScrollMetrics metrics) {
     if (metrics is PageMetrics) {
-      // PageView-based readers (horizontal modes). Derive the last index from
-      // the scroll extent, not the raw page count, so edge-swipe chapter nav is
-      // correct under double-page/split (item count != raw page count).
+      // Use display extent for the last index; spreads/splits make raw page count differ from item count.
       final currentPage = metrics.page?.round() ?? 0;
       final lastPageIndex = metrics.viewportDimension > 0
           ? (metrics.maxScrollExtent / metrics.viewportDimension).round()
@@ -1082,8 +1195,6 @@ class ReaderView extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final pageActionsOpen = useState(false);
 
-    // "Show actions on long tap" (default ON): long-press opens the
-    // page-actions sheet. OFF: long-press does nothing.
     final readWithLongTap =
         ref.watch(readWithLongTapProvider) ?? DBKeys.readWithLongTap.initial;
 
@@ -1123,31 +1234,16 @@ class ReaderView extends HookConsumerWidget {
       );
     }
 
-    void handleLongPressCancel() {
-      // Flag-first + canPop so this and the sheet's own dismissal can't
-      // double-pop (which trips the scope assertion) or pop the reader itself.
-      if (pageActionsOpen.value &&
-          context.mounted &&
-          ModalRoute.of(context)?.isCurrent == false &&
-          Navigator.of(context).canPop()) {
-        pageActionsOpen.value = false;
-        unawaited(Navigator.of(context).maybePop());
-      }
-    }
-
     final resolvedNavigationLayout = effectiveNavigationLayout(
       ref,
       mode: resolvedReaderMode,
       seriesOverride: mangaReaderNavigationLayout,
     );
 
-    // Komikku's showNavigationOverlayOnStart plus its new-user one-shot.
-    // Read once and held, not watched: watching would clear the flag and
-    // take the flash away in the same frame it was granted.
+    // Latch the one-shot hint at open so clearing its flag cannot remove the overlay in the same frame.
     final overlayAlways = ref.watch(showTapZonesOverlayProvider).ifNull();
     final unseenAtOpen = useRef<bool?>(null);
     unseenAtOpen.value ??= ref.read(tapZonesOverlayUnseenProvider).ifNull(true);
-    // No point spending the one-shot on a layout that draws nothing.
     final zonesAreVisible =
         resolvedNavigationLayout != ReaderNavigationLayout.disabled;
     final showZonesOnOpen =
@@ -1181,9 +1277,7 @@ class ReaderView extends HookConsumerWidget {
       content = ReaderInputScope(
         callbacks: ReaderInputCallbacks(
           onTap: toggleVisibility,
-          // Off means nobody wants the gesture, so it is never claimed.
           onLongPressStart: readWithLongTap ? handleLongPressStart : null,
-          onLongPressCancel: readWithLongTap ? handleLongPressCancel : null,
           onNext: onNext,
           onPrevious: onPrevious,
           onNextBoundary: onNextBoundary,
@@ -1202,8 +1296,6 @@ class ReaderView extends HookConsumerWidget {
         onPreviousChapterCommand: onPreviousChapterCommand,
         readerScanlatorGroup: readerScanlatorGroup,
         onTap: toggleVisibility,
-        // Null when nothing consumes it, so the recognizer is never registered
-        // and a slow tap isn't lost to the long-press arena.
         onLongPressStart: readWithLongTap
             ? (details) => handleLongPressStart(details.localPosition)
             : null,

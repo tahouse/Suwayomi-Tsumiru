@@ -4,21 +4,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../utils/extensions/custom_extensions.dart';
 import '../utils/motion/reduce_motion.dart';
 
-/// Above this many chapters, a bulk download asks for confirmation first.
 const int kBulkDownloadConfirmThreshold = 20;
 
-/// Confirms a large bulk download before it starts, so a stray tap can't
-/// silently queue hundreds of chapters (the keep-offline accident). Returns
-/// true only if the user confirms.
-///
-/// [summary] describes the target in user terms — e.g. "12 series" or
-/// "45 chapters". [toDevice] picks device-vs-server wording and icon (and is
-/// why the device case warns about storage — that's the one that bites).
+/// Returns true only on confirmation; summary names the targets and toDevice selects device wording.
 Future<bool> confirmBulkDownload(
   BuildContext context, {
   required String summary,
@@ -30,7 +24,7 @@ Future<bool> confirmBulkDownload(
         context: context,
         builder: (ctx) => AlertDialog(
           icon: Icon(
-            toDevice ? Icons.save_alt_rounded : Icons.cloud_download_outlined,
+            toDevice ? FluentIcons.arrow_circle_down_24_regular : FluentIcons.cloud_arrow_down_24_regular,
             color: cs.primary,
           ),
           title: Text(

@@ -4,16 +4,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../features/settings/presentation/incognito/incognito_mode.dart';
 import '../../utils/extensions/custom_extensions.dart';
 
-/// App-wide strip shown whenever incognito mode is on, so the state is never
-/// invisible. Tapping it turns incognito off. Renders nothing
-/// when incognito is off — and since the flag resets on restart, its absence
-/// reliably means "not incognito".
 class IncognitoBanner extends ConsumerWidget {
   const IncognitoBanner({super.key});
 
@@ -31,7 +28,7 @@ class IncognitoBanner extends ConsumerWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Icon(
-                Icons.no_accounts_rounded,
+                FluentIcons.incognito_24_filled,
                 size: 16,
                 color: scheme.onSecondaryContainer,
               ),

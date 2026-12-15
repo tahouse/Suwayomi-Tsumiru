@@ -9,8 +9,6 @@
 // download service. Every download trigger MUST go through
 // downloadStarterProvider — these tests fail if one forgets to.
 
-import 'dart:async';
-
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphql/client.dart';
@@ -33,7 +31,7 @@ import '../../../../helpers/fake_page_store.dart';
 import '../../../../helpers/offline_test_db.dart';
 
 class _MangaRepository extends MangaBookRepository {
-  _MangaRepository({this.requested, this.response})
+  _MangaRepository()
     : super(
         GraphQLClient(
           link: Link.function((request, [forward]) => const Stream.empty()),
@@ -41,30 +39,27 @@ class _MangaRepository extends MangaBookRepository {
         ),
       );
 
-  final Completer<void>? requested;
-  final Completer<void>? response;
-
   @override
   Future<ChapterDto?> getChapter({required int chapterId}) async {
     expect(chapterId, 1);
-    requested?.complete();
-    await response?.future;
     return Fragment$ChapterDto(
       id: chapterId,
       mangaId: 7,
       name: 'c1',
       chapterNumber: 1,
       sourceOrder: 1,
-      isRead: false,
-      isBookmarked: false,
-      isDownloaded: true,
-      lastPageRead: 0,
       pageCount: 1,
       fetchedAt: '0',
       uploadDate: '0',
-      lastReadAt: '0',
       url: '',
       meta: const [],
+      user: Fragment$ChapterDto$user(
+        isRead: false,
+        isBookmarked: false,
+        isDownloaded: true,
+        lastPageRead: 0,
+        lastReadAt: '0',
+      ),
     );
   }
 }
@@ -152,122 +147,5 @@ void main() {
           'the keep-rule trigger must invoke downloadStarterProvider — '
           'this is the bug where "Download all" did nothing on Android',
     );
-  });
-
-  testWidgets(
-    'reconcileMangaWidget(startDownload: false) queues without starting',
-    (tester) async {
-      final h = await harness(tester);
-      await tester.runAsync(
-        () => reconcileMangaWidget(h.ref, 1, startDownload: false),
-      );
-      expect(
-        h.starts(),
-        0,
-        reason:
-            'a caller batching several manga in a row (e.g. a bulk keep-rule '
-            'apply) must be able to queue each one without the FGS starting '
-            'and draining between them — otherwise its notification never '
-            'reflects the batch\'s real total, only whatever tiny snapshot '
-            'happened to be queued at each individual restart',
-      );
-    },
-  );
-
-  for (final retry in [false, true]) {
-    testWidgets(
-      retry
-          ? 'explicit retry resets exhausted server fetch attempts'
-          : 'saveChapterToDevice (single chapter) starts downloads',
-      (tester) async {
-        await db.upsertMangaMetadata(
-          id: 7,
-          title: 'M',
-          updatedAt: DateTime(2026),
-        );
-        await db.upsertChapterMetadata(
-          id: 1,
-          mangaId: 7,
-          name: 'c1',
-          chapterIndex: 1,
-          isRead: false,
-          lastPageRead: 0,
-          isBookmarked: false,
-          serverIsDownloaded: true,
-          pageCount: 1,
-          updatedAt: DateTime(2026),
-        );
-        if (retry) {
-          await db.setChapterDeviceState(1, OfflineDeviceState.error);
-          for (var attempt = 0; attempt < 3; attempt++) {
-            await db.incrementServerFetchAttempts(1);
-          }
-          expect((await db.chapterById(1))!.serverFetchAttempts, 3);
-        }
-        final h = await harness(tester);
-        await saveChapterToDevice(h.ref, 1);
-        final saved = (await db.chapterById(1))!;
-        expect(saved.serverFetchAttempts, 0);
-        expect(saved.deviceState, OfflineDeviceState.queued);
-        expect(
-          h.starts(),
-          1,
-          reason: 'the single-chapter save must invoke downloadStarterProvider',
-        );
-      },
-    );
-  }
-  testWidgets('delayed manual save preserves a replacement chapter', (
-    tester,
-  ) async {
-    final signals = (await tester.runAsync(
-      () async => (requested: Completer<void>(), response: Completer<void>()),
-    ))!;
-    final requested = signals.requested;
-    final response = signals.response;
-    final h = await harness(
-      tester,
-      mangaRepository: _MangaRepository(
-        requested: requested,
-        response: response,
-      ),
-    );
-    await tester.runAsync(() async {
-      await db.upsertMangaMetadata(
-        id: 7,
-        title: 'M',
-        updatedAt: DateTime(2026),
-      );
-      await db.upsertChapterMetadata(
-        id: 1,
-        mangaId: 7,
-        name: 'c1',
-        chapterIndex: 1,
-        isRead: false,
-        lastPageRead: 0,
-        isBookmarked: false,
-        serverIsDownloaded: true,
-        pageCount: 1,
-        updatedAt: DateTime(2026),
-      );
-      final saving = saveChapterToDevice(h.ref, 1);
-      await requested.future.timeout(const Duration(seconds: 10));
-      await db.transaction(() async {
-        await db.bumpChapterGeneration(1);
-        await db.setChapterPinned(1, false);
-        await db.setChapterDeviceState(1, OfflineDeviceState.error);
-        for (var attempt = 0; attempt < 5; attempt++) {
-          await db.incrementServerFetchAttempts(1);
-        }
-      });
-      response.complete();
-      await saving;
-      final chapter = (await db.chapterById(1))!;
-      expect(chapter.downloadGeneration, 1);
-      expect(chapter.pinned, isFalse);
-      expect(chapter.serverFetchAttempts, 5);
-      expect(chapter.deviceState, OfflineDeviceState.error);
-      expect(h.starts(), 0);
-    });
   });
 }

@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-/// Device-wide opt-in safety nets. Timestamp basis is downloadedAt (kept-N-days).
+/// Time eviction uses downloadedAt, not reading timestamps.
 class SafetyNetConfig {
   const SafetyNetConfig({
     required this.timeEvictEnabled,
@@ -26,8 +26,7 @@ class SafetyNetConfig {
   );
 }
 
-/// The outcome of a reconcile pass: chapters to fetch, chapters to evict, and
-/// whether the storage cap can't be met without removing pinned chapters.
+/// overCapWarning means meeting the cap would require evicting pinned chapters.
 class ReconcilePlan {
   const ReconcilePlan({
     required this.toDownload,
@@ -41,4 +40,15 @@ class ReconcilePlan {
 
   static const empty =
       ReconcilePlan(toDownload: {}, toEvict: {}, overCapWarning: false);
+}
+
+/// A read-only look at a reconcile: [effective] when a locked run would
+/// change something, [pending] when the manga has queued or running downloads.
+class ReconcilePreview {
+  const ReconcilePreview({required this.effective, required this.pending});
+
+  final bool effective;
+  final bool pending;
+
+  static const idle = ReconcilePreview(effective: false, pending: false);
 }

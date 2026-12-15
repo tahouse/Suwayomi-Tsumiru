@@ -26,82 +26,72 @@ AuthCredentialsState _credentials(String account, String token) =>
 
 void main() {
   const url = 'http://server/api/v1/manga/1/thumbnail';
-  test(
-    'same URL separates accounts and returns to stable A key after restart',
-    () {
-      final store = _Store();
-      String key(String account, AuthCredentialsStore owner) =>
-          accountImageCacheKey(
-            url,
-            authType: AuthType.uiLogin,
-            store: owner,
-            credentials: _credentials(account, 'token'),
-          );
-      expect(key('a', store), isNot(key('b', store)));
-      expect(key('a', store), key('a', _Store()));
-    },
-  );
 
-  test(
-    'token rotation does not change the account cache key or include credentials',
-    () {
-      final store = _Store();
-      final first = accountImageCacheKey(
-        '$url?token=secret-one',
-        authType: AuthType.uiLogin,
-        store: store,
-        credentials: _credentials('a', 'secret-one'),
-      );
-      final second = accountImageCacheKey(
-        '$url?token=secret-two',
-        authType: AuthType.uiLogin,
-        store: store,
-        credentials: _credentials('a', 'secret-two'),
-      );
-      expect(first, second);
-      expect(
-        first,
+  test('separates accounts and session generations, and rotation does not '
+      'change the key', () {
+    final store = _Store();
+    String key(String account, AuthCredentialsStore owner) =>
+        accountImageCacheKey(
+          url,
+          authType: AuthType.uiLogin,
+          store: owner,
+          credentials: _credentials(account, 'token'),
+        );
+    expect(key('a', store), isNot(key('b', store)));
+    // The stable A key returns after a restart.
+    expect(key('a', store), key('a', _Store()));
+
+    String sessionKey(AuthCredentialsState? credentials) =>
         accountImageCacheKey(
           url,
           authType: AuthType.uiLogin,
           store: store,
-          credentials: _credentials('a', 'secret-two'),
-        ),
-      );
-      expect(first, isNot(contains('secret')));
-      expect(first, isNot(contains('token=')));
-    },
-  );
-
-  test(
-    'unbound and changing sessions cannot reuse account or previous session keys',
-    () {
-      final store = _Store();
-      String key(AuthCredentialsState? credentials) => accountImageCacheKey(
+          credentials: credentials,
+        );
+    final bound = sessionKey(_credentials('a', 'secret'));
+    final unbound = sessionKey(null);
+    store.epoch++;
+    expect(sessionKey(null), isNot(unbound));
+    store.changing = true;
+    expect(sessionKey(_credentials('a', 'secret')), isNot(bound));
+    expect(
+      accountImageCacheKey(
         url,
         authType: AuthType.uiLogin,
-        store: store,
-        credentials: credentials,
-      );
-      final bound = key(_credentials('a', 'secret'));
-      final unbound = key(null);
-      store.epoch++;
-      expect(key(null), isNot(unbound));
-      store.changing = true;
-      expect(key(_credentials('a', 'secret')), isNot(bound));
-      expect(
-        accountImageCacheKey(
-          url,
-          authType: AuthType.uiLogin,
-          store: _Store(),
-          credentials: null,
-        ),
-        isNot(unbound),
-      );
-    },
-  );
+        store: _Store(),
+        credentials: null,
+      ),
+      isNot(unbound),
+    );
 
-  test('legacy auth preserves existing URL keys', () {
+    // Rotation does not change the key, which never includes credentials.
+    final rotated = _Store();
+    final first = accountImageCacheKey(
+      '$url?token=secret-one',
+      authType: AuthType.uiLogin,
+      store: rotated,
+      credentials: _credentials('a', 'secret-one'),
+    );
+    final second = accountImageCacheKey(
+      '$url?token=secret-two',
+      authType: AuthType.uiLogin,
+      store: rotated,
+      credentials: _credentials('a', 'secret-two'),
+    );
+    expect(first, second);
+    expect(
+      first,
+      accountImageCacheKey(
+        url,
+        authType: AuthType.uiLogin,
+        store: rotated,
+        credentials: _credentials('a', 'secret-two'),
+      ),
+    );
+    expect(first, isNot(contains('secret')));
+    expect(first, isNot(contains('token=')));
+
+    // Legacy auth preserves existing URL keys.
     for (final mode in AuthType.values.where(
       (mode) => mode != AuthType.uiLogin,
     )) {

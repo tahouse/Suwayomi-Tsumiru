@@ -4,47 +4,99 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../graphql/__generated__/schema.graphql.dart';
 import '../../../routes/router_config.dart';
 import '../../../utils/extensions/custom_extensions.dart';
+import '../../../utils/motion/reduce_motion.dart';
 import '../../../widgets/emoticons.dart';
 import '../../../widgets/server_image.dart';
 import '../../account/data/account_providers.dart';
+import '../../manga_book/presentation/manga_details/widgets/chapter_context_menu.dart';
 import '../data/offline_database.dart';
 import '../data/offline_download_providers.dart';
+import 'offline_action_confirmations.dart';
 import 'offline_settings_format.dart';
 
-/// Drill-down screen from Downloads → On device.
-///
-/// Shows all chapters with any on-device footprint for a given series, grouped
-/// into three buckets:
-///   1. Active (queued / downloading) — with live progress arcs.
-///   2. Downloaded — tap to read offline.
-///   3. Failed — with a retry button.
-///
-/// This screen reads exclusively from the local SQLite catalog and never makes
-/// a network request, so it works fully offline.
 class OfflineSeriesChaptersScreen extends ConsumerWidget {
   const OfflineSeriesChaptersScreen({
     super.key,
     required this.mangaId,
     required this.mangaTitle,
     required this.thumbnailUrl,
+    this.fallbackThumbnailUrl,
+    this.coverVersion,
+    this.fallbackCoverVersion,
   });
 
   final int mangaId;
   final String mangaTitle;
   final String? thumbnailUrl;
+  final String? fallbackThumbnailUrl;
+  final String? coverVersion;
+  final String? fallbackCoverVersion;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Row(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: thumbnailUrl != null
+                  ? ServerImage(
+                      imageUrl: thumbnailUrl!,
+                      fallbackImageUrl: fallbackThumbnailUrl,
+                      coverVersion: coverVersion,
+                      fallbackCoverVersion: fallbackCoverVersion,
+                      fit: BoxFit.cover,
+                      size: const Size(32, 42),
+                    )
+                  : const Icon(FluentIcons.book_24_regular),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    context.l10n.offlineChaptersScreenTitle,
+                    style: context.textTheme.titleMedium,
+                  ),
+                  Text(
+                    mangaTitle,
+                    style: context.textTheme.bodySmall?.copyWith(
+                      color: context.theme.colorScheme.onSurfaceVariant,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      body: OfflineSeriesChaptersBody(mangaId: mangaId),
+    );
+  }
+}
+
+class OfflineSeriesChaptersBody extends ConsumerWidget {
+  const OfflineSeriesChaptersBody({super.key, required this.mangaId});
+
+  final int mangaId;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final chaptersAsync = ref.watch(offlineChaptersForMangaProvider(mangaId));
     final chapters = chaptersAsync.value ?? const [];
 
-    // Partition chapters into three buckets.
     final active =
         chapters
             .where(
@@ -70,75 +122,31 @@ class OfflineSeriesChaptersScreen extends ConsumerWidget {
     final hasAny =
         active.isNotEmpty || downloaded.isNotEmpty || failed.isNotEmpty;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: thumbnailUrl != null
-                  ? ServerImage(
-                      imageUrl: thumbnailUrl!,
-                      fit: BoxFit.cover,
-                      size: const Size(32, 42),
-                    )
-                  : const Icon(Icons.book_outlined),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    context.l10n.offlineChaptersScreenTitle,
-                    style: context.textTheme.titleMedium,
-                  ),
-                  Text(
-                    mangaTitle,
-                    style: context.textTheme.bodySmall?.copyWith(
-                      color: context.theme.colorScheme.onSurfaceVariant,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-      body: !hasAny
-          ? Emoticons(title: context.l10n.offlineChaptersEmpty)
-          : ListView(
-              padding: const EdgeInsets.only(bottom: 16),
-              children: [
-                // ── Active (queued / downloading) ─────────────────────────
-                if (active.isNotEmpty) ...[
-                  _SectionHeader(context.l10n.offlineChaptersActiveSection),
-                  for (final ch in active) _ActiveChapterTile(chapter: ch),
-                ],
-
-                // ── Downloaded ────────────────────────────────────────────
-                if (downloaded.isNotEmpty) ...[
-                  _SectionHeader(context.l10n.offlineChaptersDownloadedSection),
-                  for (final ch in downloaded)
-                    _DownloadedChapterTile(chapter: ch, mangaId: mangaId),
-                ],
-
-                // ── Failed ────────────────────────────────────────────────
-                if (failed.isNotEmpty) ...[
-                  _SectionHeader(context.l10n.offlineChaptersErrorSection),
-                  for (final ch in failed) _FailedChapterTile(chapter: ch),
-                ],
+    return !hasAny
+        ? Emoticons(title: context.l10n.offlineChaptersEmpty)
+        : ListView(
+            padding: const EdgeInsets.only(bottom: 16),
+            children: [
+              if (active.isNotEmpty) ...[
+                _SectionHeader(context.l10n.offlineChaptersActiveSection),
+                for (final ch in active) _ActiveChapterTile(chapter: ch),
               ],
-            ),
-    );
+
+              if (downloaded.isNotEmpty) ...[
+                _SectionHeader(context.l10n.offlineChaptersDownloadedSection),
+                for (final ch in downloaded)
+                  _DownloadedChapterTile(chapter: ch, mangaId: mangaId),
+              ],
+
+              if (failed.isNotEmpty) ...[
+                _SectionHeader(context.l10n.offlineChaptersErrorSection),
+                for (final ch in failed) _FailedChapterTile(chapter: ch),
+              ],
+            ],
+          );
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Section header
-// ─────────────────────────────────────────────────────────────────────────────
 
 class _SectionHeader extends StatelessWidget {
   const _SectionHeader(this.title);
@@ -161,12 +169,7 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Active tile (queued or downloading)
-// ─────────────────────────────────────────────────────────────────────────────
 
-/// Shows a determinate progress arc for downloading chapters and a static clock
-/// icon for queued ones — consistent with [OfflineSaveButton] semantics.
 class _ActiveChapterTile extends ConsumerWidget {
   const _ActiveChapterTile({required this.chapter});
 
@@ -175,30 +178,27 @@ class _ActiveChapterTile extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isDownloading = chapter.deviceState == OfflineDeviceState.downloading;
-    // Live progress fraction — null while waiting for first page.
     final progress = ref.watch(offlineChapterProgressProvider(chapter.id));
 
     Widget leading;
     if (isDownloading) {
       leading = SizedBox(
-        width: 36,
-        height: 36,
+        width: 24,
+        height: 24,
         child: Center(
           child: SizedBox(
-            width: 20,
-            height: 20,
+            width: 24,
+            height: 24,
             child: CircularProgressIndicator(
               strokeWidth: 2.5,
-              // Spin until the first page lands.
               value: (progress == null || progress <= 0) ? null : progress,
             ),
           ),
         ),
       );
     } else {
-      // Queued — static clock.
       leading = Icon(
-        Icons.schedule_rounded,
+        FluentIcons.clock_24_regular,
         color: context.theme.colorScheme.onSurfaceVariant,
       );
     }
@@ -213,16 +213,16 @@ class _ActiveChapterTile extends ConsumerWidget {
       leading: leading,
       title: Text(chapter.name, maxLines: 2, overflow: TextOverflow.ellipsis),
       subtitle: Text(subtitle),
-      onTap: () => deleteChapterFromDevice(ref, chapter.id),
+      trailing: TextButton(
+        onPressed: () => deleteChapterFromDevice(ref, chapter.id),
+        child: Text(context.l10n.cancel),
+      ),
     );
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Downloaded tile — tap to read offline
-// ─────────────────────────────────────────────────────────────────────────────
 
-class _DownloadedChapterTile extends ConsumerWidget {
+class _DownloadedChapterTile extends HookConsumerWidget {
   const _DownloadedChapterTile({required this.chapter, required this.mangaId});
 
   final OfflineChapter chapter;
@@ -231,47 +231,163 @@ class _DownloadedChapterTile extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isRead = chapter.isRead;
+    final desktop = context.usesDesktopShell;
+    final hovered = useState(false);
+    final pointer = useRef(Offset.zero);
 
-    return ListTile(
-      leading: Icon(
-        Icons.offline_pin_rounded,
-        color: isRead
-            ? context.theme.colorScheme.onSurfaceVariant
-            : context.theme.colorScheme.primary,
+    void read() => ReaderRoute(
+      mangaId: mangaId,
+      chapterId: chapter.id,
+      showReaderLayoutAnimation: false,
+    ).push(context);
+
+    Future<void> openMenu(Offset point) async {
+      final picked = await showMenu<String>(
+        context: context,
+        position: menuAnchorForPoint(context, point),
+        shape: Theme.of(context).popupMenuTheme.shape ??
+            RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        popUpAnimationStyle: context.motionStyle,
+        items: [
+          PopupMenuItem(
+            value: 'read',
+            child: ChapterMenuRow(
+              icon: FluentIcons.book_open_24_regular,
+              label: context.l10n.offlineChapterRead,
+            ),
+          ),
+          PopupMenuItem(
+            value: 'view',
+            child: ChapterMenuRow(
+              icon: FluentIcons.book_24_regular,
+              label: context.l10n.viewManga,
+            ),
+          ),
+          const PopupMenuDivider(),
+          PopupMenuItem(
+            value: 'delete',
+            child: Row(
+              children: [
+                Icon(
+                  FluentIcons.delete_24_regular,
+                  size: 20,
+                  color: context.colorScheme.error,
+                ),
+                const SizedBox(width: 12),
+                Text(
+                  context.l10n.offlineChapterDelete,
+                  style: TextStyle(color: context.colorScheme.error),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+      if (!context.mounted) return;
+      switch (picked) {
+        case 'read':
+          read();
+        case 'view':
+          MangaRoute(mangaId: mangaId).push(context);
+        case 'delete':
+          confirmDeleteChapterFromDevice(ref, chapter.id);
+      }
+    }
+
+    final tile = LayoutBuilder(
+      builder: (context, constraints) {
+        final narrow = desktop && constraints.maxWidth < 500;
+        return ListTile(
+          leading: Icon(
+            FluentIcons.checkmark_circle_24_filled,
+            color: isRead
+                ? context.theme.colorScheme.onSurfaceVariant
+                : context.theme.colorScheme.primary,
+          ),
+          title: Text(
+            chapter.name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: isRead ? context.theme.colorScheme.onSurfaceVariant : null,
+            ),
+          ),
+          subtitle: desktop
+              ? narrow
+                    ? Text(int.tryParse(chapter.uploadDate ?? '').toDateString)
+                    : null
+              : chapter.bytes > 0
+              ? Text(
+                  formatBytes(chapter.bytes),
+                  style: TextStyle(
+                    color: context.theme.colorScheme.onSurfaceVariant,
+                  ),
+                )
+              : null,
+          trailing: desktop
+              ? Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (!narrow)
+                      Text(
+                        int.tryParse(chapter.uploadDate ?? '').toDateString,
+                        style: context.textTheme.bodySmall?.copyWith(
+                          color: context.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    if (!narrow) const SizedBox(width: 12),
+                    IgnorePointer(
+                      ignoring: !hovered.value,
+                      child: Opacity(
+                        opacity: hovered.value ? 1 : 0,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: context.l10n.offlineChapterDelete,
+                              icon: const Icon(FluentIcons.delete_24_regular),
+                              onPressed: () => confirmDeleteChapterFromDevice(
+                                ref,
+                                chapter.id,
+                              ),
+                            ),
+                            Listener(
+                              onPointerDown: (event) =>
+                                  pointer.value = event.position,
+                              child: IconButton(
+                                tooltip: context.l10n.more,
+                                icon: const Icon(Icons.more_vert),
+                                onPressed: () => openMenu(pointer.value),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              : IconButton(
+                  tooltip: context.l10n.offlineChapterDelete,
+                  icon: const Icon(FluentIcons.delete_24_regular),
+                  onPressed: () =>
+                      confirmDeleteChapterFromDevice(ref, chapter.id),
+                ),
+          onTap: read,
+        );
+      },
+    );
+    if (!desktop) return tile;
+    return MouseRegion(
+      onEnter: (_) => hovered.value = true,
+      onExit: (_) => hovered.value = false,
+      child: GestureDetector(
+        onSecondaryTapDown: (event) => openMenu(event.globalPosition),
+        child: tile,
       ),
-      title: Text(
-        chapter.name,
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(
-          color: isRead ? context.theme.colorScheme.onSurfaceVariant : null,
-        ),
-      ),
-      subtitle: chapter.bytes > 0
-          ? Text(
-              formatBytes(chapter.bytes),
-              style: TextStyle(
-                color: context.theme.colorScheme.onSurfaceVariant,
-              ),
-            )
-          : null,
-      trailing: IconButton(
-        tooltip: context.l10n.offlineChapterDelete,
-        icon: const Icon(Icons.delete_outline_rounded),
-        onPressed: () => deleteChapterFromDevice(ref, chapter.id),
-      ),
-      onTap: () => ReaderRoute(
-        mangaId: mangaId,
-        chapterId: chapter.id,
-        showReaderLayoutAnimation: false,
-      ).push(context),
     );
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Failed tile — retry button
-// ─────────────────────────────────────────────────────────────────────────────
 
 class _FailedChapterTile extends ConsumerWidget {
   const _FailedChapterTile({required this.chapter});
@@ -283,20 +399,45 @@ class _FailedChapterTile extends ConsumerWidget {
     final canDownload = ref
         .watch(settledAccountAccessProvider)
         .allows(Enum$UserPermission.DOWNLOAD_CHAPTERS);
-    return ListTile(
-      leading: Icon(
-        Icons.error_outline_rounded,
-        color: context.theme.colorScheme.error,
-      ),
-      title: Text(chapter.name, maxLines: 2, overflow: TextOverflow.ellipsis),
-      subtitle: canDownload ? null : Text(context.l10n.accountPermissionDenied),
-      trailing: TextButton.icon(
-        icon: const Icon(Icons.replay_rounded, size: 18),
+    final actions = [
+      TextButton.icon(
+        icon: const Icon(FluentIcons.replay_24_regular, size: 18),
         label: Text(context.l10n.offlineChapterRetry),
         onPressed: canDownload
             ? () => saveChapterToDevice(ref, chapter.id)
             : null,
       ),
+      PopupMenuButton<String>(
+        popUpAnimationStyle: context.motionStyle,
+        icon: const Icon(FluentIcons.more_vertical_24_regular),
+        onSelected: (_) => deleteChapterFromDevice(ref, chapter.id),
+        itemBuilder: (context) => [
+          PopupMenuItem(value: 'cancel', child: Text(context.l10n.cancel)),
+        ],
+      ),
+    ];
+    final subtitle = chapter.failureReason?.isNotEmpty == true || !canDownload
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (chapter.failureReason?.isNotEmpty == true)
+                Text(
+                  chapter.failureReason!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              if (!canDownload) Text(context.l10n.accountPermissionDenied),
+            ],
+          )
+        : null;
+    return ListTile(
+      leading: Icon(
+        FluentIcons.error_circle_24_regular,
+        color: context.theme.colorScheme.error,
+      ),
+      title: Text(chapter.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+      subtitle: subtitle,
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: actions),
     );
   }
 }

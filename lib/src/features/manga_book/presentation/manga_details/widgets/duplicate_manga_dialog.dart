@@ -3,20 +3,17 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
-//
-// Komikku-parity "possible duplicates" dialog (#118/#117 design,
-// 2026-07-24). Single mode fires on an individual add; bulk mode is the
-// paused-per-duplicate step of the multi-select add flow. The dialog never
-// navigates itself — long-press and "Show entry" report the target manga
-// via [onOpenEntry] and pop `openedEntry`; the caller navigates once the
-// dialog has closed.
+// The caller navigates after the dialog closes; [onOpenEntry] reports the target before openedEntry.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:gap/gap.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../constants/app_sizes.dart';
 import '../../../../../constants/enum.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
+import '../../../../../widgets/cover_row_section.dart';
+import '../../../../../widgets/hover_tap_target.dart';
 import '../../../../../widgets/manga_cover/grid/manga_cover_grid_tile.dart';
 import '../../../../../widgets/manga_cover/widgets/manga_badges.dart';
 import '../../../domain/manga/manga_model.dart';
@@ -26,7 +23,6 @@ enum DuplicateDialogResult {
   cancel,
   openedEntry,
   migrated,
-  // Bulk-only.
   allowAll,
   skipIt,
   skipAll,
@@ -46,31 +42,23 @@ class DuplicateMangaDialog extends StatelessWidget {
     this.bulk = false,
   });
 
-  /// The manga being added.
   final MangaDto candidate;
 
-  /// The existing library entries flagged as possible duplicates.
   final List<MangaDto> duplicates;
 
-  /// Ids (from [duplicates]) that share a tracker binding with [candidate] —
-  /// a certain match, not just a title/description heuristic.
+  /// Tracker-bound matches are certain, rather than title/description heuristics.
   final Set<int> certainIds;
 
   /// Resolves a tracker id to its display name; null renders the generic
   /// "Same tracker entry" chip instead of naming the service.
   final String? Function(int trackerId) trackerNameOf;
 
-  /// Migrates a tapped duplicate into [candidate]. Supplied in both single
-  /// and bulk mode by the caller — null only matters as a defensive
-  /// fallback (open the entry instead of migrating).
+  /// Null falls back to opening the entry instead of migrating.
   final MigrateDuplicate? onMigrate;
 
-  /// Reports which manga a long-press (or bulk's "Show entry") targeted,
-  /// called before the dialog pops `openedEntry`. The caller navigates
-  /// after the dialog closes — this dialog never pushes a route itself.
+  /// Reports the target before popping openedEntry; the caller navigates after dismissal.
   final ValueChanged<MangaDto>? onOpenEntry;
 
-  /// Bulk-add mode: adds Allow all / Skip it / Skip all / Show entry.
   final bool bulk;
 
   Future<void> _handleCardTap(BuildContext context, MangaDto duplicate) async {
@@ -103,9 +91,7 @@ class DuplicateMangaDialog extends StatelessWidget {
       title: Text(context.l10n.possibleDuplicatesTitle),
       content: SizedBox(
         width: double.maxFinite,
-        // The card row has a fixed height regardless; wrapping the whole
-        // content in a scroll view (rather than a bare Column) means a
-        // small dialog viewport scrolls instead of overflowing.
+        // Allow the fixed-height cards to scroll when the dialog viewport is small.
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -118,25 +104,22 @@ class DuplicateMangaDialog extends StatelessWidget {
                 style: context.textTheme.bodyMedium,
               ),
               const Gap(12),
-              SizedBox(
+              CoverRowSection(
+                background: context.colorScheme.surfaceContainerHigh,
                 height: 300,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  itemCount: duplicates.length,
-                  separatorBuilder: (_, _) => const Gap(8),
-                  itemBuilder: (context, index) {
-                    final duplicate = duplicates[index];
-                    return _DuplicateCard(
-                      duplicate: duplicate,
-                      candidate: candidate,
-                      isCertain: certainIds.contains(duplicate.id),
-                      trackerNameOf: trackerNameOf,
-                      onTap: () => _handleCardTap(context, duplicate),
-                      onLongPress: () =>
-                          _handleCardLongPress(context, duplicate),
-                    );
-                  },
-                ),
+                itemCount: duplicates.length,
+                itemBuilder: (context, index) {
+                  final duplicate = duplicates[index];
+                  return _DuplicateCard(
+                    duplicate: duplicate,
+                    candidate: candidate,
+                    isCertain: certainIds.contains(duplicate.id),
+                    trackerNameOf: trackerNameOf,
+                    onTap: () => _handleCardTap(context, duplicate),
+                    onLongPress: () => _handleCardLongPress(context, duplicate),
+                  );
+                },
+                separatorBuilder: (_, _) => const Gap(8),
               ),
             ],
           ),
@@ -199,10 +182,7 @@ class _DuplicateCard extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback onLongPress;
 
-  /// The tracker binding [duplicate] shares with [candidate], if any — used
-  /// only to pick which tracker name to show in the certain-match chip.
-  /// [isCertain] (computed by the matcher) is the actual gate; this is a
-  /// best-effort lookup for the label.
+  /// [isCertain] gates the match; this best-effort lookup only supplies its tracker label.
   int? get _sharedTrackerId {
     for (final node in duplicate.trackRecords.nodes) {
       final shared = candidate.trackRecords.nodes.any(
@@ -233,8 +213,7 @@ class _DuplicateCard extends StatelessWidget {
           SizedBox(
             width: _kCardWidth,
             height: 150,
-            // Loose fit let the cover shrink to the art's aspect, leaving
-            // the corner badges floating in the leftover space.
+            // Expand the cover to keep corner badges attached to the card bounds.
             child: Stack(
               fit: StackFit.expand,
               children: [
@@ -255,12 +234,12 @@ class _DuplicateCard extends StatelessWidget {
                     textColor: context.theme.colorScheme.onSecondary,
                   ),
                 ),
-                if (duplicate.unreadCount > 0)
+                if (duplicate.user.unreadCount > 0)
                   Positioned(
                     right: 4,
                     top: 4,
                     child: MangaBadge(
-                      text: '${duplicate.unreadCount}',
+                      text: '${duplicate.user.unreadCount}',
                       color: context.theme.colorScheme.primary,
                       textColor: context.theme.colorScheme.onPrimary,
                       side: BadgeSide.right,
@@ -270,43 +249,52 @@ class _DuplicateCard extends StatelessWidget {
             ),
           ),
           const Gap(4),
-          GestureDetector(
-            onTap: onTap,
-            onLongPress: onLongPress,
-            behavior: HitTestBehavior.opaque,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  duplicate.title,
-                  style: context.textTheme.titleSmall,
-                  overflow: TextOverflow.ellipsis,
-                  maxLines: 2,
-                ),
-                if (author.isNotBlank)
-                  _DetailRow(icon: Icons.person_outline_rounded, text: author!),
-                if (showArtist)
-                  _DetailRow(icon: Icons.brush_rounded, text: artist!),
-                _DetailRow(icon: status.icon, text: status.toLocale(context)),
-                if (isCertain) ...[
+          HoverTapTarget(
+            builder: (context, hovered) => GestureDetector(
+              onTap: onTap,
+              onLongPress: onLongPress,
+              behavior: HitTestBehavior.opaque,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    duplicate.title,
+                    style: context.textTheme.titleSmall?.copyWith(
+                      decoration: hovered
+                          ? TextDecoration.underline
+                          : TextDecoration.none,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 2,
+                  ),
+                  if (author.isNotBlank)
+                    _DetailRow(
+                      icon: FluentIcons.person_24_regular,
+                      text: author!,
+                    ),
+                  if (showArtist)
+                    _DetailRow(icon: FluentIcons.paint_brush_24_regular, text: artist!),
+                  _DetailRow(icon: status.icon, text: status.toLocale(context)),
+                  if (isCertain) ...[
+                    const Gap(4),
+                    _CertainChip(
+                      label: switch (trackerNameOf(_sharedTrackerId ?? -1)) {
+                        final String tracker =>
+                          context.l10n.duplicateSameTrackerEntry(tracker),
+                        null => context.l10n.duplicateSameTrackerEntryGeneric,
+                      },
+                    ),
+                  ],
                   const Gap(4),
-                  _CertainChip(
-                    label: switch (trackerNameOf(_sharedTrackerId ?? -1)) {
-                      final String tracker =>
-                        context.l10n.duplicateSameTrackerEntry(tracker),
-                      null => context.l10n.duplicateSameTrackerEntryGeneric,
-                    },
+                  Text(
+                    sourceName,
+                    style: context.textTheme.labelSmall,
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 1,
                   ),
                 ],
-                const Gap(4),
-                Text(
-                  sourceName,
-                  style: context.textTheme.labelSmall,
-                  overflow: TextOverflow.ellipsis,
-                  maxLines: 1,
-                ),
-              ],
+              ),
             ),
           ),
         ],

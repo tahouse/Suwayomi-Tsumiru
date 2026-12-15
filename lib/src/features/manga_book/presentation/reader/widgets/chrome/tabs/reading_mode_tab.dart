@@ -4,16 +4,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../../../constants/enum.dart';
 import '../../../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../../../utils/motion/reduce_motion.dart';
+import '../../../../../../../utils/theme/brand.dart';
+import '../../../../../../../widgets/compact_switch.dart';
 import '../../../../../../settings/presentation/reader/widgets/long_strip_width_limit_slider/long_strip_width_limit_slider.dart';
 import '../../../../../../settings/presentation/reader/widgets/reader_auto_webtoon_mode/reader_auto_webtoon_mode.dart';
 import '../../../../../../settings/presentation/reader/widgets/reader_mode_tile/reader_mode_tile.dart';
 import '../../../../../../settings/presentation/reader/widgets/reader_padding_slider/reader_padding_slider.dart';
+import '../../../../../../settings/presentation/reader/widgets/reader_page_gap_slider/reader_page_gap_slider.dart';
 import '../../../../manga_details/controller/manga_details_controller.dart';
 import '../../../controller/auto_webtoon.dart';
 import '../../../controller/reader_mode_adapter.dart';
@@ -21,8 +24,6 @@ import '../../../controller/reader_settings_model.dart';
 import '../../../utils/reader_mode_kind.dart';
 import 'int_slider_tile.dart';
 
-/// Reading-mode tab: chip rows for the common settings,
-/// then a paged / long-strip section swapped on the resolved mode.
 class ReadingModeTab extends ConsumerWidget {
   const ReadingModeTab({
     super.key,
@@ -35,14 +36,10 @@ class ReadingModeTab extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // The settings under the "For this series" heading are
-    // ALWAYS per-manga overrides; the viewer/global settings below are global
-    // defaults. There is no scope toggle.
+    // Settings under "For this series" always write per-manga overrides.
     const perSeries = true;
     final settings = ref.watch(readerSettingsModelProvider(mangaId));
     final model = ref.read(readerSettingsModelProvider(mangaId).notifier);
-    // Same resolution as reader_screen: auto-detect, then the series' mode,
-    // then the app-wide default.
     final manga = ref.watch(mangaWithIdProvider(mangaId: mangaId)).value;
     final autoMode = manga == null
         ? null
@@ -52,24 +49,20 @@ class ReadingModeTab extends ConsumerWidget {
             genres: manga.genre,
             sourceName: manga.source?.name,
           );
-    final resolvedMode = autoMode ??
+    final resolvedMode =
+        autoMode ??
         (settings.readerMode == ReaderMode.defaultReader
             ? (ref.watch(readerModeKeyProvider) ??
-                ReaderMode.singleHorizontalRTL)
+                  ReaderMode.singleHorizontalRTL)
             : settings.readerMode);
     final isLongStrip = switch (resolvedMode) {
       ReaderMode.webtoon ||
       ReaderMode.continuousVertical ||
       ReaderMode.continuousHorizontalLTR ||
-      ReaderMode.continuousHorizontalRTL =>
-        true,
+      ReaderMode.continuousHorizontalRTL => true,
       _ => false,
     };
-    // The stored mode's chip; null for the legacy continuous-horizontal
-    // orphans, which get their own honest extra chip (§2.5).
     final storedChip = ReaderModeAdapter.toChip(settings.readerMode);
-    // Through the shared resolver, so the sheet can't disagree with the reader
-    // about whether zones are on for this mode.
     final resolvedNav = effectiveNavigationLayout(
       ref,
       mode: resolvedMode,
@@ -80,7 +73,6 @@ class ReadingModeTab extends ConsumerWidget {
     return ListView(
       primary: false,
       children: [
-        // ── For this series (per-manga overrides) ──
         _GroupHeading(context.l10n.readerForThisSeries),
         _SectionLabel(context.l10n.readerSectionReadingMode),
         _ChipRow(
@@ -90,8 +82,6 @@ class ReadingModeTab extends ConsumerWidget {
                 selected: storedChip == chip,
                 showCheckmark: false,
                 label: Text(chip.toLocale(context)),
-                // The ONLY write path for mode — orphans stay stored until a
-                // parity chip is tapped (§2.5).
                 onSelected: (_) => model.setReaderMode(
                   ReaderModeAdapter.fromChip(chip),
                   perSeries: perSeries,
@@ -129,15 +119,11 @@ class ReadingModeTab extends ConsumerWidget {
                 selected: settings.navigationLayout == layout,
                 showCheckmark: false,
                 label: Text(layout.toLocale(context)),
-                onSelected: (_) => model.setNavigationLayout(
-                  layout,
-                  perSeries: perSeries,
-                ),
+                onSelected: (_) =>
+                    model.setNavigationLayout(layout, perSeries: perSeries),
               ),
           ],
         ),
-        // Inverting tap zones is meaningless while they're disabled, so the
-        // row is hidden.
         if (resolvedNav != ReaderNavigationLayout.disabled) ...[
           _SectionLabel(context.l10n.readerSectionTapInvert),
           _ChipRow(
@@ -147,25 +133,27 @@ class ReadingModeTab extends ConsumerWidget {
                   selected: settings.tapInvert == invert,
                   showCheckmark: false,
                   label: Text(invert.toLocale(context)),
-                  onSelected: (_) => model.setTapInvert(
-                    invert,
-                    perSeries: perSeries,
-                  ),
+                  onSelected: (_) =>
+                      model.setTapInvert(invert, perSeries: perSeries),
                 ),
             ],
           ),
         ],
-        // Padding is a per-manga override too, so it lives under
-        // "For this series", not the global viewer block.
         AsyncReaderPaddingSlider(
           readerPadding: readerPadding,
           onChanged: (value) =>
               model.setSidePadding(value, perSeries: perSeries),
         ),
-        // ── Viewer defaults (global, apply to every series) ──
-        _GroupHeading(isLongStrip
-            ? context.l10n.readerGroupWebtoonViewer
-            : context.l10n.readerGroupPagerViewer),
+        if (resolvedMode == ReaderMode.continuousVertical)
+          AsyncReaderPageGapSlider(
+            value: settings.pageGap,
+            onChanged: (v) => model.setPageGap(v, perSeries: perSeries),
+          ),
+        _GroupHeading(
+          isLongStrip
+              ? context.l10n.readerGroupWebtoonViewer
+              : context.l10n.readerGroupPagerViewer,
+        ),
         AnimatedSwitcher(
           duration: context.reduceMotion
               ? Duration.zero
@@ -174,21 +162,14 @@ class ReadingModeTab extends ConsumerWidget {
               ? _LongStripSection(
                   key: const ValueKey('longStrip'),
                   mangaId: mangaId,
-                  showGapsSettings:
-                      resolvedMode == ReaderMode.continuousVertical,
                 )
-              : _PagedSection(
-                  key: const ValueKey('paged'),
-                  mangaId: mangaId,
-                ),
+              : _PagedSection(key: const ValueKey('paged'), mangaId: mangaId),
         ),
       ],
     );
   }
 }
 
-/// Paged-only settings. All fields are global
-/// prefs.
 class _PagedSection extends ConsumerWidget {
   const _PagedSection({super.key, required this.mangaId});
 
@@ -213,8 +194,6 @@ class _PagedSection extends ConsumerWidget {
               ),
           ],
         ),
-        // Zoom start is tied to landscape auto-zoom, which paged mode does not
-        // apply automatically.
         _SectionLabel(context.l10n.pageLayout),
         _ChipRow(
           children: [
@@ -241,28 +220,27 @@ class _PagedSection extends ConsumerWidget {
         ),
         IntSliderTile(
           title: context.l10n.autoAdvanceInterval,
-          valueLabel: context.l10n
-              .autoScrollSeconds(settings.autoAdvanceIntervalSeconds),
+          valueLabel: context.l10n.autoScrollSeconds(
+            settings.autoAdvanceIntervalSeconds,
+          ),
           value: settings.autoAdvanceIntervalSeconds,
           min: 1,
           max: 30,
           onChanged: model.setAutoAdvanceIntervalSeconds,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.smallerTapZones),
           value: settings.smallerTapZones,
           onChanged: model.setSmallerTapZones,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.cropBorders),
           value: settings.cropBorders,
           onChanged: model.setCropBorders,
         ),
-        // Landscape auto-zoom stays out of paged mode; wide manga spreads
-        // should open fitted and let the reader choose when to zoom.
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.splitWidePages),
           value: settings.dualPageSplitPaged,
@@ -274,7 +252,7 @@ class _PagedSection extends ConsumerWidget {
             value: settings.dualPageInvertPaged,
             onChanged: model.setDualPageInvertPaged,
           ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.rotateWidePagesToFit),
           value: settings.rotateWidePages,
@@ -286,49 +264,55 @@ class _PagedSection extends ConsumerWidget {
             value: settings.rotateWideInvert,
             onChanged: model.setRotateWideInvert,
           ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.animatePageTransitions),
           value: settings.animatePageTransitions,
           onChanged: model.setAnimatePageTransitions,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.invertDoublePages),
           value: settings.invertDoublePages,
           onChanged: model.setInvertDoublePages,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
+          controlAffinity: ListTileControlAffinity.trailing,
+          title: Text(context.l10n.offsetDoublePages),
+          value: settings.offsetDoublePages,
+          onChanged: model.setOffsetDoublePages,
+        ),
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.dualPageSpreadInLandscape),
           value: settings.trueDualPageSpread,
           onChanged: model.setTrueDualPageSpread,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.doubleTapToZoom),
           value: settings.pagedDoubleTapToZoom,
           onChanged: model.setPagedDoubleTapToZoom,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.pinchToZoom),
           value: settings.pagedPinchToZoom,
           onChanged: model.setPagedPinchToZoom,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.disableZoomIn),
           value: settings.disableZoomIn,
           onChanged: model.setDisableZoomIn,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.disableZoomOut),
           value: settings.pagedDisableZoomOut,
           onChanged: model.setPagedDisableZoomOut,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.navigateToPan),
           value: settings.navigateToPan,
@@ -339,17 +323,10 @@ class _PagedSection extends ConsumerWidget {
   }
 }
 
-/// Long-strip settings, incl. the legacy
-/// continuous-horizontal orphans; gaps sub-settings only for that mode.
 class _LongStripSection extends ConsumerWidget {
-  const _LongStripSection({
-    super.key,
-    required this.mangaId,
-    required this.showGapsSettings,
-  });
+  const _LongStripSection({super.key, required this.mangaId});
 
   final int mangaId;
-  final bool showGapsSettings;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -381,28 +358,30 @@ class _LongStripSection extends ConsumerWidget {
           onPercentCommitted: model.setLongStripWidthLimitPercent,
           onPxCommitted: model.setLongStripWidthLimitPx,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.smallerTapZones),
           value: settings.smallerTapZones,
           onChanged: model.setSmallerTapZones,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.cropBorders),
           value: settings.cropBordersWebtoon,
           onChanged: model.setCropBordersWebtoon,
         ),
-        SwitchListTile(
-          controlAffinity: ListTileControlAffinity.trailing,
-          title: Text(context.l10n.smoothAutoScroll),
-          value: settings.smoothAutoScroll,
-          onChanged: model.setSmoothAutoScroll,
-        ),
+        if (!BrandColors.of(context).flat)
+          CompactSwitchListTile(
+            controlAffinity: ListTileControlAffinity.trailing,
+            title: Text(context.l10n.smoothAutoScroll),
+            value: settings.smoothAutoScroll,
+            onChanged: model.setSmoothAutoScroll,
+          ),
         IntSliderTile(
           title: context.l10n.autoScrollInterval,
-          valueLabel: context.l10n
-              .autoScrollSeconds(settings.autoScrollIntervalSeconds),
+          valueLabel: context.l10n.autoScrollSeconds(
+            settings.autoScrollIntervalSeconds,
+          ),
           value: settings.autoScrollIntervalSeconds,
           min: 1,
           max: 30,
@@ -420,47 +399,35 @@ class _LongStripSection extends ConsumerWidget {
               ),
           ],
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.animatePageTransitions),
           value: settings.animatePageTransitions,
           onChanged: model.setAnimatePageTransitions,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.doubleTapToZoom),
           value: settings.longStripDoubleTapToZoom,
           onChanged: model.setLongStripDoubleTapToZoom,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.pinchToZoom),
           value: settings.longStripPinchToZoom,
           onChanged: model.setLongStripPinchToZoom,
         ),
-        SwitchListTile(
+        CompactSwitchListTile(
           controlAffinity: ListTileControlAffinity.trailing,
           title: Text(context.l10n.disableZoomOut),
           value: settings.longStripDisableZoomOut,
           onChanged: model.setLongStripDisableZoomOut,
         ),
-        // Webtoon split-wide hidden: splitting one strip page into two entries
-        // needs a page-list remap in the frozen webtoon engine; see reader.md.
-        if (showGapsSettings) ...[
-          _SectionLabel(context.l10n.readerModeChipLongStripGaps),
-          SwitchListTile(
-            controlAffinity: ListTileControlAffinity.trailing,
-            title: Text(context.l10n.cropBorders),
-            value: settings.cropBordersGaps,
-            onChanged: model.setCropBordersGaps,
-          ),
-        ],
       ],
     );
   }
 }
 
-/// Indented dependent toggle, shown only while its parent switch is ON.
 class _SubSwitchTile extends StatelessWidget {
   const _SubSwitchTile({
     required this.title,
@@ -474,7 +441,7 @@ class _SubSwitchTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SwitchListTile(
+    return CompactSwitchListTile(
       controlAffinity: ListTileControlAffinity.trailing,
       contentPadding: const EdgeInsetsDirectional.only(start: 32, end: 16),
       title: Text(title),
@@ -484,9 +451,6 @@ class _SubSwitchTile extends StatelessWidget {
   }
 }
 
-/// A top-level group header — separates the "For this
-/// series" per-manga block from the global "Viewer defaults" block so scope is
-/// unambiguous.
 class _GroupHeading extends StatelessWidget {
   const _GroupHeading(this.text);
 
@@ -505,7 +469,7 @@ class _GroupHeading extends StatelessWidget {
             text,
             style: context.theme.textTheme.titleSmall?.copyWith(
               color: context.theme.colorScheme.primary,
-              fontWeight: FontWeight.w700,
+              fontWeight: FontWeight.w600,
             ),
           ),
         ],
@@ -536,7 +500,6 @@ class _SectionLabel extends StatelessWidget {
   }
 }
 
-/// Single-select chip row.
 class _ChipRow extends StatelessWidget {
   const _ChipRow({required this.children});
 
@@ -546,11 +509,7 @@ class _ChipRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 4,
-        children: children,
-      ),
+      child: Wrap(spacing: 8, runSpacing: 4, children: children),
     );
   }
 }

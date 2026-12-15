@@ -8,7 +8,6 @@ import 'dart:convert';
 
 import '../recommendation_provider.dart';
 
-// 1:1 with exh/recs/sources/AniListPagingSource.kt.
 const _endpoint = 'https://graphql.anilist.co/';
 
 const _recFields = r'''
@@ -36,6 +35,8 @@ class AnilistProvider extends TrackerRecommendationProvider {
   String get category => 'Community recommendations';
   @override
   String get trackerKey => 'anilist';
+  @override
+  bool get supportsWeb => true;
 
   @override
   Future<List<Recommendation>> fetchById(
@@ -74,14 +75,27 @@ query Recommendations(\$search: String!) {
       body: jsonEncode({'query': query, 'variables': variables}),
     );
     if (response.statusCode != 200) {
+      try {
+        final payload = jsonDecode(response.body);
+        final errors = payload is Map ? payload['errors'] : null;
+        if (errors is List &&
+            errors.any(
+              (error) =>
+                  error is Map &&
+                  error['message'] ==
+                      'The AniList API has been temporarily disabled due to severe stability issues.',
+            )) {
+          throw const RecommendationServiceUnavailable();
+        }
+      } on FormatException {
+        // Non-JSON error pages still use the HTTP error below.
+      }
       throw RecommendationHttpException(response.statusCode);
     }
     var media = (jsonDecode(response.body)['data']?['Page']?['media']
         as List?) ??
         const [];
     if (searchFilter != null) {
-      // Komikku keeps only search hits whose own title/synonyms contain the
-      // query, dropping loose full-text matches.
       media = media.where((m) => _matches(m as Map, searchFilter)).toList();
     }
     final out = <Recommendation>[];
@@ -116,8 +130,6 @@ query Recommendations(\$search: String!) {
     return false;
   }
 
-  // AniListPagingSource.getTitle: english, then romaji if Japanese, then a
-  // synonym, then romaji if not Japanese, then native.
   String _title(Map rec) {
     final t = (rec['title'] as Map?) ?? const {};
     final english = t['english'] as String?;

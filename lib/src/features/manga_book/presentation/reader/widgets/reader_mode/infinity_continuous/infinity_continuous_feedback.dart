@@ -4,30 +4,29 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../../../utils/motion/reduce_motion.dart';
+import '../../../../../../../widgets/custom_circular_progress_indicator.dart';
 import '../../../../../domain/chapter/chapter_model.dart';
 import '../../../../../domain/chapter/missing_chapters.dart';
 import '../../../../../domain/chapter_page/chapter_page_model.dart';
 import '../../reader_chapter_gap_warning.dart';
 import 'infinity_continuous_config.dart';
 
-/// UI feedback components for infinity continuous reader mode
 class InfinityContinuousFeedback {
   const InfinityContinuousFeedback._();
 
-  /// Shows feedback when user tries to scroll past the last chapter
   static void showEndOfMangaFeedback(
     BuildContext context,
     ObjectRef<DateTime?> lastFeedbackTime,
   ) {
     final now = DateTime.now();
 
-    // Debounce to prevent spam
     if (lastFeedbackTime.value != null &&
         now.difference(lastFeedbackTime.value!) <
             InfinityContinuousConfig.feedbackCooldown) {
@@ -41,7 +40,8 @@ class InfinityContinuousFeedback {
         content: Row(
           children: [
             Icon(
-              Icons.auto_stories_rounded,
+              FluentIcons.book_open_24_regular,
+              size: 18,
               color: context.theme.colorScheme.onInverseSurface,
             ),
             const Gap(12),
@@ -65,14 +65,12 @@ class InfinityContinuousFeedback {
     );
   }
 
-  /// Shows feedback when user tries to scroll past the first chapter
   static void showStartOfMangaFeedback(
     BuildContext context,
     ObjectRef<DateTime?> lastFeedbackTime,
   ) {
     final now = DateTime.now();
 
-    // Debounce to prevent spam
     if (lastFeedbackTime.value != null &&
         now.difference(lastFeedbackTime.value!) <
             InfinityContinuousConfig.feedbackCooldown) {
@@ -86,7 +84,8 @@ class InfinityContinuousFeedback {
         content: Row(
           children: [
             Icon(
-              Icons.first_page_rounded,
+              FluentIcons.arrow_previous_24_regular,
+              size: 18,
               color: context.theme.colorScheme.onInverseSurface,
             ),
             const Gap(12),
@@ -110,7 +109,6 @@ class InfinityContinuousFeedback {
     );
   }
 
-  /// Shows feedback when loading next chapter
   static void showLoadingNextChapterFeedback(
     BuildContext context,
     String chapterName,
@@ -120,9 +118,9 @@ class InfinityContinuousFeedback {
         content: Row(
           children: [
             SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(
+              width: 18,
+              height: 18,
+              child: BusyCircularProgressIndicator(
                 strokeWidth: 2,
                 valueColor: AlwaysStoppedAnimation<Color>(
                   context.theme.colorScheme.onInverseSurface,
@@ -150,7 +148,6 @@ class InfinityContinuousFeedback {
     );
   }
 
-  /// Shows feedback when loading previous chapter
   static void showLoadingPreviousChapterFeedback(
     BuildContext context,
     String chapterName,
@@ -160,9 +157,9 @@ class InfinityContinuousFeedback {
         content: Row(
           children: [
             SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(
+              width: 18,
+              height: 18,
+              child: BusyCircularProgressIndicator(
                 strokeWidth: 2,
                 valueColor: AlwaysStoppedAnimation<Color>(
                   context.theme.colorScheme.onInverseSurface,
@@ -190,7 +187,6 @@ class InfinityContinuousFeedback {
     );
   }
 
-  /// Shows feedback when next chapter is successfully loaded
   static void showNextChapterLoadedFeedback(
     BuildContext context,
     String chapterName,
@@ -200,7 +196,7 @@ class InfinityContinuousFeedback {
         content: Row(
           children: [
             Icon(
-              Icons.check_circle_outline,
+              FluentIcons.checkmark_circle_24_regular,
               color: context.theme.colorScheme.onInverseSurface,
               size: 18,
             ),
@@ -226,7 +222,6 @@ class InfinityContinuousFeedback {
     );
   }
 
-  /// Shows feedback when previous chapter is successfully loaded
   static void showPreviousChapterLoadedFeedback(
     BuildContext context,
     String chapterName,
@@ -236,7 +231,7 @@ class InfinityContinuousFeedback {
         content: Row(
           children: [
             Icon(
-              Icons.check_circle_outline,
+              FluentIcons.checkmark_circle_24_regular,
               color: context.theme.colorScheme.onInverseSurface,
               size: 18,
             ),
@@ -262,7 +257,6 @@ class InfinityContinuousFeedback {
     );
   }
 
-  /// Shows feedback when chapter loading fails
   static void showChapterLoadFailedFeedback(
     BuildContext context,
     String chapterName, {
@@ -273,7 +267,7 @@ class InfinityContinuousFeedback {
         content: Row(
           children: [
             Icon(
-              Icons.error_outline,
+              FluentIcons.error_circle_24_regular,
               color: context.theme.colorScheme.onErrorContainer,
               size: 18,
             ),
@@ -301,7 +295,6 @@ class InfinityContinuousFeedback {
   }
 }
 
-/// Chapter separator widget for infinity continuous mode
 class InfinityContinuousChapterSeparator extends StatelessWidget {
   const InfinityContinuousChapterSeparator({
     super.key,
@@ -356,8 +349,8 @@ class InfinityContinuousChapterSeparator extends StatelessWidget {
             children: [
               Icon(
                 isChapterStart
-                    ? Icons.play_circle_outline_rounded
-                    : Icons.bookmark_border_rounded,
+                    ? FluentIcons.play_circle_24_regular
+                    : FluentIcons.bookmark_24_regular,
                 size: 32,
                 color: isChapterStart
                     ? context.theme.colorScheme.primary
@@ -369,7 +362,7 @@ class InfinityContinuousChapterSeparator extends StatelessWidget {
                   context.l10n.finished,
                   style: context.textTheme.titleMedium?.copyWith(
                     color: context.theme.colorScheme.secondary,
-                    fontWeight: FontWeight.bold,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               if (!isChapterStart) const Gap(4),
@@ -388,7 +381,7 @@ class InfinityContinuousChapterSeparator extends StatelessWidget {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Icon(
-                      Icons.celebration_rounded,
+                      FluentIcons.trophy_24_regular,
                       size: 16,
                       color: context.theme.colorScheme.secondary,
                     ),
@@ -415,7 +408,6 @@ class InfinityContinuousChapterSeparator extends StatelessWidget {
     );
   }
 
-  /// Get separator information for the given index
   static ({String chapterName, bool isChapterStart, int gapCount})?
   getSeparatorInfo(
     int index,
@@ -426,7 +418,6 @@ class InfinityContinuousChapterSeparator extends StatelessWidget {
     for (int i = 0; i < loadedChapters.length; i++) {
       final chapterData = loadedChapters[i];
 
-      // Only show separator at the end of a chapter (except the last one)
       if (index == currentIndex + chapterData.pages.pages.length - 1 &&
           i < loadedChapters.length - 1) {
         return (

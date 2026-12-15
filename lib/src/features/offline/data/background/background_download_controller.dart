@@ -53,12 +53,7 @@ import 'download_task_handler.dart';
 import 'foreground_service_gateway.dart';
 import 'work_order_admission.dart';
 
-/// Owns the Android foreground-service download worker from the MAIN isolate —
-/// starts/stops it, mirrors drift into it, and applies its events + completion
-/// log back into drift. Single-owner invariant: exactly one isolate downloads
-/// while the queue is non-empty on Android, so the main-isolate pump must never
-/// run there; on other platforms this controller is a no-op and the
-/// main-isolate pump is used instead.
+/// Android worker owner on the main isolate; the main-isolate pump must not also download.
 class BackgroundDownloadController with WidgetsBindingObserver {
   BackgroundDownloadController(
     this._ref, {
@@ -101,23 +96,21 @@ class BackgroundDownloadController with WidgetsBindingObserver {
   final Timer Function(Duration, void Function()) _timer;
   int _recoveryEpoch = 0;
   String? _activeAttemptId;
+  Future<void>? _startupFuture;
+
+  @visibleForTesting
+  Future<void> get startupSettled => _startupFuture ?? Future.value();
   Future<void> _identityTail = Future.value();
   Future<void> _mutationTail = Future.value();
   DateTime? _lastRecovery;
   AppLifecycleState? _lastLifecycle;
-  // Latched when the app actually goes to the background (paused/hidden/
-  // detached). Flutter synthesises hidden → inactive → resumed on a genuine
-  // return, so by the time `resumed` arrives the previous state is always
-  // `inactive` and can't be used to tell a real background return from a
-  // notification-shade peek (inactive → resumed, never reaching hidden/paused).
-  // This latch can: the shade never trips it.
+  // A shade peek is inactive/resumed too; only hidden/paused/detached marks a background trip.
   bool _wentBackground = false;
   bool? _retryBlocked;
   bool _disposed = false;
   String? _notifiedStall;
   bool _hasNotifiedStall = false;
   String? _pendingSignature;
-  Timer? _queuePublishTimer;
   Future<void>? _queuePublishFlight;
   bool _queuePublishPending = false;
   Timer? _handoffTimer;
@@ -231,36 +224,33 @@ class BackgroundDownloadController with WidgetsBindingObserver {
 
   final Ref _ref;
 
-  /// The chapter's persistent download generation (bumped on each delete),
-  /// stamped into every worker message so a terminal event from an older
-  /// generation is dropped. Persisted so it survives a restart — an in-memory
-  /// counter would let a re-queued download reuse a generation.
   int _genOf(OfflineChapter c) => c.downloadGeneration;
 
-  /// Registered as the FFT task-data callback; held so we can deregister.
   DataCallback? _workerEventCallback;
 
-  /// Connectivity listener used to enforce Wi-Fi-only while the app is alive.
   StreamSubscription<List<ConnectivityResult>>? _connSub;
   ProviderSubscription<AsyncValue<String>>? _identitySubscription;
 
-  /// Guards [ensureServiceRunning] against overlapping invocations (it does
-  /// several awaited steps; concurrent enqueue + resume could double-start).
+  // Awaited startup steps must not overlap between enqueue and resume.
   bool _ensuring = false;
   bool _suppressRestarts = false;
   int _controlCount = 0;
   final Object _controlZone = Object();
 
-  /// Backoff after the worker parks on an unreachable server. The stop
-  /// handshake sees the queue still pending and restarts immediately, which
-  /// measured 10 service starts — each booting a background isolate — in 60s
-  /// against a dead server.
+  // Chapter results that arrive while the app holds the lock; applied when it
+  // lets go, or the next work order would fetch those chapters again.
+  final _heldCompletions = <Map>[];
+
+  // Work waiting for the service to stop by itself; new runs wait for it.
+  int _idleHolds = 0;
+  static const _idlePoll = Duration(seconds: 2);
+
+  // Pending drift rows survive a park; backoff prevents the stop handshake restarting immediately.
   DateTime? _parkedUntil;
   Duration _parkBackoff = _minParkBackoff;
   Timer? _parkTimer;
 
-  /// Bumped on every park so a slow chapter commit can tell whether the server
-  /// it proved reachable is the one currently parked, or one from before.
+  // Epoch prevents a slow earlier commit from clearing a later park.
   int _parkEpoch = 0;
   static const _minParkBackoff = Duration(seconds: 15);
   static const _maxParkBackoff = Duration(minutes: 5);
@@ -272,13 +262,6 @@ class BackgroundDownloadController with WidgetsBindingObserver {
   BackgroundCompletionLog get _log =>
       BackgroundCompletionLog(File('${_paths.baseDir}/.bg_completion.log'));
 
-  // ---------------------------------------------------------------------------
-  // Lifecycle registration
-  // ---------------------------------------------------------------------------
-
-  /// Wire up the worker-event callback + Wi-Fi-only listener. Call once at
-  /// startup (after FFT.initCommunicationPort, before/at launch replay);
-  /// idempotent.
   Future<void> _recoverIdentityTransition() async {
     final state = CatchupStateStore(_ref.read(sharedPreferencesProvider));
     if (!_suppressRestarts && state.identityChanging) {
@@ -290,20 +273,25 @@ class BackgroundDownloadController with WidgetsBindingObserver {
   void register() {
     if (!_isAndroid()) return;
     _notifiedStall ??= _ref.read(offlineDownloadsStalledProvider);
-    unawaited(_recoverIdentityTransition());
-    unawaited(_restoreActiveAttempt());
+    final identityFuture = _recoverIdentityTransition();
+    unawaited(identityFuture);
+    final restoreFuture = _restoreActiveAttempt();
+    unawaited(restoreFuture);
+    _startupFuture = Future.wait<void>([
+      identityFuture.then<void>((_) {}, onError: (_) {}),
+      restoreFuture.then<void>((_) {}, onError: (_) {}),
+    ]);
     WidgetsBinding.instance.addObserver(this);
     _workerEventCallback ??= _onWorkerEvent;
     _gateway.addCallback(_workerEventCallback!);
     _bindStorage();
-    // Container-level: a provider-level listen makes this controller depend on
-    // the server address, which reads this controller while switching.
+    // Provider-level listening would cycle through the server-address dependency during switching.
     _identitySubscription ??= _ref.container.listen(serverInstanceIdProvider, (
       _,
       next,
     ) {
       if (next.hasValue && _identityAllowed) {
-        unawaited(_publishQueue().then((_) => ensureServiceRunning()));
+        _publishSoon('identity', thenStart: true);
       }
     });
     _ref.listen(offlineWifiOnlyProvider, (_, next) {
@@ -327,20 +315,69 @@ class BackgroundDownloadController with WidgetsBindingObserver {
       final signature = pending.join(',');
       if (signature == _pendingSignature) return;
       _pendingSignature = signature;
-      _queuePublishTimer?.cancel();
-      _queuePublishTimer = _timer(const Duration(milliseconds: 250), () {
-        unawaited(
-          _publishQueue().catchError((Object error) {
-            logger.e('Offline: publishing download queue failed: $error');
-          }),
-        );
-      });
+      _publishSoon('queue');
       if (pending.isEmpty) unawaited(_clearStall());
     });
   }
 
+  /// Identity and queue changes come in bursts: an identity event per
+  /// endpoint check, the queue's first read at launch. A publication reads
+  /// the current state, so one serves every change of a burst; four
+  /// unchanged publications at launch took about 150 ms each.
+  void _publishSoon(String reason, {bool thenStart = false}) {
+    _burstReasons.add(reason);
+    _startAfterBurst |= thenStart;
+    _burstTimer?.cancel();
+    _burstTimer = _timer(const Duration(milliseconds: 250), _publishBurst);
+  }
+
+  /// Publishes the burst, unless the storage it reads is detached or an
+  /// identity switch or catalogue clear is under way: it then waits for
+  /// [_resumeBurst]. An identity change no longer allowed is dropped.
+  void _publishBurst() {
+    _burstTimer?.cancel();
+    _burstTimer = null;
+    if (_disposed) return;
+    if (!_identityAllowed) {
+      _burstReasons.remove('identity');
+      _startAfterBurst = false;
+    }
+    if (_storageDetached || _suppressRestarts) return;
+    final reasons = _burstReasons.join(',');
+    final start = _startAfterBurst;
+    _burstReasons.clear();
+    _startAfterBurst = false;
+    if (reasons.isEmpty) return;
+    unawaited(
+      _publishQueue(reasons).then(
+        (_) => start ? ensureServiceRunning() : null,
+        onError: (Object error) {
+          logger.e('Offline: publishing download queue failed: $error');
+        },
+      ),
+    );
+  }
+
+  /// Publishes a burst held back by [_publishBurst], once nothing holds it.
+  void _resumeBurst() {
+    if (_burstReasons.isNotEmpty && _burstTimer == null) {
+      _burstTimer = _timer(const Duration(milliseconds: 250), _publishBurst);
+    }
+  }
+
+  Timer? _burstTimer;
+  final _burstReasons = <String>{};
+  bool _startAfterBurst = false;
+  bool _storageDetached = false;
+
   Future<void> detachStorage() async {
-    _queuePublishTimer?.cancel();
+    // A detached queue has nothing to publish. An identity change waits for
+    // the rebind: until then the storage it reads may be draining or
+    // switching.
+    _storageDetached = true;
+    _burstReasons.remove('queue');
+    _burstTimer?.cancel();
+    _burstTimer = null;
     _handoffTimer?.cancel();
     _parkTimer?.cancel();
     await _pendingSub?.cancel();
@@ -353,19 +390,20 @@ class BackgroundDownloadController with WidgetsBindingObserver {
 
   Future<void> rebindStorage() async {
     if (_disposed) return;
+    _storageDetached = false;
     _bindStorage();
+    _resumeBurst();
   }
 
   void dispose() {
     _disposed = true;
     _identitySubscription?.close();
     _activeAttemptId = null;
-    _queuePublishTimer?.cancel();
+    _burstTimer?.cancel();
     _handoffTimer?.cancel();
     unawaited(_pendingSub?.cancel());
     _parkTimer?.cancel();
-    // Mirrors register(): off Android nothing was ever wired up, and touching
-    // WidgetsBinding here would fault a container-only test with no binding.
+    // Non-Android registration never touched WidgetsBinding; disposal must not require it either.
     if (!_isAndroid()) return;
     WidgetsBinding.instance.removeObserver(this);
     final cb = _workerEventCallback;
@@ -373,16 +411,8 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     unawaited(_connSub?.cancel());
   }
 
-  // ---------------------------------------------------------------------------
-  // Service start (heart of single-owner)
-  // ---------------------------------------------------------------------------
-
-  /// Ensure the foreground service owns the current queue — idempotent: merges
-  /// pending ids into an already-running worker, else starts one with a fresh
-  /// work order. Wi-Fi-only is enforced here: won't start on a metered
-  /// connection when the setting is on.
-  /// [force] is for signals that supersede the park backoff: an explicit user
-  /// action, or proof the server answered.
+  /// Merges pending work or starts the worker; honors Wi-Fi-only.
+  /// [force] bypasses park backoff for user actions or proof the server answered.
   Future<void> ensureServiceRunning({bool force = false}) async {
     if (force && _controlCount > 0) _handoffForce = true;
     if (!_isAndroid() ||
@@ -443,6 +473,20 @@ class BackgroundDownloadController with WidgetsBindingObserver {
         return;
       }
       if (restricted || _blocked) return;
+      // Work that waited for the last run to stop goes first; releasing it
+      // hands off to a new run. A user's own download does not wait for it.
+      if (_idleHolds > 0 && !force) {
+        recordDiagnostic(
+          '[${_now().toIso8601String()}] offline-fgs: start-held '
+          'reason=idle-work pending=${pending.length}\n',
+        );
+        return;
+      }
+      // A launch holds new runs until it verifies the server; the
+      // verification starts the service once it clears the hold.
+      if (CatchupStateStore(_ref.read(sharedPreferencesProvider)).launchHold) {
+        return;
+      }
       if (force) _clearPark();
       if (_parkedUntil?.isAfter(_now()) ?? false) return;
       await _gateway.ensureNotificationPermission();
@@ -520,18 +564,22 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     }
   }
 
-  /// The worker receives its endpoint in a launch-time work order. Restart it
-  /// on a LAN/remote handover so queued page GETs never remain pinned to the
-  /// address that just became unreachable.
+  /// Restarts with a fresh endpoint snapshot after the identity address changed.
   Future<void> restartForEndpointChange() => ensureServiceRunning(force: true);
 
+  /// A session-preserving change only moves between addresses of the same
+  /// server, so it leaves the background state alone: that state is bound to
+  /// the identity address, which such a move keeps, and every background
+  /// download verifies the server instance at the address it picks itself.
+  /// The foreground still re-verifies the new address and revokes the
+  /// background identity if another server answers there.
   Future<T> changeIdentity<T>(
     Future<T> Function() action, {
     bool preserveSession = false,
   }) async {
     final credentials = _ref.read(authCredentialsStoreProvider.notifier);
     return credentials.withIdentityChange(
-      () => _changeIdentityOwned(action),
+      preserveSession ? action : () => _changeIdentityOwned(action),
       preserveSession: preserveSession,
       expectedEpoch: preserveSession ? null : credentials.serverEpoch,
     );
@@ -596,12 +644,12 @@ class BackgroundDownloadController with WidgetsBindingObserver {
         if (_isAndroid()) await reconcileBackgroundSchedule();
       } finally {
         _suppressRestarts = false;
+        _resumeBurst();
         finished.complete();
       }
     }
   }
 
-  /// drift is queue authority: queued + (resumable) downloading chapters.
   Future<List<OfflineChapter>> _pendingChapters() async {
     final queued = await _db.chaptersInState(OfflineDeviceState.queued);
     final downloading = await _db.chaptersInState(
@@ -610,18 +658,11 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     return [...queued, ...downloading];
   }
 
-  // ---------------------------------------------------------------------------
-  // Enqueue / remove / wifi-only changes
-  // ---------------------------------------------------------------------------
-
-  /// Called after the caller has written drift `queued` for [chapterIds]. Just
-  /// ensures the service owns the queue (it reads drift, not the argument).
+  /// Call after writing queued state to drift; the queue is read from drift, not [chapterIds].
   Future<void> onEnqueued(List<int> chapterIds) =>
       requestStart(userInitiated: true);
 
-  /// Something outside the controller wants downloads moving. A user action
-  /// outranks the park backoff outright; an automated pass only brings the next
-  /// attempt forward, so a trigger that repeats can't defeat it.
+  /// User actions bypass backoff; automatic triggers may only shorten it to the minimum delay.
   Future<void> requestStart({bool userInitiated = false}) {
     if (userInitiated) {
       _allowRecovery();
@@ -631,9 +672,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     return ensureServiceRunning(force: userInitiated);
   }
 
-  /// True when the user has paused all on-device downloads (persisted flag).
-  /// Read synchronously so the start gate can't be bypassed by an unhydrated
-  /// provider read.
+  // Read persisted pause synchronously so unhydrated providers cannot bypass the start gate.
   bool _isPaused() {
     final prefs = _ref.read(sharedPreferencesProvider);
     final state = CatchupStateStore(prefs);
@@ -642,9 +681,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
         (catalogId != null && state.downloadPermissionPaused(catalogId));
   }
 
-  /// Pause all on-device downloads: tell the worker to park the in-flight
-  /// chapter and self-stop. Caller persists the flag first; the start gate in
-  /// [ensureServiceRunning] then blocks restart until [resume].
+  /// Caller must persist pause first; the worker cancels resumably and self-stops.
   Future<void> pause() async {
     if (!_isAndroid()) return;
     _activeAttemptId = null;
@@ -658,25 +695,31 @@ class BackgroundDownloadController with WidgetsBindingObserver {
       await _gateway.remove(kWorkOrderKey);
     });
     if (await _gateway.isRunningService) {
-      // Graceful: the worker cancels + self-stops. Never main-side stopService
-      // here — it would race the worker and could corrupt a half-written page.
+      // Let the worker self-stop; main-side stopService could interrupt a page write.
       _pauseWorker();
     }
     await withOwnership(() async {});
   }
 
-  Future<void> _publishQueue() {
+  /// [reason] names the trigger in the detailed debug log.
+  Future<void> _publishQueue(String reason) {
     _queuePublishPending = true;
+    _publishReasons.add(reason);
     return _queuePublishFlight ??= _flushQueue();
   }
+
+  // Triggers since the last publication started, for the detailed debug log.
+  final _publishReasons = <String>{};
 
   Future<void> _flushQueue() async {
     try {
       do {
         _queuePublishPending = false;
+        final reasons = _publishReasons.join(',');
+        _publishReasons.clear();
         if (_disposed) return;
         try {
-          await _writeQueueSnapshot();
+          await _writeQueueSnapshot(reasons);
         } catch (_) {
           if (!_queuePublishPending) rethrow;
         }
@@ -686,11 +729,22 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _writeQueueSnapshot() async {
+  Future<void> _writeQueueSnapshot(String reasons) async {
     if (_publishQueueOverride != null) return _publishQueueOverride();
     if (!_isAndroid() || !_ref.read(offlineEnabledProvider)) return;
-    await writeCatchupWorkSpec(_ref.read);
+    final watch = Stopwatch()..start();
+    var spec = 'skipped';
+    await writeCatchupWorkSpec(
+      _ref.read,
+      onWrite: (changed) => spec = changed ? 'written' : 'unchanged',
+    );
+    final specMs = watch.elapsedMilliseconds;
     await _ref.read(notificationsControllerProvider).sync();
+    recordDetail(
+      '[${DateTime.now().toIso8601String()}] offline-publish: spec=$spec '
+      'specMs=$specMs syncMs=${watch.elapsedMilliseconds - specMs} '
+      'reasons=$reasons\n',
+    );
   }
 
   Future<T> withOwnership<T>(Future<T> Function() action) =>
@@ -734,12 +788,13 @@ class BackgroundDownloadController with WidgetsBindingObserver {
       checkSession();
       return await runZoned(() async {
         final result = await action();
-        await _publishQueue();
+        await _publishQueue('control');
         return result;
       }, zoneValues: {_controlZone: this, _storageRootZone: root});
     } finally {
       await lock.release();
       _controlCount--;
+      if (_controlCount == 0) await _applyHeldCompletions();
       if (_controlCount == 0 &&
           !_isPaused() &&
           !_suppressRestarts &&
@@ -769,7 +824,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     });
   }
 
-  /// Resume on-device downloads (caller has cleared the persisted flag first).
+  /// Caller must clear persisted pause first.
   Future<void> resume() => requestStart(userInitiated: true);
 
   Future<void> stopAndClearWorkOrder() async {
@@ -793,10 +848,10 @@ class BackgroundDownloadController with WidgetsBindingObserver {
 
   void finishCatalogClear() {
     _suppressRestarts = false;
+    _resumeBurst();
   }
 
-  /// Tell the worker to drop a chapter (delete/cancel). The caller still does
-  /// the actual drift/file delete; this only stops the in-flight download.
+  /// Cancels worker activity only; the caller deletes drift rows and files.
   Future<void> onRemoved(int chapterId) async {
     if (!_isAndroid()) return;
     await withWorkOrderAdmission(_paths.baseDir, () async {
@@ -813,20 +868,16 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     }
   }
 
-  /// Record a delete tombstone at [newGeneration] (already bumped in drift) so
-  /// a stale entry from the previous generation can't complete the chapter
-  /// after it's re-queued.
+  /// Call after bumping drift generation to reject stale completions.
   Future<void> recordChapterDeleted(int chapterId, int newGeneration) async {
     if (!_isAndroid()) return;
     await _log.appendDeleted(chapterId, newGeneration);
   }
 
-  /// Push a Wi-Fi-only setting change to the worker, and enforce it from the
-  /// main side: if it's now on + we're metered, stop the running service.
   Future<void> onWifiOnlyChanged(bool value) async {
     if (!_isAndroid()) return;
     try {
-      await _publishQueue();
+      await _publishQueue('wifi');
     } catch (error) {
       logger.e('Offline: publishing Wi-Fi policy failed: $error');
     }
@@ -845,10 +896,6 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // App lifecycle
-  // ---------------------------------------------------------------------------
-
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!_isAndroid()) return;
@@ -857,48 +904,191 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      // A genuine background trip. The FGS already owns the queue, so do NOTHING
-      // else here — just latch that we left so the matching resume replays.
       _wentBackground = true;
       return;
     }
     if (state == AppLifecycleState.resumed) {
-      // Replay only after a real background trip (latched above) or the very
-      // first resume at launch. Can't key off `previous`: Flutter synthesises
-      // hidden → inactive → resumed on a genuine return, so `previous` is
-      // always `inactive` here and would also match the notification-shade peek
-      // (inactive → resumed, which never reaches hidden/paused). Replaying on
-      // the shade would re-send an add op for every pending chapter to the FGS,
-      // interrupting in-progress downloads. The latch separates the two cleanly.
+      // Only actual background returns replay work; shade peeks must not interrupt active downloads.
       final wasBackground = _wentBackground || previous == null;
       _wentBackground = false;
       if (!wasBackground) return;
       unawaited(replayOnResume());
     }
-    // inactive: nothing.
   }
 
-  /// Replay the completion log into drift (live-UI catch-up on resume).
   Future<void> replayOnResume() async {
     _allowRecovery();
     _retrySooner();
-    await _replay();
-    // The FGS may have been killed while backgrounded (OOM, the dataSync time
-    // cap, a swipe-away); restart if pending work remains — ensureServiceRunning
-    // is idempotent/no-op if the worker's still alive.
+    // Replaying would pause a running service: show what it logged instead,
+    // and replay once it stops.
+    if (await _gateway.isRunningService) {
+      await applyLoggedCompletions();
+      _replayWhenServiceStops();
+      return;
+    }
+    // Within one process only the worker changes chapter files behind our
+    // back, and only for logged or pending chapters; a launch checks them all.
+    await _replay(scoped: true);
     await ensureServiceRunning();
   }
 
-  /// At launch: replay any log left by a previous run, then — if drift still has
-  /// a non-empty queue — (re)start the service to finish it.
+  Future<void>? _stopReplay;
+  int _replayStarts = 0;
+
+  /// Replays the log once the running service stops by itself: a run that
+  /// ends by draining or parking replays nothing, so errors it logged would
+  /// wait for a later resume. New runs wait for the replay, and releasing it
+  /// hands off to the next one.
+  void _replayWhenServiceStops() {
+    if (_stopReplay != null || _disposed) return;
+    final current = _ref
+        .read(authCredentialsStoreProvider.notifier)
+        .captureSession();
+    bool live() => !_disposed && current();
+    _stopReplay = _replayAfterStop(live).whenComplete(() => _stopReplay = null);
+  }
+
+  Future<void> _replayAfterStop(bool Function() live) async {
+    final replaysBefore = _replayStarts;
+    try {
+      final release = await holdWhenServiceIdle(
+        reason: 'resume-replay',
+        keepWaiting: live,
+      );
+      try {
+        // Replays only run while no service does: one that started since
+        // then is the run's own final replay, which already read the log.
+        if (live() && _replayStarts == replaysBefore) {
+          await _replay(isCurrent: live, scoped: true);
+        }
+      } finally {
+        release();
+      }
+    } catch (error, stack) {
+      logger.e(
+        'Offline: replay after the download service stopped failed',
+        error: error,
+        stackTrace: stack,
+      );
+    }
+  }
+
+  /// Whether a download service is running now.
+  Future<bool> get serviceRunning async =>
+      _isAndroid() && await _gateway.isRunningService;
+
+  /// Publishes the chapters a running service logged as downloaded, as their
+  /// live events would have: a launch while downloads run shows them at once,
+  /// without the lock. The full replay waits for the service to stop.
+  Future<void> applyLoggedCompletions() async {
+    if (!_isAndroid()) return;
+    await _restoreActiveAttempt();
+    final latest = <int, ChapterEntry>{};
+    for (final entry in await _log.parse()) {
+      switch (entry) {
+        case ChapterEntry():
+          latest[entry.chapterId] = entry;
+        case DeletedEntry():
+          latest.remove(entry.chapterId);
+        default:
+      }
+    }
+    var applied = 0;
+    for (final entry in latest.values) {
+      if (entry.status != 'downloaded') continue;
+      final chapter = await _db.chapterById(entry.chapterId);
+      if (chapter == null ||
+          chapter.downloadGeneration != entry.generation ||
+          (chapter.deviceState != OfflineDeviceState.queued &&
+              chapter.deviceState != OfflineDeviceState.downloading)) {
+        continue;
+      }
+      await _runMutation(
+        () => _applyChapterDone({
+          'chapterId': entry.chapterId,
+          'status': 'downloaded',
+          'gen': entry.generation,
+        }, isCurrent: () => !_disposed && _identityAllowed),
+      );
+      applied++;
+    }
+    recordDiagnostic(
+      '[${_now().toIso8601String()}] offline-fgs: logged-completions '
+      'applied=$applied\n',
+    );
+  }
+
+  /// Waits, without pausing it, until no download service runs, and holds
+  /// new runs until the returned release is called. Taking the lock from a
+  /// running service instead pauses its download for a few seconds. It stops
+  /// waiting once [keepWaiting] turns false, such as on an account switch.
+  Future<void Function()> holdWhenServiceIdle({
+    required String reason,
+    bool Function()? keepWaiting,
+  }) async {
+    if (!_isAndroid()) return () {};
+    _idleHolds++;
+    var released = false;
+    void release() {
+      if (released) return;
+      released = true;
+      _idleHolds--;
+      if (_idleHolds == 0 && !_disposed) _scheduleHandoff();
+    }
+
+    try {
+      final started = _now();
+      var waited = false;
+      while (!_disposed &&
+          (keepWaiting?.call() ?? true) &&
+          await _gateway.isRunningService) {
+        if (!waited) {
+          waited = true;
+          recordDiagnostic(
+            '[${started.toIso8601String()}] offline-fgs: idle-wait '
+            'reason=$reason\n',
+          );
+        }
+        await Future<void>.delayed(_idlePoll);
+      }
+      if (waited) {
+        recordDiagnostic(
+          '[${_now().toIso8601String()}] offline-fgs: idle-wait-done '
+          'reason=$reason '
+          'waitedMs=${_now().difference(started).inMilliseconds}\n',
+        );
+      }
+    } catch (_) {
+      release();
+      rethrow;
+    }
+    return release;
+  }
+
+  Future<void> _applyHeldCompletions() async {
+    if (_heldCompletions.isEmpty) return;
+    final held = List.of(_heldCompletions);
+    _heldCompletions.clear();
+    // Queued together before any of them runs: a locked action that starts
+    // meanwhile waits for all of them instead of writing between two.
+    final applied = [
+      for (final data in held)
+        _runMutation(() async {
+          if (!_eventCurrent(data)) return;
+          await _applyChapterDone(data);
+        }),
+    ];
+    // Failures are logged by the mutation queue.
+    await Future.wait(applied).then((_) {}, onError: (Object _) {});
+  }
+
   Future<void> replayAtLaunchAndMaybeStart() async {
     if (!_isAndroid()) return;
     await _replay();
     await maybeStartAfterReplay();
   }
 
-  /// Replay only — split out so launch can order it BEFORE the reconcile pass
-  /// (which must see post-replay device state), keeping the service start after.
+  /// Replay before launch reconciliation, then start the service afterward.
   Future<void> replayAtLaunch() async {
     if (!_isAndroid()) return;
     await _restoreActiveAttempt();
@@ -912,26 +1102,27 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     await ensureServiceRunning();
   }
 
-  Future<void> _replay({bool Function()? isCurrent}) => withOwnership(() async {
-    if (isCurrent?.call() == false) return;
-    await replayCompletionLog(
-      db: _db,
-      store: _store,
-      log: _log,
-      // Gates catch-up adoptions: a record from another server's catalog is
-      // refused (and its files cleaned up), never adopted across identities.
-      onTimeout: () => _recordTimeout(blockRetry: false),
-      catalogServerId: _ref
-          .read(sharedPreferencesProvider)
-          .getString(
-            offlineCatalogServerIdKey(_ref.read(sharedPreferencesProvider)),
-          ),
-    );
-  });
-
-  // ---------------------------------------------------------------------------
-  // Worker events + drain handshake (CRITICAL-1)
-  // ---------------------------------------------------------------------------
+  /// [scoped] limits the disk check to the worker's own chapters: the logged
+  /// ones, and the ones still queued or downloading.
+  Future<void> _replay({bool Function()? isCurrent, bool scoped = false}) =>
+      withOwnership(() async {
+        if (isCurrent?.call() == false) return;
+        _replayStarts++;
+        await replayCompletionLog(
+          db: _db,
+          store: _store,
+          log: _log,
+          runChapters: scoped
+              ? {for (final chapter in await _pendingChapters()) chapter.id}
+              : null,
+          onTimeout: () => _recordTimeout(blockRetry: false),
+          catalogServerId: _ref
+              .read(sharedPreferencesProvider)
+              .getString(
+                offlineCatalogServerIdKey(_ref.read(sharedPreferencesProvider)),
+              ),
+        );
+      });
 
   bool _eventCurrent(Map data) {
     final controls = CatchupStateStore(_ref.read(sharedPreferencesProvider));
@@ -950,14 +1141,22 @@ class BackgroundDownloadController with WidgetsBindingObserver {
 
   void _onWorkerEvent(Object data) {
     if (data is! Map) return;
-    // During a catalog clear the worker is being torn down; a page/chapter
-    // event still queued in the SendPort would otherwise re-insert a row into
-    // the just-wiped catalog — drop everything until the clear releases the flag.
-    if (_controlCount > 0 || !_eventCurrent(data)) return;
+    // Drop queued port events while clearing the catalog so they cannot recreate rows.
+    if (_controlCount > 0 || !_eventCurrent(data)) {
+      // A chapter that ends while the app holds the lock is applied when it
+      // lets go; dropping it left the chapter to download again.
+      if (_controlCount > 0 &&
+          data['kind'] == 'chapterDone' &&
+          _eventCurrent(data)) {
+        _heldCompletions.add(data);
+        recordDiagnostic(
+          '[${_now().toIso8601String()}] offline-fgs: event-held '
+          'kind=chapterDone chapterId=${data['chapterId'] ?? '-'}\n',
+        );
+      }
+      return;
+    }
     switch (data['kind']) {
-      // Live foreground UI only — mark downloading + accumulate page rows so
-      // the progress arc animates; the durable record is the completion log,
-      // replayed on resume.
       case 'timedOut':
         final occurred = DateTime.tryParse(data['at'] as String? ?? '');
         unawaited(
@@ -1032,38 +1231,13 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     await _refreshRestriction();
   }
 
-  /// Consecutive parks attributed to one specific chapter — diagnostics only,
-  /// never a give-up signal. A park always means the SERVER could not be
-  /// reached for this chapter (see `_downloadChapter`'s null-vs-empty
-  /// distinction in download_task_handler.dart, which already routes a
-  /// genuine "server answered, no pages" straight to `error` without ever
-  /// parking); attributing several in a row to the same chapter just reflects
-  /// that it's the head of the queue every backoff cycle, not that its own
-  /// source is broken. A previous version marked the chapter `error` after
-  /// three, which during a proxy/tunnel outage (backoff runs 15s to 5min)
-  /// condemned the queue's head within minutes of a blip that had nothing to
-  /// do with that chapter. A chapter whose source really is gone already has
-  /// its own persisted give-up path (serverFetchAttempts, see
-  /// offline_reconciler.dart), so this counter no longer drives one.
+  // Diagnostic only: repeated network parks do not prove a chapter is unservable.
   final Map<int, int> _chapterParkAttempts = {};
 
-  /// How many consecutive commit failures a chapter gets before it is given up
-  /// on and marked `error`. Prevents the phantom-download loop where a chapter
-  /// whose staging always fails to commit stays `downloading` in drift and is
-  /// re-enqueued by `_pendingChapters()` on every `afterDrained` restart.
+  // Cap failed commits so incomplete staging cannot restart indefinitely as a pending download.
   static const _maxCommitFailures = 3;
   final Map<int, int> _commitFailures = {};
 
-  /// The worker gave up on an unreachable server and stopped with the queue
-  /// intact — OR, just as often in practice, gave up resolving/downloading
-  /// one specific chapter whose source is gone (a reverse proxy in front of
-  /// the Suwayomi server answers a dead per-chapter source fetch with a
-  /// gateway-style status, which reads identically to "the whole server is
-  /// down" from here). [chapterId]/[mangaId] are null only for the rare path
-  /// that can't attribute the park to one chapter. [reason] is the short
-  /// technical detail behind THIS specific attempt (an exception or HTTP
-  /// status) — logged every time so a chapter that keeps parking can be
-  /// diagnosed, not just seen to be "offline" with no further explanation.
   void _onParked({int? chapterId, int? mangaId, String? reason}) {
     final ts = _now().toIso8601String();
     if (chapterId != null) {
@@ -1081,18 +1255,14 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     final delay = _nextBackoff();
     _armPark(delay);
     logger.i('Offline: server unreachable — downloads parked for $delay');
-    // Lets the reconnect listener resume us as soon as anything else in the app
-    // reaches the server, instead of waiting out the backoff.
     _ref
         .read(serverUnreachableProvider.notifier)
         .set(true, reason: 'background-downloads-parked');
     _ref.read(offlineDownloadRestrictionProvider.notifier).set('connection');
-    // Only on the first park of a run: the service took its own notification
-    // with it when it stopped, so without this the queue just goes quiet.
+    // Stopping the service removes its notification; surface the first parked state separately.
     if (delay == _minParkBackoff) unawaited(_notifyPaused(_PauseReason.server));
   }
 
-  /// The delay to wait now, doubling what the next one will be.
   Duration _nextBackoff() {
     final delay = _parkBackoff;
     _parkBackoff = delay * 2 > _maxParkBackoff ? _maxParkBackoff : delay * 2;
@@ -1100,9 +1270,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
   }
 
   void _armPark(Duration delay) {
-    // Every arming invalidates in-flight completions: a commit that started
-    // before the park would otherwise finish, see its captured epoch as
-    // current, and clear a park armed while it was running.
+    // Invalidate older commits before they can clear this newly armed park.
     _parkEpoch++;
     _parkedUntil = _now().add(delay);
     _parkTimer?.cancel();
@@ -1112,9 +1280,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
   Future<void> _onParkExpired() async {
     _parkedUntil = null;
     await ensureServiceRunning();
-    // The start can decline — Android refusing the service, Wi-Fi-only holding
-    // it back — and the deadline is gone by then, so without re-arming here the
-    // queue would sit with nothing left to wake it.
+    // A declined service start consumes the timer; re-arm so pending work still has a wakeup.
     if (_parkedUntil != null || _blocked || _isPaused() || _suppressRestarts) {
       return;
     }
@@ -1130,9 +1296,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     _parkBackoff = _minParkBackoff;
   }
 
-  /// Bring the next attempt forward for a signal that suggests the server may
-  /// be back but doesn't prove it. Never nearer than the minimum, so a link
-  /// flapping every few seconds can't restart the service every few seconds.
+  // Keep at least the minimum delay so link flapping cannot repeatedly restart the service.
   void _retrySooner() {
     final until = _parkedUntil;
     if (until == null) return;
@@ -1141,10 +1305,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     }
   }
 
-  /// Apply a `chapterStart` inside a transaction that checks the chapter isn't
-  /// deleted first — a remove message can cross the isolate boundary after
-  /// already-queued worker events, so this guard (serialized with
-  /// deleteChapter) drops it instead of resurrecting a `none` chapter.
+  // Check deletion transactionally: remove messages can arrive after already-queued worker events.
   Future<void> _applyChapterStart(
     int id,
     int? total,
@@ -1161,24 +1322,18 @@ class BackgroundDownloadController with WidgetsBindingObserver {
         return;
       }
       await _db.setChapterDeviceState(id, OfflineDeviceState.downloading);
-      // Only set a known total over an unset/0 one, to avoid clobbering a good
-      // catalog value.
       if (total != null && total > 0) {
         await _db.setChapterPageCount(id, total);
       }
     });
   }
 
-  /// A page landed in the worker's staging area. Nothing is written to the
-  /// catalog — the chapter isn't published until it commits — so this only
-  /// moves the progress arc.
+  // Staging is unpublished; page events update progress only.
   Future<void> _applyPageEvent(Map data) async {
     final total = data['total'] as int? ?? 0;
     if (total <= 0) return;
     final id = data['chapterId'] as int;
-    // Same staleness guard as chapterStart and the terminal apply: an event
-    // already in the port when a delete lands must not re-enter the map for a
-    // chapter that no longer exists.
+    // Events queued before deletion must not re-enter the progress map.
     final c = await _db.chapterById(id);
     if (!_eventCurrent(data)) return;
     if (c == null || c.deviceState == OfflineDeviceState.none) return;
@@ -1188,10 +1343,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
         .start(id, total: total, done: data['done'] as int? ?? 0);
   }
 
-  /// The worker drained and is self-stopping. Anything queued during that
-  /// shutdown window is stranded (the "tap download, nothing happens until
-  /// reopen" bug), so wait for the stop to actually complete, then recheck and
-  /// restart if work remains.
+  // Wait for self-stop before rechecking work queued during the shutdown window.
   Future<void> _onDrained(Map data) async {
     for (var i = 0; i < 20; i++) {
       if (!await _gateway.isRunningService) break;
@@ -1206,17 +1358,15 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     await _notifyDownloadsComplete(() => _eventCurrent(data));
   }
 
-  /// Chapters that finished / failed this download session — drive the
-  /// completion + error notifications once the queue truly drains.
   int _sessionDownloaded = 0;
   int _sessionFailed = 0;
+  String? _sessionFailureMessage;
 
-  /// Fire the completion + error notifications on drain (opt-in). Only covers a
-  /// download session THIS device ran — a server/WebUI download with the app
-  /// closed has no observer here.
   Future<void> _notifyDownloadsComplete(bool Function() isCurrent) async {
     final done = _sessionDownloaded;
     final failed = _sessionFailed;
+    final message = _sessionFailureMessage;
+    _sessionFailureMessage = null;
     _sessionDownloaded = 0;
     _sessionFailed = 0;
     if (done == 0 && failed == 0) return;
@@ -1236,18 +1386,15 @@ class BackgroundDownloadController with WidgetsBindingObserver {
         );
       }
       if (failed > 0 && isCurrent()) {
+        final body = l10n.notificationDownloadErrorBody(failed);
         await service.showDownloadError(
           l10n.notificationDownloadErrorTitle,
-          l10n.notificationDownloadErrorBody(failed),
+          message == null || message.isEmpty ? body : '$body\n$message',
         );
       }
-    } catch (_) {
-      // Best-effort — a missed toast is not data loss.
-    }
+    } catch (_) {}
   }
 
-  /// Says why the queue stopped: the service owns the download notification,
-  /// so stopping it takes the only on-screen explanation with it.
   Future<void> _notifyPaused(_PauseReason reason) =>
       _publishStall(reason == _PauseReason.wifi ? 'wifi' : 'connection');
 
@@ -1271,20 +1418,17 @@ class BackgroundDownloadController with WidgetsBindingObserver {
       if (!_eventCurrent(data)) return;
       await _applyChapterDone(data);
     });
-    // Drain handshake: if the worker just self-stopped, do post-stop
-    // reconciliation + a drift requery in case work was enqueued during the
-    // async stop window (CRITICAL-1).
+    // Recheck drift after self-stop to catch work enqueued during shutdown.
     if (!await _gateway.isRunningService && _eventCurrent(data)) {
       await _onServiceStopped(isCurrent: () => _eventCurrent(data));
     }
   }
 
-  Future<void> _applyChapterDone(Map data) async {
+  Future<void> _applyChapterDone(Map data, {bool Function()? isCurrent}) async {
+    final current = isCurrent ?? () => _eventCurrent(data);
     final chapterId = data['chapterId'] as int?;
     final status = data['status'] as String?;
-    // Ahead of the awaits below: this event races the worker's `parked` message,
-    // and the stop handshake at the end of this method would otherwise restart
-    // the service before the latch is set.
+    // Latch offline before awaiting, or the terminal handshake can restart before parked arrives.
     if (status == 'offline') {
       _onParked(
         chapterId: chapterId,
@@ -1295,19 +1439,21 @@ class BackgroundDownloadController with WidgetsBindingObserver {
       _armPark(_nextBackoff());
     }
     final epoch = _parkEpoch;
-    // Outside the status guard: a cancel (pause, delete, Wi-Fi drop) reports a
-    // null status, and leaving those entries behind grows the map for the life
-    // of the process and shows a re-queued chapter the last attempt's percent.
+    // Cancel events have null status too; clear their progress to avoid stale percentages on retry.
     if (chapterId != null) {
       _ref.read(offlineDownloadProgressProvider.notifier).clear(chapterId);
     }
     if (chapterId != null && status != null) {
-      // SINGLE COMMITTER: the worker only fills staging. Publishing the chapter
-      // happens here, on the main isolate, so exactly one party ever renames a
-      // staging directory into place and writes the rows for it.
+      // Only the main isolate publishes staged chapters and writes their catalog rows.
       if (status == 'downloaded') {
         final ch = await _db.chapterById(chapterId);
-        if (!_eventCurrent(data)) return;
+        if (!current()) return;
+        // Already published by a replay: committing again finds no staging
+        // and would queue the chapter again.
+        if (ch?.deviceState == OfflineDeviceState.downloaded &&
+            (data['gen'] as int? ?? 0) == ch?.downloadGeneration) {
+          return;
+        }
         if (ch == null ||
             ch.deviceState == OfflineDeviceState.none ||
             (data['gen'] as int? ?? 0) != ch.downloadGeneration) {
@@ -1324,39 +1470,20 @@ class BackgroundDownloadController with WidgetsBindingObserver {
           mangaId: ch.mangaId,
           chapterId: chapterId,
         );
-        // The worker saying "done" isn't the same as the chapter landing: a
-        // stale event, a delete, or short staging all end here without
-        // publishing anything, and counting those would have the completion
-        // notification claim chapters the user doesn't have.
-        if (!_eventCurrent(data)) return;
+        // Count only published chapters, not stale, deleted, or incomplete completions.
+        if (!current()) return;
         if (result == ChapterCommitResult.committed) {
           _sessionDownloaded++;
           recordDiagnostic(
             '[${_now().toIso8601String()}] offline-fgs: downloaded-chapter '
             'mangaId=${ch.mangaId} chapterId=$chapterId\n',
           );
-          // A chapter landed, so the server is demonstrably fine — unless a
-          // later chapter parked while this one was committing.
+          // Do not clear a park raised by a later chapter while this commit was running.
           if (_parkEpoch == epoch) _clearPark();
-          // This chapter succeeded, so any earlier parks blamed on it were a
-          // transient blip, not its source being gone — don't let them count
-          // toward giving up on it if it ever parks again later.
           _chapterParkAttempts.remove(chapterId);
           _commitFailures.remove(chapterId);
         } else {
-          // The worker reports the chapter downloaded, but the commit didn't
-          // publish it.
-          //
-          // `refused`: chapter was deleted or re-queued under a new generation
-          // while the download was in flight. Drift already reflects the new
-          // state (none / queued for the new gen) — do not touch it.
-          //
-          // `incomplete`/`noStaging`: staging was missing or empty after the
-          // download. The row is still `downloading` in drift, which means
-          // `_pendingChapters()` will return it on every `afterDrained` restart
-          // → infinite phantom-download loop. Fix: reset to `queued` so it
-          // re-downloads from scratch, or mark `error` after _maxCommitFailures
-          // consecutive failures so it leaves the queue entirely.
+          // Refused commits preserve newer drift state; missing/incomplete staging must retry under a cap.
           if (ch.deviceState != OfflineDeviceState.none &&
               result != ChapterCommitResult.refused) {
             final attempts = (_commitFailures[chapterId] ?? 0) + 1;
@@ -1400,12 +1527,20 @@ class BackgroundDownloadController with WidgetsBindingObserver {
           db: _db,
           chapterId: chapterId,
           status: status,
+          reason: data['reason'] as String?,
           eventGeneration: data['gen'] as int? ?? 0,
         );
-        if (status == 'error') _sessionFailed++;
+        if (status == 'error') {
+          _sessionFailed++;
+          final message = data['reason'] as String?;
+          if (message != null && message.isNotEmpty) {
+            _sessionFailureMessage = message;
+          }
+        }
         recordDiagnostic(
           '[${_now().toIso8601String()}] offline-fgs: chapter-terminal '
-          'mangaId=${data['mangaId']} chapterId=$chapterId status=$status\n',
+          'mangaId=${data['mangaId']} chapterId=$chapterId status=$status '
+          'reason=${data['reason']}\n',
         );
       }
     }
@@ -1413,20 +1548,16 @@ class BackgroundDownloadController with WidgetsBindingObserver {
 
   Future<void> _onServiceStopped({bool Function()? isCurrent}) async {
     if (isCurrent?.call() == false) return;
-    await _replay(isCurrent: isCurrent); // final log replay → drift
+    // Final log replay into drift.
+    await _replay(isCurrent: isCurrent, scoped: true);
     if (isCurrent?.call() == false) return;
     final sessionCurrent = _ref
         .read(authCredentialsStoreProvider.notifier)
         .captureSession();
     await _wipeWorkOrderAuth(isCurrent: isCurrent);
     if (!sessionCurrent() || !_identityAllowed || _suppressRestarts) return;
-    // Anything queued during the async stop? Restart to pick it up.
     await ensureServiceRunning();
   }
-
-  // ---------------------------------------------------------------------------
-  // Work order + auth snapshot / write-back
-  // ---------------------------------------------------------------------------
 
   Future<String?> _writeWorkOrder() async {
     final ownership = BackgroundDownloadLock(
@@ -1459,7 +1590,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
               .getString(
                 offlineCatalogServerIdKey(_ref.read(sharedPreferencesProvider)),
               ),
-          serverBase: _ref.read(serverUrlProvider) ?? '',
+          serverBase: _ref.read(serverIdentityBaseUrlProvider) ?? '',
           lanUrl: _ref.read(serverLanUrlProvider),
           externalUrl:
               _ref.read(serverExternalUrlProvider) ?? DBKeys.serverUrl.initial,
@@ -1522,8 +1653,6 @@ class BackgroundDownloadController with WidgetsBindingObserver {
         await _gateway.remove(kTokenRecordKey);
       });
 
-  /// Snapshot the current auth into the cross-isolate record. The worker uses
-  /// only the fields relevant to the active auth type.
   BackgroundTokenRecord _snapshotAuth() {
     final authType = _ref.read(authTypeKeyProvider) ?? AuthType.none;
     final basicToken = _ref.read(credentialsProvider).value;
@@ -1549,16 +1678,13 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     );
   }
 
-  /// Endpoint identity (URL + custom port if enabled) the client talks to.
   String _effectiveEndpoint() {
     final usePort = _ref.read(serverPortToggleProvider).ifNull();
     final port = usePort ? _ref.read(serverPortProvider) : null;
-    return '${_ref.read(serverUrlProvider)}|${port ?? '-'}';
+    return '${_ref.read(serverIdentityBaseUrlProvider)}|${port ?? '-'}';
   }
 
-  /// After the worker stops, copy any rotated ui_login tokens back into
-  /// [AuthCredentialsStore], then clear the FFT auth keys so a stale snapshot
-  /// doesn't linger in plugin storage.
+  // Copy rotated tokens back before clearing the worker auth snapshot.
   Future<void> _wipeWorkOrderAuth({bool Function()? isCurrent}) =>
       withWorkOrderAdmission(_paths.baseDir, () async {
         if (await _gateway.isRunningService) return;
@@ -1603,13 +1729,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
         await _gateway.remove(kWorkOrderKey);
       });
 
-  // ---------------------------------------------------------------------------
-  // Wi-Fi-only main-side enforcement
-  // ---------------------------------------------------------------------------
-
-  /// True when the active connection is metered (no Wi-Fi/ethernet).
-  /// `connectivity_plus` returns a list; empty/none is treated as metered-ish
-  /// so a wifi-only batch doesn't start.
+  // Treat empty/none connectivity as metered so Wi-Fi-only never starts offline.
   Future<bool> _isMetered() async {
     final result = await _connectivity();
     final hasUnmetered =
@@ -1618,11 +1738,7 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     return !hasUnmetered;
   }
 
-  /// React to connectivity changes while the app is alive: stop the service on
-  /// a drop to metered under Wi-Fi-only (chapters stay `downloading`, resume on
-  /// Wi-Fi), or start it on a (re)gained connection with pending work.
-  /// LIMITATION: a switch entirely while backgrounded isn't caught here — only
-  /// reconciled on the next foreground/launch.
+  // Background-only connectivity changes are reconciled on foreground/launch.
   void _onConnectivityChanged(List<ConnectivityResult> result) {
     if (!_isAndroid() || _disposed || !_ref.read(offlineEnabledProvider)) {
       return;
@@ -1644,8 +1760,6 @@ class BackgroundDownloadController with WidgetsBindingObserver {
       }
       await _refreshRestriction();
       if (hasConnection && wifiOnly && !hasUnmetered) {
-        // Wi-Fi-only and dropped to metered: stop the running service (chapters
-        // stay `downloading` and resume on Wi-Fi).
         if (await _gateway.isRunningService) {
           logger.i(
             'Offline: dropped to metered with Wi-Fi-only — stopping FGS',
@@ -1655,23 +1769,16 @@ class BackgroundDownloadController with WidgetsBindingObserver {
         }
         return;
       }
-      // Only the Wi-Fi-only case used to stop the service, so with that off
-      // the worker kept running against a network that was gone.
       if (!hasConnection) {
         if (await _gateway.isRunningService) {
           logger.i('Offline: no connection — stopping FGS');
-          // Before the stop: the cancelled chapter's terminal event runs the
-          // restart handshake, which would put a fresh worker straight back on
-          // a network that isn't there.
+          // Park before stopping so the cancelled terminal event cannot restart on the dead link.
           _armPark(_nextBackoff());
           await _gateway.stop();
           await _notifyPaused(_PauseReason.server);
         }
         return;
       }
-      // A usable link returned — resume pending work; covers a queue parked by
-      // a resolve-time network drop that would otherwise strand until app
-      // resume.
       final pending = await _pendingChapters();
       if (pending.isEmpty) return;
       _retrySooner();
@@ -1679,20 +1786,6 @@ class BackgroundDownloadController with WidgetsBindingObserver {
     }());
   }
 
-  // ---------------------------------------------------------------------------
-  // Permissions
-  // ---------------------------------------------------------------------------
-
-  /// Request POST_NOTIFICATIONS (Android 13+) before starting the service —
-  /// `startService` fails without it. Best-effort: a denial is only logged,
-  /// and the start still proceeds.
-  // ---------------------------------------------------------------------------
-  // TokenBroker adapter (main side)
-  // ---------------------------------------------------------------------------
-
-  /// A [TokenBroker] backed by FFT storage, sharing the worker's gen-versioned
-  /// record — for callers/tests coordinating a refresh from the main isolate.
-  /// Only ui_login refreshes; network refresh is delegated to [refreshFn].
   TokenBroker mainSideBroker({
     required Future<RefreshAttempt> Function(String refreshToken) refreshFn,
   }) {
@@ -1729,22 +1822,15 @@ class BackgroundDownloadController with WidgetsBindingObserver {
   }
 }
 
-/// App-lifetime singleton driving the foreground-service downloads on
-/// Android; read at launch (register + replay) and from enqueue/delete sites.
-/// No-op on iOS/desktop; on web this file isn't compiled at all —
-/// `background_download_controller_shim.dart` swaps in a stub.
 final backgroundDownloadControllerProvider =
     Provider<BackgroundDownloadController>((Ref ref) {
       final controller = BackgroundDownloadController(ref);
-      // App-lifetime in practice, but a container teardown (tests, a full
-      // reset) must not leave its retry timer and listeners running against a
-      // disposed Ref.
+      // Container teardown must cancel retry timers and listeners before Ref disposal.
       ref.onDispose(controller.dispose);
       return controller;
     });
 
-/// Initialise `flutter_foreground_task` (communication port + notification
-/// channel/options). Call once early in `main()`. Android-only; no-op elsewhere.
+/// Call once early in main; no-op outside Android.
 void initForegroundTaskService() {
   if (!Platform.isAndroid) return;
   FlutterForegroundTask.initCommunicationPort();
@@ -1763,6 +1849,4 @@ void initForegroundTaskService() {
   );
 }
 
-/// Why on-device downloads stopped, for the notification that stands in for the
-/// foreground service's own once it has been torn down.
 enum _PauseReason { wifi, server }

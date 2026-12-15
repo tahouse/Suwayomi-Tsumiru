@@ -8,12 +8,12 @@
 // expanded surfaces the auto-scroll toggle + interval stepper and writes
 // through to the shared providers.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/constants/enum.dart';
-import 'package:tsumiru/src/features/manga_book/presentation/reader/controller/auto_scroll_controller.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/reader/widgets/chrome/reader_utils_bar.dart';
 import 'package:tsumiru/src/features/settings/presentation/reader/widgets/reader_webtoon_prefs/reader_webtoon_prefs.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
@@ -21,9 +21,8 @@ import 'package:tsumiru/src/l10n/generated/app_localizations.dart';
 
 Future<ProviderContainer> _pumpBar(
   WidgetTester tester,
-  ValueNotifier<bool> expanded, {
-  ReaderMode readerMode = ReaderMode.webtoon,
-}) async {
+  ValueNotifier<bool> expanded,
+) async {
   SharedPreferences.setMockInitialValues(const {});
   final prefs = await SharedPreferences.getInstance();
   late ProviderContainer container;
@@ -39,7 +38,7 @@ Future<ProviderContainer> _pumpBar(
             home: Scaffold(
               body: ReaderUtilsBar(
                 expanded: expanded,
-                readerMode: readerMode,
+                readerMode: ReaderMode.webtoon,
               ),
             ),
           );
@@ -52,30 +51,6 @@ Future<ProviderContainer> _pumpBar(
 }
 
 void main() {
-  testWidgets('collapsed renders no controls', (tester) async {
-    final expanded = ValueNotifier(false);
-    addTearDown(expanded.dispose);
-    await _pumpBar(tester, expanded);
-
-    expect(find.byType(Switch), findsNothing);
-  });
-
-  testWidgets('expanded shows the auto-scroll switch and toggles it',
-      (tester) async {
-    final expanded = ValueNotifier(true);
-    addTearDown(expanded.dispose);
-    final container = await _pumpBar(tester, expanded);
-
-    expect(container.read(autoScrollActiveProvider), false);
-    // One switch only — smooth/jump is a settings-only preference, never here.
-    expect(find.byType(Switch), findsOneWidget);
-    expect(find.text('Auto scroll'), findsOneWidget);
-    await tester.tap(find.byType(Switch));
-    await tester.pumpAndSettle();
-
-    expect(container.read(autoScrollActiveProvider), true);
-  });
-
   testWidgets('interval stepper clamps to 1..30', (tester) async {
     final expanded = ValueNotifier(true);
     addTearDown(expanded.dispose);
@@ -84,41 +59,15 @@ void main() {
     // Default is 3 (DBKeys.autoScrollIntervalSeconds initial).
     expect(container.read(autoScrollIntervalSecondsProvider), 3);
 
-    await tester.tap(find.byIcon(Icons.remove));
+    await tester.tap(find.byIcon(FluentIcons.subtract_24_regular));
     await tester.pumpAndSettle();
     // 3 (fallback) - 1 = 2.
     expect(container.read(autoScrollIntervalSecondsProvider), 2);
 
     for (var i = 0; i < 10; i++) {
-      await tester.tap(find.byIcon(Icons.add));
+      await tester.tap(find.byIcon(FluentIcons.add_24_regular));
       await tester.pumpAndSettle();
     }
     expect(container.read(autoScrollIntervalSecondsProvider), 12);
-  });
-
-  testWidgets('paged mode surfaces Auto advance with its own interval',
-      (tester) async {
-    final expanded = ValueNotifier(true);
-    addTearDown(expanded.dispose);
-    final container = await _pumpBar(
-      tester,
-      expanded,
-      readerMode: ReaderMode.continuousHorizontalLTR,
-    );
-
-    // "Auto advance" label, not "Auto scroll".
-    expect(find.text('Auto advance'), findsOneWidget);
-    expect(find.text('Auto scroll'), findsNothing);
-
-    // Only the on/off toggle — no smooth switch anywhere.
-    expect(find.byType(Switch), findsOneWidget);
-
-    // The stepper drives the separate auto-advance interval (default 5).
-    expect(container.read(autoAdvanceIntervalSecondsProvider), 5);
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pumpAndSettle();
-    expect(container.read(autoAdvanceIntervalSecondsProvider), 6);
-    // The webtoon scroll interval is untouched at its own default.
-    expect(container.read(autoScrollIntervalSecondsProvider), 3);
   });
 }

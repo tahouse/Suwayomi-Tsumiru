@@ -1,7 +1,10 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/misc.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tsumiru/src/features/settings/presentation/appearance/widgets/eink_mode/eink_mode_settings.dart';
+import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:tsumiru/src/routes/router_config.dart';
 import 'package:tsumiru/src/utils/motion/reduce_motion.dart';
 
@@ -12,15 +15,25 @@ class _ReduceMotionOn extends AppReduceMotion {
   bool build() => true;
 }
 
+class _EinkModeOn extends EInkMode {
+  @override
+  bool? build() => true;
+}
+
 class _Probe {
   bool? reduceMotion;
   ThemeData? theme;
   BuildContext? context;
 }
 
+late SharedPreferences _prefs;
+
 Widget _app(_Probe probe, {List<Override> overrides = const []}) {
   return ProviderScope(
-    overrides: overrides,
+    overrides: [
+      sharedPreferencesProvider.overrideWithValue(_prefs),
+      ...overrides,
+    ],
     child: MaterialApp(
       builder: (context, child) => ReduceMotionScope(child: child!),
       home: Builder(
@@ -91,152 +104,115 @@ Future<void> _expectPageAppearsInstantly(WidgetTester tester) async {
 }
 
 void main() {
-  testWidgets('neither flag leaves motion on', (tester) async {
-    final probe = _Probe();
-    await tester.pumpWidget(_app(probe));
+  setUpAll(() async {
+    SharedPreferences.setMockInitialValues({});
+    _prefs = await SharedPreferences.getInstance();
+  });
 
-    expect(probe.reduceMotion, isFalse);
-    expect(probe.theme!.splashFactory, isNot(NoSplash.splashFactory));
-
+  testWidgets('OS and app flags turn motion off, at runtime and on routes', (
+    tester,
+  ) async {
+    // Neither flag leaves motion on.
+    final control = _Probe();
+    await tester.pumpWidget(_app(control));
+    expect(control.reduceMotion, isFalse);
+    expect(control.theme!.splashFactory, isNot(NoSplash.splashFactory));
     await _pushNext(tester);
     expect(
       _hasTransitionAbove(tester, find.byKey(_nextKey)),
       isTrue,
       reason: 'control: the default route transition is present',
     );
-  });
 
-  testWidgets('OS flag turns motion off and pages appear on the first frame', (
-    tester,
-  ) async {
+    // OS flag.
+    await tester.pumpWidget(const SizedBox.shrink());
     tester.platformDispatcher.accessibilityFeaturesTestValue =
         const FakeAccessibilityFeatures(disableAnimations: true);
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
-    final probe = _Probe();
-    await tester.pumpWidget(_app(probe));
-
-    _expectReduced(probe);
+    final osProbe = _Probe();
+    await tester.pumpWidget(_app(osProbe));
+    _expectReduced(osProbe);
     await _expectPageAppearsInstantly(tester);
-  });
 
-  testWidgets(
-    'app flag alone turns motion off and pages appear on the first frame',
-    (tester) async {
-      final probe = _Probe();
-      await tester.pumpWidget(
-        _app(
-          probe,
-          overrides: [
-            appReduceMotionProvider.overrideWith(_ReduceMotionOn.new),
-          ],
-        ),
-      );
+    // App flag alone.
+    await tester.pumpWidget(const SizedBox.shrink());
+    tester.platformDispatcher.clearAccessibilityFeaturesTestValue();
+    final appProbe = _Probe();
+    await tester.pumpWidget(
+      _app(
+        appProbe,
+        overrides: [appReduceMotionProvider.overrideWith(_ReduceMotionOn.new)],
+      ),
+    );
+    _expectReduced(appProbe);
+    await _expectPageAppearsInstantly(tester);
 
-      _expectReduced(probe);
-      await _expectPageAppearsInstantly(tester);
-    },
-  );
-
-  testWidgets(
-    'app flag hides a closing page at once and shows the page underneath',
-    (tester) async {
-      final probe = _Probe();
-      await tester.pumpWidget(
-        _app(
-          probe,
-          overrides: [
-            appReduceMotionProvider.overrideWith(_ReduceMotionOn.new),
-          ],
-        ),
-      );
-
-      await _pushNext(tester);
-      await _popNext(tester, probe);
-
-      expect(find.byKey(_nextKey), findsNothing);
-      expect(find.byKey(_nextKey, skipOffstage: false), findsOneWidget);
-      expect(find.text('open'), findsOneWidget);
-    },
-  );
-
-  testWidgets(
-    'without reduced motion the closing page is still painted on the first pop frame',
-    (tester) async {
-      final probe = _Probe();
-      await tester.pumpWidget(_app(probe));
-
-      await _pushNext(tester);
-      await _popNext(tester, probe);
-
-      expect(find.byKey(_nextKey), findsOneWidget);
-    },
-  );
-
-  testWidgets('set(true) at runtime turns reduced motion on below the scope', (
-    tester,
-  ) async {
-    final probe = _Probe();
-    await tester.pumpWidget(_app(probe));
-    expect(probe.reduceMotion, isFalse);
-
+    // set(true) at runtime turns reduced motion on below the scope.
+    await tester.pumpWidget(const SizedBox.shrink());
+    final runtimeProbe = _Probe();
+    await tester.pumpWidget(_app(runtimeProbe));
+    expect(runtimeProbe.reduceMotion, isFalse);
     ProviderScope.containerOf(
-      probe.context!,
+      runtimeProbe.context!,
     ).read(appReduceMotionProvider.notifier).set(true);
     await tester.pump();
+    _expectReduced(runtimeProbe);
 
-    _expectReduced(probe);
-  });
+    // A closing page is hidden at once when reduced.
+    await tester.pumpWidget(const SizedBox.shrink());
+    final reducedProbe = _Probe();
+    await tester.pumpWidget(
+      _app(
+        reducedProbe,
+        overrides: [appReduceMotionProvider.overrideWith(_ReduceMotionOn.new)],
+      ),
+    );
+    await _pushNext(tester);
+    await _popNext(tester, reducedProbe);
+    expect(find.byKey(_nextKey), findsNothing);
+    expect(find.byKey(_nextKey, skipOffstage: false), findsOneWidget);
+    expect(find.text('open'), findsOneWidget);
 
-  testWidgets(
-    'reader route transition wraps the page in a closing-page hider when reduced',
-    (tester) async {
-      final probe = _Probe();
-      await tester.pumpWidget(
-        _app(
-          probe,
-          overrides: [
-            appReduceMotionProvider.overrideWith(_ReduceMotionOn.new),
-          ],
-        ),
-      );
-
-      const route = ReaderRoute(mangaId: 1, chapterId: 1, transVertical: false);
-      const page = SizedBox(key: ValueKey('page'));
-      const animation = AlwaysStoppedAnimation<double>(0);
-
-      final result = route.transitionsBuilder(
-        probe.context!,
-        animation,
-        animation,
-        page,
-      );
-      expect(
-        result,
-        isA<ReducedRouteTransition>().having(
-          (w) => w.child,
-          'child',
-          same(page),
-        ),
-      );
-    },
-  );
-
-  testWidgets('reader route transition still slides when motion is on', (
-    tester,
-  ) async {
-    final probe = _Probe();
-    await tester.pumpWidget(_app(probe));
-
+    // The reader route wraps in the closing-page hider when reduced.
     const route = ReaderRoute(mangaId: 1, chapterId: 1, transVertical: false);
     const page = SizedBox(key: ValueKey('page'));
     const animation = AlwaysStoppedAnimation<double>(0);
-
-    final result = route.transitionsBuilder(
-      probe.context!,
+    final reduced = route.transitionsBuilder(
+      reducedProbe.context!,
       animation,
       animation,
       page,
     );
-    expect(identical(result, page), isFalse);
+    expect(
+      reduced,
+      isA<ReducedRouteTransition>().having((w) => w.child, 'child', same(page)),
+    );
+
+    // Without reduced motion the closing page is still painted on the first
+    // pop frame.
+    await tester.pumpWidget(const SizedBox.shrink());
+    final motionProbe = _Probe();
+    await tester.pumpWidget(_app(motionProbe));
+    await _pushNext(tester);
+    await _popNext(tester, motionProbe);
+    expect(find.byKey(_nextKey), findsOneWidget);
+
+    // And the reader still slides when motion is on.
+    final sliding = route.transitionsBuilder(
+      motionProbe.context!,
+      animation,
+      animation,
+      page,
+    );
+    expect(identical(sliding, page), isFalse);
+  });
+
+  testWidgets('E-ink mode on gives reduced motion', (tester) async {
+    final probe = _Probe();
+    await tester.pumpWidget(
+      _app(probe, overrides: [eInkModeProvider.overrideWith(_EinkModeOn.new)]),
+    );
+    _expectReduced(probe);
+    await _expectPageAppearsInstantly(tester);
   });
 }

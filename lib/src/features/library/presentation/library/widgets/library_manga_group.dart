@@ -4,8 +4,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../constants/enum.dart';
 import '../../../../../utils/extensions/custom_extensions.dart';
@@ -16,9 +16,6 @@ import '../../../domain/library_group.dart';
 import '../controller/library_controller.dart';
 import '../controller/library_grouping.dart';
 
-/// The "Group" tab inside [LibraryMangaOrganizer]: what the library is bucketed
-/// by, how those buckets are presented, and the per-group affordances (tab
-/// strip, item counts, hidden categories).
 class LibraryMangaGroup extends ConsumerWidget {
   const LibraryMangaGroup({super.key});
 
@@ -54,13 +51,11 @@ class LibraryMangaGroup extends ConsumerWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               for (final type in LibraryGroup.all)
-                // Track status needs a logged-in tracker to bucket by.
                 if (type != LibraryGroup.byTrackStatus || hasTrackers)
                   RadioListTile<int>(value: type, title: Text(label(type))),
             ],
           ),
         ),
-        // Ungrouped is a single flat list, so there are no groups to lay out.
         if (isGrouped) ...[
           OrganizerHeading(context.l10n.groupStyle),
           Padding(
@@ -81,15 +76,20 @@ class LibraryMangaGroup extends ConsumerWidget {
               ],
             ),
           ),
-          // One modifier key per style — see `_groupedBody` in
-          // library_screen.dart for how the four states combine.
-          if (style == LibraryGroupStyle.tabs)
+          if (style == LibraryGroupStyle.tabs) ...[
             CustomCheckboxListTile(
               title: context.l10n.categoryTabs,
               provider: categoryTabsProvider,
               onChanged: ref.read(categoryTabsProvider.notifier).update,
-            )
-          else
+            ),
+            if (current == LibraryGroup.byDefault)
+              CustomCheckboxListTile(
+                title: context.l10n.showAllCategoryTab,
+                provider: showAllCategoryTabProvider,
+                onChanged:
+                    ref.read(showAllCategoryTabProvider.notifier).update,
+              ),
+          ] else
             CustomCheckboxListTile(
               title: context.l10n.sectionHeadersShowAllCategories,
               provider: sectionHeadersShowAllCategoriesProvider,
@@ -97,14 +97,20 @@ class LibraryMangaGroup extends ConsumerWidget {
                   .read(sectionHeadersShowAllCategoriesProvider.notifier)
                   .update,
             ),
-          // Hidden categories only exist under the category grouping.
-          if (current == LibraryGroup.byDefault)
+          if (current == LibraryGroup.byDefault) ...[
             CustomCheckboxListTile(
               title: context.l10n.showHiddenCategories,
               provider: showHiddenCategoriesProvider,
               onChanged: ref.read(showHiddenCategoriesProvider.notifier).update,
             ),
-          // Decorates whichever group label is on screen, tab or section.
+            CustomCheckboxListTile(
+              title: context.l10n.showEmptyCategoriesSearch,
+              provider: showEmptyCategoriesSearchProvider,
+              onChanged: ref
+                  .read(showEmptyCategoriesSearchProvider.notifier)
+                  .update,
+            ),
+          ],
           CustomCheckboxListTile(
             title: context.l10n.categoryNumberOfItems,
             provider: categoryNumberOfItemsProvider,

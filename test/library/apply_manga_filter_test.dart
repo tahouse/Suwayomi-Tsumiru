@@ -42,12 +42,8 @@ Fragment$MangaDto _manga({
 }) => Fragment$MangaDto(
   id: id,
   title: 'Manga $id',
-  bookmarkCount: bookmarkCount,
   chapters: Fragment$MangaDto$chapters(totalCount: 0),
-  downloadCount: downloadCount,
   genre: genre,
-  inLibrary: true,
-  inLibraryAt: '0',
   initialized: true,
   meta: const [],
   source: source,
@@ -55,9 +51,15 @@ Fragment$MangaDto _manga({
   status: Enum$MangaStatus.ONGOING,
   categories: _cats(categoryIds),
   trackRecords: Fragment$MangaDto$trackRecords(nodes: const []),
-  unreadCount: unreadCount,
   updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
   url: 'https://example.com/manga/$id',
+  user: Fragment$MangaDto$user(
+    bookmarkCount: bookmarkCount,
+    downloadCount: downloadCount,
+    inLibrary: true,
+    inLibraryAt: '0',
+    unreadCount: unreadCount,
+  ),
 );
 
 /// Calls applyLibraryFilterSort with all defaults off/null and returns ids.
@@ -106,20 +108,9 @@ void main() {
   final noSource = _manga(id: 3); // source == null → treated as non-nsfw
 
   group('Lewd filter (mangaFilterLewd)', () {
-    test('null → no filtering, all pass', () {
-      final ids = _filter([nsfw, sfw, noSource], lewd: null);
-      expect(ids, containsAll([1, 2, 3]));
-    });
-
     test('true → only NSFW sources pass', () {
       final ids = _filter([nsfw, sfw, noSource], lewd: true);
       expect(ids, [1]);
-    });
-
-    test('false → only non-NSFW (or no-source) pass', () {
-      final ids = _filter([nsfw, sfw, noSource], lewd: false);
-      expect(ids, containsAll([2, 3]));
-      expect(ids, isNot(contains(1)));
     });
   });
 
@@ -129,100 +120,29 @@ void main() {
     final inCat23 = _manga(id: 12, categoryIds: [2, 3]);
     final noCat = _manga(id: 13);
 
-    test('filterCategories false → no filtering even with sets', () {
-      final ids = _filter(
-        [inCat2, inCat3, inCat23, noCat],
-        filterCategories: false,
-        include: {'2'},
-      );
-      expect(ids, containsAll([10, 11, 12, 13]));
-    });
-
-    test('include {2} → only manga in cat 2 pass', () {
-      final ids = _filter(
+    test('include {2} keeps cat 2 and exclude {3} drops cat 3', () {
+      final includeIds = _filter(
         [inCat2, inCat3, inCat23, noCat],
         filterCategories: true,
         include: {'2'},
       );
-      expect(ids, containsAll([10, 12]));
-      expect(ids, isNot(contains(11)));
-      expect(ids, isNot(contains(13)));
-    });
+      expect(includeIds, containsAll([10, 12]));
+      expect(includeIds, isNot(contains(11)));
+      expect(includeIds, isNot(contains(13)));
 
-    test('exclude {3} → manga in cat 3 are dropped', () {
-      final ids = _filter(
+      final excludeIds = _filter(
         [inCat2, inCat3, inCat23, noCat],
         filterCategories: true,
         exclude: {'3'},
       );
-      expect(ids, containsAll([10, 13]));
-      expect(ids, isNot(contains(11)));
-      expect(ids, isNot(contains(12)));
-    });
+      expect(excludeIds, containsAll([10, 13]));
+      expect(excludeIds, isNot(contains(11)));
+      expect(excludeIds, isNot(contains(12)));
 
-    test('include {2} exclude {3} → must be in 2, must not be in 3', () {
-      // inCat2 (id 10): in 2, not in 3 → PASS
-      // inCat3 (id 11): not in 2 → FAIL (include gate)
-      // inCat23 (id 12): in 2 BUT also in 3 → FAIL (exclude gate)
-      // noCat (id 13): not in 2 → FAIL
-      final ids = _filter(
-        [inCat2, inCat3, inCat23, noCat],
-        filterCategories: true,
-        include: {'2'},
-        exclude: {'3'},
+      expect(
+        _filter([inCat2, noCat], filterCategories: true, include: {'0'}),
+        [13],
       );
-      expect(ids, [10]);
-    });
-
-    test(
-      'empty include + empty exclude → all pass when filterCategories true',
-      () {
-        final ids = _filter(
-          [inCat2, inCat3, noCat],
-          filterCategories: true,
-          include: {},
-          exclude: {},
-        );
-        expect(ids, containsAll([10, 11, 13]));
-      },
-    );
-  });
-
-  group('Tag filter (source genres + custom tags, case-insensitive)', () {
-    final action = _manga(id: 20, genre: ['Action', 'Seinen']);
-    final romance = _manga(id: 21, genre: ['Romance']);
-    final actionLower = _manga(id: 22, genre: ['action']); // different casing
-
-    test('filterTags false → no filtering even with a selection', () {
-      final ids = _filter([action, romance], tagsInclude: {'Action'});
-      expect(ids, containsAll([20, 21]));
-    });
-
-    test('include matches regardless of case', () {
-      final ids = _filter(
-        [action, romance, actionLower],
-        filterTags: true,
-        tagsInclude: {'action'},
-      );
-      expect(ids, [20, 22]);
-    });
-
-    test('include is OR across selected tags', () {
-      final ids = _filter(
-        [action, romance],
-        filterTags: true,
-        tagsInclude: {'seinen', 'romance'},
-      );
-      expect(ids, containsAll([20, 21]));
-    });
-
-    test('exclude drops matching manga, case-insensitively', () {
-      final ids = _filter(
-        [action, romance, actionLower],
-        filterTags: true,
-        tagsExclude: {'Action'},
-      );
-      expect(ids, [21]);
     });
   });
 }

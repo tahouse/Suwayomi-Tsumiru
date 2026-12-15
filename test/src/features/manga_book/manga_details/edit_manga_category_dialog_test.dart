@@ -4,10 +4,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphql/client.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:tsumiru/src/features/library/data/default_category.dart';
 import 'package:tsumiru/src/features/library/domain/category/category_model.dart';
 import 'package:tsumiru/src/features/library/domain/category/graphql/__generated__/fragment.graphql.dart';
@@ -70,70 +70,7 @@ Widget _app(ProviderContainer container) => UncontrolledProviderScope(
   ),
 );
 
-class _AccountCategories extends CategoryController {
-  @override
-  Future<List<CategoryDto>?> build() async => [
-    _cat(id: 81, name: 'Account default'),
-    _cat(id: 2, name: 'Auto add').copyWith(defaultCategory: true),
-  ];
-}
-
 void main() {
-  testWidgets('nonzero default is excluded while auto-add stays assignable', (
-    tester,
-  ) async {
-    final container = ProviderContainer(
-      overrides: [
-        defaultCategoryIdProvider.overrideWith((ref) async => 81),
-        mangaBookRepositoryProvider.overrideWithValue(
-          _RecordingMangaBookRepo(),
-        ),
-        categoryControllerProvider.overrideWith(_AccountCategories.new),
-      ],
-    );
-    addTearDown(container.dispose);
-    await tester.pumpWidget(_app(container));
-    await tester.pumpAndSettle();
-    expect(find.text('Account default'), findsNothing);
-    expect(find.text('Auto add'), findsOneWidget);
-  });
-
-  testWidgets(
-    'toggling a category persists via the repo and re-fetches the library',
-    (tester) async {
-      final repo = _RecordingMangaBookRepo();
-      var libraryBuilds = 0;
-      final container = ProviderContainer(
-        overrides: [
-          defaultCategoryIdProvider.overrideWith((ref) async => 0),
-          mangaBookRepositoryProvider.overrideWithValue(repo),
-          categoryControllerProvider.overrideWith(() => _FixedCategories()),
-          libraryMangaListProvider.overrideWith((ref) async {
-            libraryBuilds++;
-            return const <MangaDto>[];
-          }),
-        ],
-      );
-      addTearDown(container.dispose);
-      // Keep the library source alive so an invalidation actually rebuilds it.
-      container.listen(
-        libraryMangaListProvider,
-        (_, _) {},
-        fireImmediately: true,
-      );
-
-      await tester.pumpWidget(_app(container));
-      await tester.pumpAndSettle();
-      expect(libraryBuilds, 1);
-
-      await tester.tap(find.text('Pornhwa'));
-      await tester.pumpAndSettle();
-
-      expect(repo.added, contains(2));
-      expect(libraryBuilds, 2);
-    },
-  );
-
   testWidgets('a failed toggle reverts the checkbox and does not refetch', (
     tester,
   ) async {

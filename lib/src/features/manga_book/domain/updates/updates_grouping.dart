@@ -7,9 +7,7 @@
 import '../../../../utils/extensions/custom_extensions.dart';
 import '../chapter/chapter_model.dart';
 
-/// One display row on the Updates page: a representative [head] chapter, plus
-/// any further same-manga/same-day chapters folded into [tail]. An ungrouped
-/// chapter is an entry with an empty [tail].
+/// An ungrouped chapter has an empty [tail].
 class UpdatesGroupedEntry {
   const UpdatesGroupedEntry({required this.head, required this.tail});
 
@@ -19,111 +17,140 @@ class UpdatesGroupedEntry {
   int get mangaId => head.mangaId;
 }
 
-/// Groups consecutive chapters that share the same manga and the same calendar
-/// day into [UpdatesGroupedEntry] records. Ungrouped chapters become an entry
-/// with an empty tail. Grouping only merges strictly consecutive rows — a
-/// manga interrupted by a different one in between starts a new group.
-///
-/// Each run is kept in original (chronological) order until it is closed, so
-/// [pickGroupHead] always sees the group's true member order — folding the
-/// head choice into the run incrementally would let an already-superseded
-/// pick reappear once later reads/unreads are added.
+/// Joins a series' rows from the same day even when another series sits between them.
 List<UpdatesGroupedEntry> groupUpdatesForDisplay(
   List<ChapterWithMangaDto> items,
 ) {
-  final runs = <List<ChapterWithMangaDto>>[];
+  final groups = <List<ChapterWithMangaDto>>[];
   for (final item in items) {
-    final last = runs.lastOrNull;
-    if (last != null &&
-        last.first.mangaId == item.mangaId &&
-        int.tryParse(item.fetchedAt)
-            .isSameDayAs(int.tryParse(last.first.fetchedAt))) {
-      last.add(item);
-    } else {
-      runs.add([item]);
+    var placed = false;
+    for (final group in groups) {
+      if (group.first.mangaId == item.mangaId &&
+          _sameFetchDay(group.first, item)) {
+        group.add(item);
+        placed = true;
+        break;
+      }
     }
+    if (!placed) groups.add([item]);
   }
-  return [for (final run in runs) _closeRun(run)];
+  return [for (final group in groups) _closeGroup(group)];
 }
 
-UpdatesGroupedEntry _closeRun(List<ChapterWithMangaDto> run) {
-  final head = pickGroupHead(run);
+UpdatesGroupedEntry _closeGroup(List<ChapterWithMangaDto> group) {
+  final head = pickGroupHead(group);
   return UpdatesGroupedEntry(
     head: head,
-    tail: [for (final c in run) if (c.id != head.id) c],
+    tail: [
+      for (final c in group)
+        if (c.id != head.id) c,
+    ],
   );
 }
 
-/// Picks the representative chapter for a group: the most recently released
-/// unread chapter, or the most recently released chapter if all are already
-/// read — matching WebUI behaviour.
-///
-/// Chosen by explicit [ChapterWithMangaDto.fetchedAt]/[sourceOrder]
-/// comparison rather than by list position (first/last): the real feed
-/// (`UpdatesRepository.getRecentChaptersPage`) orders chapters newest-first,
-/// so "last in the list" is actually the OLDEST chapter in a group, not the
-/// newest — using list position here previously picked the oldest unread
-/// chapter as the headline instead of the newest.
+// Unparsable timestamps share one null day per manga.
+bool _sameFetchDay(ChapterWithMangaDto a, ChapterWithMangaDto b) {
+  final fa = int.tryParse(a.fetchedAt);
+  final fb = int.tryParse(b.fetchedAt);
+  if (fa == null || fb == null) return fa == null && fb == null;
+  return fa.isSameDayAs(fb);
+}
+
 ChapterWithMangaDto pickGroupHead(List<ChapterWithMangaDto> chapters) {
   assert(chapters.isNotEmpty);
-  final unread = [for (final c in chapters) if (!c.isRead) c];
-  final candidates = unread.isNotEmpty ? unread : chapters;
-  return candidates.reduce(
-    (a, b) => _releasedAfter(b, a) ? b : a,
-  );
+  final unread = [
+    for (final c in chapters)
+      if (!c.user.isRead) c,
+  ];
+  if (unread.isEmpty) {
+    return chapters.reduce((a, b) => _releasedAfter(b, a) ? b : a);
+  }
+  return unread.reduce((a, b) => _releasedAfter(b, a) ? a : b);
 }
 
-/// True when [a] was released strictly after [b] — by [fetchedAt], falling
-/// back to [sourceOrder] (ascending = chronological reading order, see
-/// offline_download_providers.dart's `inReadingOrder` sort) to break ties
-/// within the same fetch batch.
+/// Break equal fetch timestamps by sourceOrder, which increases in reading order.
 bool _releasedAfter(ChapterWithMangaDto a, ChapterWithMangaDto b) {
-  final fetchedCompare = (int.tryParse(a.fetchedAt) ?? 0)
-      .compareTo(int.tryParse(b.fetchedAt) ?? 0);
+  final fetchedCompare = (int.tryParse(a.fetchedAt) ?? 0).compareTo(
+    int.tryParse(b.fetchedAt) ?? 0,
+  );
   if (fetchedCompare != 0) return fetchedCompare > 0;
   return a.sourceOrder.compareTo(b.sourceOrder) > 0;
 }
 
-/// Flat indices that should carry a date header: the first occurrence of
-/// each calendar day in [items], in scan order.
-///
-/// The feed is normally sorted newest-first, so days only ever appear in one
-/// contiguous run — but `UpdatesRepository.getRecentChaptersPage` pages
-/// through a live, growing table with plain offset pagination (its own doc
-/// comment on `updatesPageSize` notes "the offset step must match, or pages
-/// overlap and the list repeats rows"), so a background update arriving
-/// mid-scroll can shift the offset window and re-surface a "today" row again
-/// after the list has already moved on into "yesterday". Keying headers off
-/// "first time this day was seen" instead of "does this row's day differ
-/// from the row right before it" means a stray repeat like that just folds
-/// silently into the day it belongs to instead of opening a second header
-/// for a day already shown further up.
+/// Headers mark the first occurrence of each day; live offset pagination can repeat days out of order.
 Set<int> dateHeaderIndices(List<ChapterWithMangaDto> items) {
   final seenDays = <int>{};
   final headerIndices = <int>{};
   for (var i = 0; i < items.length; i++) {
     final fetchedAt = int.tryParse(items[i].fetchedAt);
     if (fetchedAt == null) continue;
-    final dayKey = DateTime.fromMillisecondsSinceEpoch(fetchedAt * 1000)
-        .startOfDay
-        .millisecondsSinceEpoch;
+    final dayKey = DateTime.fromMillisecondsSinceEpoch(
+      fetchedAt * 1000,
+    ).startOfDay.millisecondsSinceEpoch;
     if (seenDays.add(dayKey)) headerIndices.add(i);
   }
   return headerIndices;
 }
 
-/// Maps each group's head flat-list index to its position in [groups] —
-/// computed once for the whole result and shared, instead of every row's
-/// `itemBuilder` call doing its own O(groups) scan to answer "is this flat
-/// index a group head, and if so which group?" A flat index absent from the
-/// map is a tail member (or out of range): the caller should render nothing
-/// for it, since its group already rendered at the head's index.
-Map<int, int> headFlatIndexToDisplayIndex(List<UpdatesGroupedEntry> groups) {
-  final map = <int, int>{};
-  var flatCursor = 0;
+class UpdatesDaySection {
+  const UpdatesDaySection({
+    required this.headerFlatIndex,
+    required this.dayKey,
+    required this.groups,
+  });
+
+  final int headerFlatIndex;
+  final int? dayKey;
+  final List<UpdatesGroupedEntry> groups;
+}
+
+List<UpdatesDaySection> groupUpdatesByDay(
+  List<ChapterWithMangaDto> items,
+  List<UpdatesGroupedEntry> groups,
+) {
+  final groupOfId = <int, int>{};
   for (var g = 0; g < groups.length; g++) {
-    map[flatCursor] = g;
-    flatCursor += 1 + groups[g].tail.length;
+    groupOfId[groups[g].head.id] = g;
+    for (final c in groups[g].tail) {
+      groupOfId[c.id] = g;
+    }
+  }
+  final sections = <int?, UpdatesDaySection>{};
+  final placed = <int>{};
+  for (var i = 0; i < items.length; i++) {
+    final g = groupOfId[items[i].id];
+    if (g == null || !placed.add(g)) continue;
+    final fetchedAt = int.tryParse(items[i].fetchedAt);
+    final dayKey = fetchedAt == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(
+            fetchedAt * 1000,
+          ).startOfDay.millisecondsSinceEpoch;
+    (sections[dayKey] ??= UpdatesDaySection(
+      headerFlatIndex: i,
+      dayKey: dayKey,
+      groups: [],
+    )).groups.add(groups[g]);
+  }
+  return sections.values.toList();
+}
+
+Map<int, int> headFlatIndexToDisplayIndex(
+  List<ChapterWithMangaDto> items,
+  List<UpdatesGroupedEntry> groups,
+) {
+  final groupOfId = <int, int>{};
+  for (var g = 0; g < groups.length; g++) {
+    groupOfId[groups[g].head.id] = g;
+    for (final c in groups[g].tail) {
+      groupOfId[c.id] = g;
+    }
+  }
+  final map = <int, int>{};
+  final seenGroups = <int>{};
+  for (var i = 0; i < items.length; i++) {
+    final g = groupOfId[items[i].id];
+    if (g != null && seenGroups.add(g)) map[i] = g;
   }
   return map;
 }

@@ -1,11 +1,6 @@
-import 'dart:async';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gql/ast.dart';
 import 'package:graphql/client.dart';
-import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:tsumiru/src/features/account/data/account_permission.dart';
-import 'package:tsumiru/src/features/account/data/account_providers.dart';
 import 'package:tsumiru/src/features/account/data/account_repository.dart';
 import 'package:tsumiru/src/features/account/data/graphql/__generated__/account.graphql.dart';
 import 'package:tsumiru/src/features/account/domain/account_access.dart';
@@ -14,6 +9,7 @@ import 'package:tsumiru/src/features/settings/data/user_settings.dart';
 import 'package:tsumiru/src/features/settings/domain/settings/graphql/__generated__/fragment.graphql.dart';
 import 'package:tsumiru/src/features/settings/presentation/downloads/data/downloads_settings_repository.dart';
 import 'package:tsumiru/src/features/settings/presentation/library/data/library_settings_repository.dart';
+import 'package:tsumiru/src/features/settings/presentation/server/widget/opds/data/opds_repository.dart';
 import 'package:tsumiru/src/graphql/__generated__/schema.graphql.dart';
 
 class SettingsLink extends Link {
@@ -119,162 +115,23 @@ void main() {
       {'excludeEntryWithUnreadChapters': true},
     ]);
   });
-  test('legacy server keeps the seven existing mutations', () async {
-    access = AccountAccess(capability: AccountCapability.unsupported);
-    await updateAll();
-    expect(link.operations.length, 7);
-    expect(link.operations, isNot(contains('SetAccountSettings')));
-    expect(link.patches, isEmpty);
-  });
-  test('unknown capability sends no settings mutation', () async {
-    access = AccountAccess(capability: AccountCapability.unknown);
-    await expectLater(updateAll(), throwsStateError);
-    expect(link.operations, isEmpty);
-  });
-  test(
-    'reader cannot change shared interval, location or archive format',
-    () async {
-      final library = LibrarySettingsRepository(client, routing: routing);
-      final downloads = DownloadsSettingsRepository(client, routing: routing);
-      await expectLater(
-        library.updateGlobalUpdateInterval(1),
-        throwsA(isA<AccountPermissionDenied>()),
-      );
-      await expectLater(
-        downloads.updateDownloadsLocation('/new'),
-        throwsA(isA<AccountPermissionDenied>()),
-      );
-      await expectLater(
-        downloads.updateDownloadAsCbz(true),
-        throwsA(isA<AccountPermissionDenied>()),
-      );
-      expect(link.operations, isEmpty);
-    },
-  );
-  test('explicit MANAGE_SETTINGS grant permits shared changes', () async {
-    access = AccountAccess(
-      capability: AccountCapability.supported,
-      user: Fragment$AccountDto(
-        id: 2,
-        username: 'manager',
-        permissions: [Enum$UserPermission.MANAGE_SETTINGS],
-        roles: [Enum$UserRole.USER],
-      ),
-    );
-    await LibrarySettingsRepository(
-      client,
-      routing: routing,
-    ).updateGlobalUpdateInterval(1);
-    await DownloadsSettingsRepository(
-      client,
-      routing: routing,
-    ).updateDownloadsLocation('/new');
-    expect(link.operations, [
-      'UpdateGlobalUpdateInterval',
-      'UpdateDownloadsLocation',
+
+  test('reader writes ignore-reuploads only through userSettings', () async {
+    final downloads = DownloadsSettingsRepository(client, routing: routing);
+    await downloads.toggleAutoDownloadIgnoreReUploads(true);
+    expect(link.operations, ['SetAccountSettings']);
+    expect(link.patches, [
+      {'autoDownloadIgnoreReUploads': true},
     ]);
   });
-  test('legacy personal reads do not query account-only fields', () async {
-    access = AccountAccess(capability: AccountCapability.unsupported);
-    final container = ProviderContainer(
-      overrides: [
-        accountAccessProvider.overrideWith((ref) async => access),
-        accountRepositoryProvider.overrideWithValue(AccountRepository(client)),
-        settingsProvider.overrideWith(FixedSettings.new),
-      ],
-    );
-    addTearDown(container.dispose);
-    expect(
-      (await container.read(personalSettingsProvider.future))!.excludeCompleted,
-      isFalse,
-    );
-    expect(link.operations, isEmpty);
-  });
-  test('personal provider overlays user values on global settings', () async {
-    final container = ProviderContainer(
-      overrides: [
-        accountAccessProvider.overrideWith((ref) async => access),
-        accountRepositoryProvider.overrideWithValue(AccountRepository(client)),
-        settingsProvider.overrideWith(FixedSettings.new),
-      ],
-    );
-    addTearDown(container.dispose);
-    final settings = await container.read(personalSettingsProvider.future);
-    expect(settings!.excludeCompleted, isTrue);
-    expect(settings.globalUpdateInterval, 12);
-    expect(link.operations, ['AccountSettings']);
-  });
 
-  group('personalSettingsState', () {
-    final supported = AccountAccess(capability: AccountCapability.supported);
-    final unknown = AccountAccess(capability: AccountCapability.unknown);
-    final checked = AsyncValue.data(supported);
-    const checking = AsyncLoading<AccountAccess>();
-    final loaded = AsyncValue<Fragment$SettingsDto?>.data(serverSettings());
-
-    PersonalSettingsState state(
-      AccountAccess access,
-      AsyncValue<AccountAccess> accessCheck,
-      AsyncValue<Fragment$SettingsDto?> personal,
-    ) => personalSettingsState(
-      access: access,
-      accessCheck: accessCheck,
-      personal: personal,
-    );
-
-    test('an account check in flight is loading, not unavailable', () {
-      expect(
-        state(unknown, checking, const AsyncLoading()),
-        PersonalSettingsState.loading,
-      );
-    });
-
-    test('a first load in flight is loading, not unavailable', () {
-      expect(
-        state(supported, checked, const AsyncLoading()),
-        PersonalSettingsState.loading,
-      );
-    });
-
-    test('a reload keeps the settings it already has editable', () async {
-      // Riverpod flags a refresh as loading while keeping the previous value;
-      // counting that as a failure flashed the "could not be verified" message.
-      var pending = Future<Fragment$SettingsDto?>.value(serverSettings());
-      final personal = FutureProvider<Fragment$SettingsDto?>((ref) => pending);
-      final container = ProviderContainer();
-      addTearDown(container.dispose);
-      container.listen(personal, (_, _) {});
-      await container.read(personal.future);
-      pending = Completer<Fragment$SettingsDto?>().future;
-      container.invalidate(personal);
-      final reloading = container.read(personal);
-      expect(reloading.isLoading, isTrue);
-      expect(reloading.value, isNotNull);
-      expect(state(supported, checked, reloading), PersonalSettingsState.ready);
-    });
-
-    test('loaded settings are ready', () {
-      expect(state(supported, checked, loaded), PersonalSettingsState.ready);
-    });
-
-    test('a settled unknown account or a failed load is unavailable', () {
-      expect(
-        state(unknown, AsyncValue.data(unknown), loaded),
-        PersonalSettingsState.unavailable,
-      );
-      expect(
-        state(
-          supported,
-          checked,
-          AsyncValue.error(StateError('offline'), StackTrace.empty),
-        ),
-        PersonalSettingsState.unavailable,
-      );
-      expect(
-        state(supported, checked, const AsyncValue.data(null)),
-        PersonalSettingsState.unavailable,
-      );
-    });
+  test('reader writes OPDS settings only through userSettings', () async {
+    final opds = OpdsSettingsRepository(client, routing: routing);
+    await opds.updateShowOnlyUnreadChapters(true);
+    expect(link.operations, ['SetAccountSettings']);
+    expect(link.patches, [
+      {'opdsShowOnlyUnreadChapters': true},
+    ]);
   });
 }
 

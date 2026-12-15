@@ -1,44 +1,32 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tsumiru/src/constants/db_keys.dart';
+import 'package:tsumiru/src/features/offline/data/offline_server_identity.dart';
 import 'package:tsumiru/src/features/offline/data/offline_server_identity_repository.dart';
 
 void main() {
-  test('uses an existing server identity without writing', () async {
-    var writes = 0;
-
-    final result = await resolveServerInstanceId(
-      read: () async => 'existing-id',
-      write: (_) async => writes++,
-      create: () => 'new-id',
-    );
-
-    expect(result, 'existing-id');
-    expect(writes, 0);
-  });
-
-  test('creates missing identity and trusts the value read back', () async {
-    var reads = 0;
-    String? written;
-
-    final result = await resolveServerInstanceId(
-      read: () async => reads++ == 0 ? null : 'server-value',
-      write: (value) async => written = value,
-      create: () => 'candidate-value',
-    );
-
-    expect(written, 'candidate-value');
-    expect(result, 'server-value');
-  });
-
-  test('fails closed when the server does not persist the identity', () async {
-    await expectLater(
-      resolveServerInstanceId(
-        read: () async => null,
-        write: (_) async {},
-        create: () => 'candidate-value',
+  test('the identity address prefers the external one, else the default', () {
+    expect(
+      identityBaseUrl(
+        active: 'http://192.168.1.10:4567',
+        external: 'https://reader.test',
       ),
-      throwsStateError,
+      'https://reader.test',
+    );
+    expect(
+      identityBaseUrl(active: 'http://192.168.1.10:4567', external: ' '),
+      'http://192.168.1.10:4567',
+    );
+    final cleared = identityBaseUrl(active: null, external: null);
+    expect(cleared, isNull);
+    expect(
+      serverAddress(baseUrl: cleared, port: null, addPort: false),
+      serverAddress(
+        baseUrl: DBKeys.serverUrl.initial as String,
+        port: null,
+        addPort: false,
+      ),
     );
   });
 

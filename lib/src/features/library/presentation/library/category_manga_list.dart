@@ -6,9 +6,10 @@
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../graphql/__generated__/schema.graphql.dart';
 import '../../../../routes/router_config.dart';
@@ -17,7 +18,9 @@ import '../../../../utils/misc/toast/toast.dart';
 import '../../../../utils/motion/reduce_motion.dart';
 import '../../../../widgets/confirm_bulk_download_dialog.dart';
 import '../../../../widgets/download_presets_menu.dart';
+import '../../../../widgets/eink_paging/eink_paged_list.dart';
 import '../../../../widgets/emoticons.dart';
+import '../../../../widgets/popup_widgets/confirm_action.dart';
 import '../../../../widgets/selection_action_bar.dart';
 import '../../../../widgets/shell/update_banner_state.dart';
 import '../../../account/data/account_permission.dart';
@@ -31,7 +34,7 @@ import '../../../manga_book/domain/chapter/chapter_model.dart';
 import '../../../manga_book/domain/manga/manga_model.dart';
 import '../../../manga_book/presentation/manga_details/controller/scanlator_dedup.dart';
 import '../../../manga_book/presentation/manga_details/widgets/edit_manga_category_dialog.dart';
-import '../../../migration/domain/migration_models.dart';
+import '../../../migration/presentation/screens/migration_window.dart';
 import '../../../offline/data/offline_chapter_catchup.dart';
 import '../../../offline/data/offline_database.dart';
 import '../../../offline/data/offline_download_providers.dart';
@@ -39,8 +42,11 @@ import '../../../offline/data/offline_repository.dart';
 import '../../../offline/data/offline_runtime_storage.dart';
 import '../../../offline/data/server_reachability.dart';
 import '../../../offline/presentation/keep_rule_picker.dart';
+import '../../../offline/presentation/offline_action_confirmations.dart';
 import '../../../offline/presentation/offline_view_loading.dart';
+import '../../../settings/presentation/appearance/widgets/eink_mode/eink_mode_settings.dart';
 import '../../../tracking/domain/track_progress_gate.dart';
+import '../../data/default_category.dart';
 import 'controller/library_controller.dart';
 import 'controller/library_manga_list.dart';
 import 'widgets/edit_mangas_category_dialog.dart';
@@ -60,8 +66,8 @@ List<int> serverDownloadIds(
       ChapterDownloadCandidate(
         id: chapter.id,
         chapterNumber: chapter.chapterNumber,
-        isRead: chapter.isRead,
-        isDownloaded: chapter.isDownloaded,
+        isRead: chapter.user.isRead,
+        isDownloaded: chapter.user.isDownloaded,
       ),
   ], preset);
 }
@@ -74,13 +80,14 @@ class CategoryMangaList extends HookConsumerWidget {
     final canDownload = ref
         .watch(settledAccountAccessProvider)
         .allows(Enum$UserPermission.DOWNLOAD_CHAPTERS);
+    final einkMode = ref.watch(eInkModeProvider).ifNull();
     final provider = categoryMangaListWithQueryAndFilterProvider(
       categoryId: categoryId,
     );
     final mangaList = ref.watch(provider);
     refresh() => ref.invalidate(categoryMangaListProvider(categoryId));
     useEffect(() {
-      // Effect bodies run during build; invalidating a provider there throws.
+      // Effects run during build, when provider invalidation is forbidden.
       if (mangaList.isNotLoading) {
         Future.microtask(() {
           if (context.mounted) refresh();
@@ -89,13 +96,21 @@ class CategoryMangaList extends HookConsumerWidget {
       return;
     }, []);
 
-    // Multi-select: long-press starts selection, tap toggles
-    // while selecting else opens the manga. Selection is per this category list.
     final selection = useState<Set<int>>(const {});
+    final lastSelectedId = useState<int?>(null);
     final selecting = selection.value.isNotEmpty;
+    useEffect(() {
+      if (!selecting) lastSelectedId.value = null;
+      return null;
+    }, [selecting]);
     void toggle(int id) {
       final next = {...selection.value};
-      if (!next.add(id)) next.remove(id);
+      if (next.add(id)) {
+        lastSelectedId.value = id;
+      } else {
+        next.remove(id);
+        if (next.isEmpty) lastSelectedId.value = null;
+      }
       selection.value = next;
     }
 
@@ -107,25 +122,27 @@ class CategoryMangaList extends HookConsumerWidget {
       }
     }
 
-    // Mark every chapter of the selected series read / unread, via the bulk
-    // chapter mutation (one batch per series).
     Future<void> markSelection(bool read) async {
+      if (!await confirmAction(
+            context,
+            title: read ? context.l10n.markAsRead : context.l10n.markAsUnread,
+            message: context.l10n.confirmSeriesReadMessage,
+            action: read ? context.l10n.markAsRead : context.l10n.markAsUnread,
+          ) ||
+          !context.mounted) {
+        return;
+      }
       final ids = selection.value.toList();
       selection.value = const {};
       final repo = ref.read(mangaBookRepositoryProvider);
       final offlineDb = ref.read(offlineReadDatabaseProvider);
-      // Captured up front: the loop below awaits a network call per series, so
-      // this widget may unmount before a later iteration's fire-and-forget
-      // tracker push runs. A container obtained now stays valid regardless —
-      // unlike `ref.read`, which throws once this element is disposed.
+      // Capture container.read before awaits so tracker pushes remain valid after widget disposal.
       final containerRead = ProviderScope.containerOf(
         context,
         listen: false,
       ).read;
       var allOk = true;
       for (final id in ids) {
-        // Server first; offline, fall back to the catalog chapter rows
-        // instead of failing the whole series silently.
         List<int> cids;
         try {
           final chapters = await repo.getChapterList(id);
@@ -138,13 +155,10 @@ class CategoryMangaList extends HookConsumerWidget {
           cids = [for (final c in await offlineDb.chaptersForManga(id)) c.id];
         }
         if (cids.isNotEmpty) {
-          // Offline-aware write-through: the local rows are updated first (so
-          // the change survives offline + restart and keeps Resume truthful),
-          // then the server bulk write — same fix as the chapter-list icons.
+          // Persist local read state before the server write so offline changes survive restart.
           final ok = await recordReadState(ref, chapterIds: cids, isRead: read);
           if (!ok) allOk = false;
-          // Marking a whole series read here bypasses the reader, so push the
-          // new progress to the bound tracker(s) explicitly (manual path).
+          // Bulk mark-read bypasses the reader, so tracker progress needs an explicit push.
           if (read && ok) {
             unawaited(
               maybeTrackProgressOnReadFetch(
@@ -157,13 +171,11 @@ class CategoryMangaList extends HookConsumerWidget {
           }
         }
       }
-      // refresh() only re-buckets cached DTOs; unreadCount needs a real refetch.
+      // refresh() only re-buckets cached DTOs; unreadCount needs a refetch.
       ref.invalidate(libraryMangaListProvider);
       refresh();
       if (!context.mounted) return;
-      // A server failure with offline inactive means nothing was persisted, so
-      // surface it instead of a false success. (An offline-active failure is
-      // queued locally and up-syncs later, so the success message still holds.)
+      // Offline failures are queued locally; otherwise a failed server write must surface.
       if (!allOk && !ref.read(offlineActiveProvider)) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(context.l10n.errorSomethingWentWrong)),
@@ -184,8 +196,7 @@ class CategoryMangaList extends HookConsumerWidget {
     }
 
     return mangaList.showUiWhenData(
-      // Own loading state per tab, so the offline escape hatch needs to
-      // live here too, not only on the library-level gates.
+      // Each tab loads independently and needs its own offline escape hatch.
       loadingWidget: const OfflineViewLoading(),
       offlineEscapeHatch: true,
       context,
@@ -200,57 +211,24 @@ class CategoryMangaList extends HookConsumerWidget {
           );
         }
         final items = data!;
-        final Widget grid = LibraryMangaGridView(
-          items: items,
+        Widget buildGrid(List<MangaDto> visibleItems) => LibraryMangaGridView(
+          items: visibleItems,
           selection: selection.value,
           onOpen: open,
           onLongPress: (manga) => toggle(manga.id),
+          linkLocationFor: (manga) =>
+              MangaRoute(mangaId: manga.id, categoryId: categoryId).location,
         );
 
-        final list = RefreshIndicator(
-          // Pull = "check this category for new chapters, and pull down the
-          // latest" (Mihon/Komikku parity). The source-check runs server-side
-          // and the progress banner reflects it, so the spinner only waits on
-          // the immediate re-read, not the whole update. The standing rule in
-          // LibraryScreen re-reads again when the update finishes.
-          onRefresh: () async {
-            // A pull means "try the server again" — drop the offline pin.
-            // Only a user gesture clears it; the mount effect must not.
-            ref.read(viewOfflineNowProvider.notifier).set(false);
-            ref.read(serverUnreachableProvider.notifier).set(false);
-            ref.read(updateOptimisticProvider.notifier).arm();
-            unawaited(
-              ref
-                  .read(updatesRepositoryProvider)
-                  .fetchUpdates(categoryId: categoryId)
-                  .catchError((Object _) {}),
-            );
-            ref.invalidate(libraryMangaListProvider);
-            await ref.read(libraryMangaListProvider.future);
-          },
-          child: grid,
-        );
-
-        // While selecting, swallow the system back to exit selection first, and
-        // show a contextual action bar over the grid.
-        return PopScope(
-          canPop: !selecting,
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop) selection.value = const {};
-          },
-          child: Stack(
-            children: [
-              list,
-              if (selecting)
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  child: _SelectionBar(
+        final selectionBar = selecting
+            ? _SelectionBar(
                     count: selection.value.length,
                     onSelectAll: () =>
                         selection.value = {for (final m in items) m.id},
-                    onClear: () => selection.value = const {},
+                    onClear: () {
+                      selection.value = const {};
+                      lastSelectedId.value = null;
+                    },
                     onMarkRead: () => markSelection(true),
                     onMarkUnread: () => markSelection(false),
                     onKeepOffline: !canDownload
@@ -260,32 +238,22 @@ class CategoryMangaList extends HookConsumerWidget {
                                 .read(authCredentialsStoreProvider.notifier)
                                 .captureSession();
                             final ids = selection.value.toList();
-                            // Captured before any await — context is guaranteed mounted here.
-                            // After the dialog awaits below it may no longer be.
+                            // Capture the container while context is mounted, before opening dialogs.
                             final container = ProviderScope.containerOf(
                               context,
                               listen: false,
                             );
-                            // Let the user choose how much to keep (next-N / all-unread
-                            // / all) instead of silently downloading every chapter —
-                            // picking "all" across a read library can queue thousands.
-                            // The picker also surfaces "stop keeping" and "remove from
-                            // device" so bulk offline management is possible from the
-                            // library without opening each series individually.
                             final picked = await pickOfflineKeepRule(context);
                             if (picked == null) return;
 
                             if (picked.remove) {
-                              // "Remove from device" — confirm before deleting, always
-                              // (even for a single series, since deletion is irreversible
-                              // without a re-download).
                               if (!context.mounted) return;
                               final ok =
                                   await showDialog<bool>(
                                     context: context,
                                     builder: (ctx) => AlertDialog(
                                       icon: Icon(
-                                        Icons.delete_outline_rounded,
+                                        FluentIcons.delete_24_regular,
                                         color: ctx.theme.colorScheme.error,
                                       ),
                                       title: Text(
@@ -325,14 +293,18 @@ class CategoryMangaList extends HookConsumerWidget {
                               return;
                             }
 
+                            if (!await confirmKeepRuleChanges(
+                                  ref,
+                                  ids,
+                                  picked.rule,
+                                  picked.count,
+                                ) ||
+                                !context.mounted ||
+                                !current()) {
+                              return;
+                            }
                             if (picked.rule == OfflineKeepRule.off) {
-                              // "Stop keeping offline" — off rule, no deletion. Route
-                              // through the shared changeKeepRule helper (same as the
-                              // Offline files screen) instead of a bare setKeepRule: it
-                              // reconciles under ownership and rewrites the background
-                              // work spec, so the overnight worker stops treating these
-                              // series as kept. A bare setKeepRule leaves the spec stale
-                              // and the worker keeps downloading their chapters.
+                              // changeKeepRule also rewrites background work; bare setKeepRule leaves downloads scheduled.
                               if (!current()) return;
                               selection.value = const {};
                               for (final id in ids) {
@@ -366,13 +338,7 @@ class CategoryMangaList extends HookConsumerWidget {
                             final runtime = ref.read(
                               offlineRuntimeStorageProvider.notifier,
                             );
-                            // setKeepRule is a pure UPDATE: with no offlineMangas row it
-                            // silently touches nothing, so the rule never persists and
-                            // the reconciler later early-exits on the missing row. A
-                            // library row is only mirrored lazily (unawaited, and only
-                            // when the list came from the server), so it can be absent
-                            // here. Mirror it now from the DTO we already hold, then set
-                            // the rule against a row that is guaranteed to exist.
+                            // setKeepRule only updates existing rows; mirror selected manga before setting their rules.
                             final selected = items
                                 .where((m) => ids.contains(m.id))
                                 .toList();
@@ -391,13 +357,7 @@ class CategoryMangaList extends HookConsumerWidget {
                               });
                             }
                             if (!current()) return;
-                            // Always fetch fresh chapter state before reconciling — the
-                            // stored serverIsDownloaded mirror the reconciler routes on
-                            // goes stale, which otherwise sends chapters to a device-only
-                            // download (bypassing the server) or to a server re-enqueue
-                            // that never pulls to the device. syncAndReconcileMangaSet
-                            // re-syncs, reconciles, registers the second-hop pull, and
-                            // starts the download in the background.
+                            // Refresh serverIsDownloaded before reconciliation so downloads take the correct server/device route.
                             unawaited(
                               syncAndReconcileMangaSet(
                                 container,
@@ -494,8 +454,6 @@ class CategoryMangaList extends HookConsumerWidget {
                           .toList();
                       if (selected.isEmpty) return;
                       selection.value = const {};
-                      // One series → the per-series toggle dialog; many → the
-                      // bulk tri-state dialog.
                       await showDialog<void>(
                         context: context,
                         builder: (context) => selected.length == 1
@@ -512,12 +470,68 @@ class CategoryMangaList extends HookConsumerWidget {
                       final ids = selection.value.toList();
                       if (ids.isEmpty) return;
                       selection.value = const {};
-                      MigrationBulkConfigRoute(
-                        $extra: MigrationBulkConfigData(mangaIds: ids),
-                      ).push(context);
+                      lastSelectedId.value = null;
+                      startMigration(context, mangaIds: ids);
                     },
-                  ),
-                ),
+                  )
+            : null;
+
+        if (einkMode) {
+          final pinIdx = !selecting || lastSelectedId.value == null
+              ? null
+              : items.indexWhere((m) => m.id == lastSelectedId.value);
+          return PopScope(
+            canPop: !selecting,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop) {
+                selection.value = const {};
+                lastSelectedId.value = null;
+              }
+            },
+            child: EinkPagedList<MangaDto>(
+              items: items,
+              capacityFor: (c) => libraryPageCapacity(context, ref, c),
+              resetKey: libraryPagingResetKey(ref, categoryId: categoryId),
+              bottomBar: selectionBar,
+              pinItemIndex: pinIdx != null && pinIdx >= 0 ? pinIdx : null,
+              pageBuilder: (_, pageItems, _) => buildGrid(pageItems),
+            ),
+          );
+        }
+
+        final list = RefreshIndicator(
+          // The spinner waits for the immediate re-read; update completion triggers another refresh.
+          onRefresh: () async {
+            // Only a user gesture may clear the offline pin, never the mount effect.
+            ref.read(viewOfflineNowProvider.notifier).set(false);
+            ref.read(serverUnreachableProvider.notifier).set(false);
+            ref.read(updateOptimisticProvider.notifier).arm();
+            unawaited(
+              ref
+                  .read(updatesRepositoryProvider)
+                  .fetchUpdates(
+                    categoryId: categoryId == kAllCategoryId
+                        ? null
+                        : categoryId,
+                  )
+                  .catchError((Object _) {}),
+            );
+            ref.invalidate(libraryMangaListProvider);
+            await ref.read(libraryMangaListProvider.future);
+          },
+          child: buildGrid(items),
+        );
+
+        return PopScope(
+          canPop: !selecting,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) selection.value = const {};
+          },
+          child: Stack(
+            children: [
+              list,
+              if (selectionBar != null)
+                Positioned(left: 0, right: 0, bottom: 0, child: selectionBar),
             ],
           ),
         );
@@ -527,8 +541,6 @@ class CategoryMangaList extends HookConsumerWidget {
   }
 }
 
-/// Bottom action bar shown while library manga are multi-selected: mark
-/// read/unread, edit categories (bulk), keep offline, and download to server.
 class _SelectionBar extends StatelessWidget {
   const _SelectionBar({
     required this.count,
@@ -568,17 +580,15 @@ class _SelectionBar extends StatelessWidget {
       leading: [
         IconButton(
           tooltip: 'Clear',
-          icon: const Icon(Icons.close_rounded),
+          icon: const Icon(FluentIcons.dismiss_24_regular),
           onPressed: onClear,
         ),
         Text('$count', style: context.textTheme.titleMedium),
       ],
-      // Komikku LibraryBottomActionMenu shape: a few primary actions inline, the
-      // rest in a "More" (⋮) overflow — so the bar never clips on a phone.
       actions: [
         IconButton(
           tooltip: 'Edit categories',
-          icon: const Icon(Icons.label_outline_rounded),
+          icon: const Icon(FluentIcons.tag_24_regular),
           onPressed: onEditCategories,
         ),
         IconButton(
@@ -594,13 +604,13 @@ class _SelectionBar extends StatelessWidget {
         DownloadPresetsMenu(onSelected: onDownloadToServer),
         PopupMenuButton<VoidCallback>(
           tooltip: MaterialLocalizations.of(context).moreButtonTooltip,
-          icon: const Icon(Icons.more_vert),
+          icon: const Icon(FluentIcons.more_vertical_24_regular),
           onSelected: (action) => action(),
           itemBuilder: (context) => [
-            _moreItem(Icons.select_all_rounded, 'Select all', onSelectAll),
-            _moreItem(Icons.save_alt_rounded, 'Keep on device', onKeepOffline),
+            _moreItem(FluentIcons.select_all_on_24_regular, 'Select all', onSelectAll),
+            _moreItem(FluentIcons.arrow_circle_down_24_regular, 'Keep on device', onKeepOffline),
             _moreItem(
-              Icons.swap_horiz,
+              FluentIcons.arrow_swap_24_regular,
               context.l10n.bulkMigrationTitle,
               onMigrate,
             ),

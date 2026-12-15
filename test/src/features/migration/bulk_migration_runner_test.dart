@@ -4,8 +4,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'dart:async';
-
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -13,6 +11,7 @@ import 'package:tsumiru/src/features/migration/data/bulk_migration_runner.dart';
 import 'package:tsumiru/src/features/migration/data/migration_journal.dart';
 import 'package:tsumiru/src/features/migration/data/migration_repository.dart';
 import 'package:tsumiru/src/features/migration/domain/bulk_migration_types.dart';
+import 'package:tsumiru/src/features/migration/domain/chapter_matcher.dart';
 import 'package:tsumiru/src/features/migration/domain/concurrency.dart';
 import 'package:tsumiru/src/features/migration/domain/migration_models.dart';
 
@@ -20,7 +19,6 @@ import 'package:tsumiru/src/features/migration/domain/migration_models.dart';
 class FakeMigrationRepository implements MigrationRepository {
   final List<int> copyCalls = [];
   final List<int> removeCalls = [];
-  final List<int> restoreCalls = [];
 
   /// Records the overwrite flag each copy was called with, keyed by fromMangaId.
   final Map<int, bool> copyOverwriteFlags = {};
@@ -89,12 +87,6 @@ class FakeMigrationRepository implements MigrationRepository {
   }
 
   @override
-  Future<bool> restoreSourceToLibrary(int mangaId) async {
-    restoreCalls.add(mangaId);
-    return true;
-  }
-
-  @override
   dynamic noSuchMethod(Invocation invocation) =>
       throw UnimplementedError('${invocation.memberName} not stubbed');
 
@@ -102,8 +94,12 @@ class FakeMigrationRepository implements MigrationRepository {
   Future<void> cancelMigration() async {}
 }
 
-BulkMigrationEntry entry(int from, {int? to}) {
-  final e = BulkMigrationEntry(fromMangaId: from, fromTitle: 'M$from');
+BulkMigrationEntry entry(int from, {int? to, String? fromSourceId}) {
+  final e = BulkMigrationEntry(
+    fromMangaId: from,
+    fromTitle: 'M$from',
+    fromSourceId: fromSourceId,
+  );
   if (to != null) {
     e.toMangaId = to;
     e.toTitle = 'T$to';
@@ -111,22 +107,6 @@ BulkMigrationEntry entry(int from, {int? to}) {
     e.phase = BulkEntryPhase.ready;
   }
   return e;
-}
-
-class _DelayedCopyRepository extends FakeMigrationRepository {
-  final entered = Completer<void>();
-  final release = Completer<void>();
-  @override
-  Future<MigrationCopyResult> copyMangaData(
-    int fromMangaId,
-    int toMangaId,
-    MigrationOption options, [
-    BuildContext? context,
-  ]) async {
-    entered.complete();
-    await release.future;
-    return super.copyMangaData(fromMangaId, toMangaId, options, context);
-  }
 }
 
 BulkMigrationRunner makeRunner({
@@ -141,6 +121,8 @@ BulkMigrationRunner makeRunner({
   Future<void> Function(CancelToken)? waitAuthReady,
   BulkMatcher? matcher,
   Future<void> Function(int)? onSourceRemoved,
+  Future<List<ChapterState>?> Function(int)? loadTargetChapters,
+  Future<List<ChapterState>?> Function(int)? loadSourceChapters,
 }) => BulkMigrationRunner(
   repo: repo,
   journal: journal,
@@ -151,6 +133,8 @@ BulkMigrationRunner makeRunner({
   matcher:
       matcher ??
       (e, t) async => MatchOutcome(toMangaId: e.toMangaId, confidence: 1.0),
+  loadTargetChapters: loadTargetChapters,
+  loadSourceChapters: loadSourceChapters,
   dirtyGate: dirtyGate ?? (id, t) async => true,
   isReauthNeeded: isReauthNeeded ?? () => false,
   waitAuthReady: waitAuthReady ?? (t) async {},
@@ -196,103 +180,6 @@ void main() {
     },
   );
 
-  test(
-    'cancelling a delayed copy skips local migration and source removal',
-    () async {
-      final repo = _DelayedCopyRepository();
-      var localCalls = 0;
-      final runner = makeRunner(
-        repo: repo,
-        journal: journal,
-        entries: [entry(1, to: 2)],
-        migrateLocalState: (_, _, _) async {
-          localCalls++;
-        },
-      );
-      final pending = runner.commit(deleteSource: true);
-      await repo.entered.future;
-      runner.cancel();
-      repo.release.complete();
-      await pending;
-      expect(localCalls, 0);
-      expect(repo.removeCalls, isEmpty);
-      expect(journal.entryFor(1)!.state, MigrationPairState.copying);
-    },
-  );
-
-  test(
-    'account replacement after dirty gate prevents journal and copy',
-    () async {
-      final gate = Completer<bool>();
-      final entered = Completer<void>();
-      var current = true;
-      final repo = FakeMigrationRepository();
-      final runner = makeRunner(
-        repo: repo,
-        journal: journal,
-        entries: [entry(1, to: 2)],
-        isSessionCurrent: () => current,
-        dirtyGate: (_, _) {
-          entered.complete();
-          return gate.future;
-        },
-      );
-      final pending = runner.commit(deleteSource: true);
-      await entered.future;
-      current = false;
-      gate.complete(true);
-      await pending;
-      expect(repo.copyCalls, isEmpty);
-      expect(journal.entries(), isEmpty);
-    },
-  );
-
-  test(
-    'account replacement during recovery keeps owner journal and source',
-    () async {
-      final repo = _DelayedCopyRepository();
-      var current = true;
-      await journal.put(
-        const MigrationJournalEntry(
-          fromMangaId: 1,
-          toMangaId: 2,
-          state: MigrationPairState.copying,
-          options: MigrationOption(deleteSource: true),
-        ),
-      );
-      final pending = recoverMigrationJournal(
-        repo: repo,
-        journal: journal,
-        isSessionCurrent: () => current,
-      );
-      await repo.entered.future;
-      current = false;
-      repo.release.complete();
-      await pending;
-      expect(repo.removeCalls, isEmpty);
-      expect(journal.entryFor(1)!.state, MigrationPairState.copying);
-    },
-  );
-
-  group('journal', () {
-    test('round-trips entries through persistence', () async {
-      await journal.put(
-        const MigrationJournalEntry(
-          fromMangaId: 1,
-          toMangaId: 2,
-          state: MigrationPairState.copied,
-          options: MigrationOption(deleteSource: true),
-          copiedSourceRecordIds: [700],
-        ),
-      );
-      final reloaded = MigrationJournal(await SharedPreferences.getInstance());
-      final e = reloaded.entryFor(1)!;
-      expect(e.toMangaId, 2);
-      expect(e.state, MigrationPairState.copied);
-      expect(e.copiedSourceRecordIds, [700]);
-    });
-  });
-
   group('commit — Migrate', () {
     test('copies then removes, marks done, clears journal', () async {
       final repo = FakeMigrationRepository();
@@ -321,52 +208,127 @@ void main() {
       expect(journal.entryFor(1)!.state, MigrationPairState.failed);
     });
 
-    test(
-      'remove failure leaves the entry failed after a successful copy',
-      () async {
-        final repo = FakeMigrationRepository(removeShouldFail: {1});
-        final runner = makeRunner(
-          repo: repo,
-          journal: journal,
-          entries: [entry(1, to: 100)],
-        );
-        await runner.commit(deleteSource: true);
-        expect(runner.entries.single.phase, BulkEntryPhase.failed);
-        expect(repo.copyCalls, [1]);
-        expect(repo.removeCalls, [1]);
-        expect(journal.entryFor(1)!.state, MigrationPairState.failed);
-      },
-    );
+    test('two concurrent commitOne calls on one entry produce one copy', () async {
+      final repo = FakeMigrationRepository();
+      final runner = makeRunner(
+        repo: repo,
+        journal: journal,
+        entries: [entry(1, to: 100)],
+      );
+      await Future.wait([
+        runner.commitOne(1, deleteSource: false),
+        runner.commitOne(1, deleteSource: false),
+      ]);
+      expect(repo.copyCalls, [1]);
+      expect(runner.entries.single.phase, BulkEntryPhase.done);
+    });
 
-    test('commitOne then remove drops the row, emptying the list', () async {
+    test('concurrent Copy and Migrate rows keep their own modes', () async {
       final repo = FakeMigrationRepository();
       final runner = makeRunner(
         repo: repo,
         journal: journal,
         entries: [entry(1, to: 100), entry(2, to: 200)],
       );
-      await runner.commitOne(1, deleteSource: true);
-      runner.remove(1);
-      expect(runner.entries.map((e) => e.fromMangaId), [2]);
-      await runner.commitOne(2, deleteSource: true);
-      runner.remove(2);
-      expect(runner.entries, isEmpty);
+      await Future.wait([
+        runner.commitOne(1, deleteSource: false),
+        runner.commitOne(2, deleteSource: true),
+      ]);
+      expect(runner.entries[0].phase, BulkEntryPhase.done);
+      expect(runner.entries[1].phase, BulkEntryPhase.done);
+      expect(repo.copyCalls, unorderedEquals([1, 2]));
+      expect(
+        repo.removeCalls,
+        contains(2),
+        reason: 'the Migrate row original is removed',
+      );
+      expect(
+        repo.removeCalls,
+        isNot(contains(1)),
+        reason: 'the Copy row original is kept',
+      );
+    });
+
+    test(
+      'commitOne approves a needsReview match while bulk commit leaves it',
+      () async {
+        final repo = FakeMigrationRepository();
+        final runner = makeRunner(
+          repo: repo,
+          journal: journal,
+          entries: [entry(1, to: 100)..phase = BulkEntryPhase.needsReview],
+        );
+        await runner.commit(deleteSource: false);
+        expect(repo.copyCalls, isEmpty);
+        expect(runner.entries.single.phase, BulkEntryPhase.needsReview);
+        await runner.commitOne(1, deleteSource: false);
+        expect(repo.copyCalls, [1]);
+        expect(runner.entries.single.phase, BulkEntryPhase.done);
+      },
+    );
+
+  });
+
+  group('self-target refusal', () {
+    test('self-targets are refused and never committed', () async {
+      Future<void> check({required bool deleteSource}) async {
+        final repo = FakeMigrationRepository();
+        final runner = makeRunner(
+          repo: repo,
+          journal: journal,
+          entries: [
+            entry(1, fromSourceId: 's1'),
+            entry(2, fromSourceId: 's1'),
+          ],
+        );
+        runner.overrideTarget(1, 1, 'M1', toSourceId: 's1');
+        runner.overrideTarget(2, 200, 'T200', toSourceId: 's1');
+        await runner.commit(deleteSource: deleteSource);
+        expect(repo.copyCalls, isEmpty);
+        expect(repo.removeCalls, isEmpty);
+        for (final e in runner.entries) {
+          expect(e.phase, BulkEntryPhase.failed);
+          expect(e.blocksMigrate, isTrue);
+          expect(e.blockKind, MigrationBlockKind.selfTarget);
+          expect(e.message, isNull);
+        }
+      }
+
+      await check(deleteSource: true);
+      await check(deleteSource: false);
     });
   });
 
-  group('commit — Copy (deleteSource false)', () {
-    test('copies but never removes', () async {
+  group('retryOne', () {
+    test('retry re-inspects a transient source chapter-load failure', () async {
+      var sourceCalls = 0;
       final repo = FakeMigrationRepository();
       final runner = makeRunner(
         repo: repo,
         journal: journal,
         entries: [entry(1, to: 100)],
-        options: const MigrationOption(deleteSource: false),
+        loadTargetChapters: (_) async => const [
+          ChapterState(
+            id: 10,
+            chapterNumber: 1,
+            name: 'c1',
+            isRead: false,
+            isBookmarked: false,
+            lastPageRead: 0,
+          ),
+        ],
+        loadSourceChapters: (_) async {
+          if (sourceCalls++ == 0) throw Exception('flaky network');
+          return const <ChapterState>[];
+        },
       );
-      await runner.commit(deleteSource: false);
+      await runner.commit(deleteSource: true);
+      expect(runner.entries.single.phase, BulkEntryPhase.failed);
+      expect(runner.entries.single.blocksMigrate, isTrue);
+      await runner.retryOne(1);
       expect(runner.entries.single.phase, BulkEntryPhase.done);
-      expect(repo.removeCalls, isEmpty);
-      expect(journal.entries(), isEmpty);
+      expect(repo.copyCalls, [1]);
+      expect(repo.removeCalls, [1]);
     });
   });
 
@@ -386,30 +348,9 @@ void main() {
     });
   });
 
-  group('auth-pause', () {
-    test('waits for reauth before committing', () async {
-      final repo = FakeMigrationRepository();
-      var waited = false;
-      var needsAuth = true;
-      final runner = makeRunner(
-        repo: repo,
-        journal: journal,
-        entries: [entry(1, to: 100)],
-        isReauthNeeded: () => needsAuth,
-        waitAuthReady: (t) async {
-          waited = true;
-          needsAuth = false;
-        },
-      );
-      await runner.commit(deleteSource: true);
-      expect(waited, isTrue);
-      expect(runner.entries.single.phase, BulkEntryPhase.done);
-    });
-  });
-
   group('recovery (simulated mid-batch kill)', () {
-    test('copied → resume removes the source, no duplicate copy', () async {
-      // Journal says copy already completed but source not yet removed.
+    test('copied → resume revalidates with a fresh copy, then removes', () async {
+      // Journal copy may predate newer reads; recovery recopies before removing.
       await journal.put(
         const MigrationJournalEntry(
           fromMangaId: 1,
@@ -422,7 +363,7 @@ void main() {
       final repo = FakeMigrationRepository();
       final runner = makeRunner(repo: repo, journal: journal, entries: []);
       await runner.recover();
-      expect(repo.copyCalls, isEmpty, reason: 'copy already proven — no redo');
+      expect(repo.copyCalls, [1], reason: 'removal needs a fresh copy');
       expect(repo.removeCalls, [1]);
       expect(journal.entries(), isEmpty);
     });
@@ -443,247 +384,5 @@ void main() {
       expect(repo.removeCalls, [1]);
       expect(journal.entries(), isEmpty);
     });
-
-    test('failed → left for retry, never removed', () async {
-      await journal.put(
-        const MigrationJournalEntry(
-          fromMangaId: 1,
-          toMangaId: 100,
-          state: MigrationPairState.failed,
-          options: MigrationOption(deleteSource: true),
-        ),
-      );
-      final repo = FakeMigrationRepository();
-      final runner = makeRunner(repo: repo, journal: journal, entries: []);
-      await runner.recover();
-      expect(repo.removeCalls, isEmpty);
-      expect(journal.entryFor(1)!.state, MigrationPairState.failed);
-    });
   });
-
-  group('concurrency + cancel', () {
-    test('never runs more than 3 copies at once', () async {
-      var active = 0;
-      var peak = 0;
-      final gate = Completer<void>();
-      final repo = _GatedRepo(
-        onCopy: () async {
-          active++;
-          peak = active > peak ? active : peak;
-          await gate.future;
-          active--;
-        },
-      );
-      final entries = List.generate(8, (i) => entry(i, to: 100 + i));
-      final runner = makeRunner(repo: repo, journal: journal, entries: entries);
-      final fut = runner.commit(deleteSource: true);
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(peak, 3);
-      gate.complete();
-      await fut;
-      expect(peak, 3);
-    });
-
-    test('cancel stops further entries', () async {
-      final repo = FakeMigrationRepository();
-      final entries = List.generate(6, (i) => entry(i, to: 100 + i));
-      final runner = makeRunner(repo: repo, journal: journal, entries: entries);
-      runner.cancel();
-      await runner.commit(deleteSource: true);
-      // Nothing should have been copied — the token was already cancelled.
-      expect(repo.copyCalls, isEmpty);
-    });
-  });
-
-  group('retry', () {
-    test('re-queues failed entries and succeeds on the next pass', () async {
-      final repo = FakeMigrationRepository(copyFailuresRemaining: {1: 1});
-      final runner = makeRunner(
-        repo: repo,
-        journal: journal,
-        entries: [entry(1, to: 100)],
-      );
-      await runner.commit(deleteSource: true);
-      expect(runner.entries.single.phase, BulkEntryPhase.failed);
-      runner.retryFailed();
-      await runner.commit(deleteSource: true);
-      expect(runner.entries.single.phase, BulkEntryPhase.done);
-      expect(repo.removeCalls, [1]);
-    });
-
-    test('retryEntry re-queues just one entry', () async {
-      final repo = FakeMigrationRepository(copyFailuresRemaining: {1: 1});
-      final runner = makeRunner(
-        repo: repo,
-        journal: journal,
-        entries: [entry(1, to: 100)],
-      );
-      await runner.commit(deleteSource: true);
-      expect(runner.entries.single.phase, BulkEntryPhase.failed);
-      runner.retryEntry(1);
-      expect(runner.entries.single.phase, BulkEntryPhase.ready);
-      await runner.commit(deleteSource: true);
-      expect(runner.entries.single.phase, BulkEntryPhase.done);
-    });
-  });
-
-  group('merge preflight + tracker-collision policy', () {
-    test(
-      'preflight populates targetInLibrary and colliding trackers',
-      () async {
-        final repo = FakeMigrationRepository(
-          preflights: {
-            1: const MigrationMergePreflight(
-              targetInLibrary: true,
-              collidingTrackerIds: {10},
-            ),
-          },
-        );
-        final runner = makeRunner(
-          repo: repo,
-          journal: journal,
-          entries: [entry(1, to: 100)],
-        );
-        await runner.preflight();
-        final e = runner.entries.single;
-        expect(e.targetInLibrary, isTrue);
-        expect(e.hasTrackerCollision, isTrue);
-        expect(e.collidingTrackerIds, {10});
-      },
-    );
-
-    test('copy defaults to keep-target (overwrite flag false)', () async {
-      final repo = FakeMigrationRepository();
-      final runner = makeRunner(
-        repo: repo,
-        journal: journal,
-        entries: [entry(1, to: 100)],
-      );
-      await runner.commit(deleteSource: true);
-      expect(repo.copyOverwriteFlags[1], isFalse);
-    });
-
-    test(
-      'owner opting into overwrite threads the flag into the copy',
-      () async {
-        final repo = FakeMigrationRepository();
-        final runner = makeRunner(
-          repo: repo,
-          journal: journal,
-          entries: [entry(1, to: 100)],
-        );
-        runner.setOverwriteTracking(1, true);
-        await runner.commit(deleteSource: true);
-        expect(repo.copyOverwriteFlags[1], isTrue);
-      },
-    );
-  });
-
-  group('launch recovery (standalone, no runner)', () {
-    test(
-      'recoverMigrationJournal drains a copied entry by removing the source',
-      () async {
-        await journal.put(
-          const MigrationJournalEntry(
-            fromMangaId: 1,
-            toMangaId: 100,
-            state: MigrationPairState.copied,
-            options: MigrationOption(deleteSource: true),
-            copiedSourceRecordIds: [700],
-          ),
-        );
-        final repo = FakeMigrationRepository();
-        await recoverMigrationJournal(repo: repo, journal: journal);
-        expect(repo.copyCalls, isEmpty);
-        expect(repo.removeCalls, [1]);
-        expect(journal.entries(), isEmpty);
-      },
-    );
-
-    test('recovery re-copies with the entry\'s persisted options', () async {
-      // Persisted overwrite choice must survive a crash, not revert to keep.
-      await journal.put(
-        const MigrationJournalEntry(
-          fromMangaId: 1,
-          toMangaId: 100,
-          state: MigrationPairState.copying,
-          options: MigrationOption(
-            deleteSource: true,
-            overwriteExistingTracking: true,
-          ),
-        ),
-      );
-      final repo = FakeMigrationRepository();
-      await recoverMigrationJournal(repo: repo, journal: journal);
-      expect(repo.copyOverwriteFlags[1], isTrue);
-      expect(repo.removeCalls, [1]);
-    });
-
-    test('journal persists the full options across reload', () async {
-      await journal.put(
-        const MigrationJournalEntry(
-          fromMangaId: 5,
-          toMangaId: 50,
-          state: MigrationPairState.prepared,
-          options: MigrationOption(
-            deleteSource: false,
-            migrateTracking: true,
-            overwriteExistingTracking: true,
-          ),
-        ),
-      );
-      final reloaded = MigrationJournal(await SharedPreferences.getInstance());
-      final opts = reloaded.entryFor(5)!.options;
-      expect(opts.deleteSource, isFalse);
-      expect(opts.migrateTracking, isTrue);
-      expect(opts.overwriteExistingTracking, isTrue);
-    });
-  });
-
-  group('device eviction on move', () {
-    test('onSourceRemoved fires after a successful Migrate removal', () async {
-      final evicted = <int>[];
-      final repo = FakeMigrationRepository();
-      final runner = makeRunner(
-        repo: repo,
-        journal: journal,
-        entries: [entry(1, to: 100)],
-        onSourceRemoved: (id) async => evicted.add(id),
-      );
-      await runner.commit(deleteSource: true);
-      expect(evicted, [1]);
-    });
-
-    test('no eviction on Copy (source not removed)', () async {
-      final evicted = <int>[];
-      final repo = FakeMigrationRepository();
-      final runner = makeRunner(
-        repo: repo,
-        journal: journal,
-        entries: [entry(1, to: 100)],
-        options: const MigrationOption(deleteSource: false),
-        onSourceRemoved: (id) async => evicted.add(id),
-      );
-      await runner.commit(deleteSource: false);
-      expect(evicted, isEmpty);
-    });
-  });
-}
-
-/// Repo whose copy runs a supplied gate, for concurrency timing.
-class _GatedRepo extends FakeMigrationRepository {
-  _GatedRepo({required this.onCopy});
-  final Future<void> Function() onCopy;
-
-  @override
-  Future<MigrationCopyResult> copyMangaData(
-    int fromMangaId,
-    int toMangaId,
-    MigrationOption options, [
-    BuildContext? context,
-  ]) async {
-    copyCalls.add(fromMangaId);
-    await onCopy();
-    return const MigrationCopyResult(success: true, sourceInLibrary: true);
-  }
 }

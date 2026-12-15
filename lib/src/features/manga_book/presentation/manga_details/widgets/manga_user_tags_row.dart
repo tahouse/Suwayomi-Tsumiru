@@ -4,16 +4,22 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../utils/motion/reduce_motion.dart';
+import '../../../../../widgets/desktop/desktop_page_frame.dart';
+import '../../../../../widgets/hover_tap_target.dart';
 import '../controller/manga_details_controller.dart';
 import 'tag_actions_menu.dart';
 
 Future<void> _showAddTagDialog(
-    BuildContext context, WidgetRef ref, int mangaId) async {
+  BuildContext context,
+  WidgetRef ref,
+  int mangaId,
+) async {
   final controller = TextEditingController();
   final tag = await showDialog<String>(
     context: context,
@@ -44,8 +50,6 @@ Future<void> _showAddTagDialog(
   }
 }
 
-/// A compact "+" chip that opens the add-tag dialog. Sits at the front of the
-/// genre chips so adding a tag reads as part of the tag list, not a stray button.
 class AddUserTagChip extends ConsumerWidget {
   const AddUserTagChip({super.key, required this.mangaId});
 
@@ -54,24 +58,24 @@ class AddUserTagChip extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final cs = context.theme.colorScheme;
-    return GestureDetector(
-      onTap: () => _showAddTagDialog(context, ref, mangaId),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          color: cs.primary.withValues(alpha: 0.14),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: cs.primary.withValues(alpha: 0.45)),
+    return HoverTapTarget(
+      builder: (context, hovered) => GestureDetector(
+        onTap: () => _showAddTagDialog(context, ref, mangaId),
+        child: AnimatedContainer(
+          duration: Duration(milliseconds: context.reduceMotion ? 0 : 120),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: cs.primary.withValues(alpha: hovered ? 0.22 : 0.14),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: cs.primary.withValues(alpha: 0.45)),
+          ),
+          child: Icon(FluentIcons.add_24_regular, size: 16, color: cs.primary),
         ),
-        child: Icon(Icons.add_rounded, size: 16, color: cs.primary),
       ),
     );
   }
 }
 
-/// The user's own tags for a manga: deletable chips styled distinctly from the
-/// source genre chips. Hidden entirely when there are none — the add affordance
-/// lives inline with the genre chips as [AddUserTagChip].
 class MangaUserTagsRow extends ConsumerWidget {
   const MangaUserTagsRow({super.key, required this.mangaId});
 
@@ -83,7 +87,12 @@ class MangaUserTagsRow extends ConsumerWidget {
     if (tags.isEmpty) return const SizedBox.shrink();
     final notifier = ref.read(mangaUserTagsProvider(mangaId: mangaId).notifier);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      padding: const EdgeInsets.fromLTRB(
+        16,
+        4,
+        16,
+        4,
+      ).onDesktopPageLine(context),
       child: Wrap(
         spacing: 8,
         runSpacing: 8,
@@ -92,14 +101,14 @@ class MangaUserTagsRow extends ConsumerWidget {
           for (final tag in tags)
             Builder(
               builder: (chipContext) => InputChip(
-                avatar: Icon(Icons.sell_rounded,
+                avatar: Icon(FluentIcons.tag_24_regular,
                     size: 16,
                     color: context.theme.colorScheme.onSecondaryContainer),
                 label: Text(tag),
                 backgroundColor: context.theme.colorScheme.secondaryContainer,
                 onPressed: () =>
                     showTagActionsMenu(chipContext, ref, tag: tag),
-                deleteIcon: const Icon(Icons.close_rounded, size: 16),
+                deleteIcon: const Icon(FluentIcons.dismiss_24_regular, size: 16),
                 onDeleted: () => notifier.remove(tag),
                 visualDensity: VisualDensity.compact,
                 materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,

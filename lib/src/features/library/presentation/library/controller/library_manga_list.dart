@@ -6,11 +6,15 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../../../features/offline/data/offline_cover_warmer.dart';
 import '../../../../../features/offline/data/offline_read_fallback.dart';
 import '../../../../../features/offline/data/offline_repository.dart';
+import '../../../../../features/offline/data/offline_runtime_storage.dart';
+import '../../../../../features/offline/data/offline_sync.dart';
 import '../../../../../features/offline/data/server_reachability.dart';
 import '../../../../../utils/crash/diagnostics.dart';
 import '../../../../../utils/crash/redact_tokens.dart';
@@ -29,25 +33,81 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
   if (!current()) return null;
   final offlineDb = ref.watch(offlineReadDatabaseProvider);
   final categoryRepository = ref.watch(categoryRepositoryProvider);
-  // The first unread chapter only feeds the "continue reading" button, off by
-  // default; turning it on refetches the list with it.
+  // Only the optional continue-reading button needs the costly first-unread query.
   final withFirstUnread = ref
       .watch(showContinueReadingButtonProvider)
       .ifNull(false);
-  // Captured before the await; touching ref after the async gap throws if this
-  // provider was disposed mid-build. The keepAlive notifiers outlive it.
+  // Capture dependencies before awaiting; this provider may be disposed during the fetch.
   final reachability = ref.read(serverUnreachableProvider.notifier);
-  final sync = ref.read(offlineSyncProvider);
+  var sync = ref.read(offlineSyncProvider);
   final coverWarmer = ref.read(offlineCoverWarmerProvider.notifier);
-  // Ordered against push acks: captured before the fetch goes out.
-  final fetchGen = sync?.syncGeneration ?? 0;
-  // Mirror only genuine server responses. Fallback DTOs are catalog echoes:
-  // they already carry the unread correction (double-applied if written
-  // back), and the DTO round-trip loses lastReadAt and real chapter numbers.
+  final postWork = ref.read(libraryPostWorkQueueProvider);
+  // Capture generation before fetching to order this response against progress push acknowledgements.
+  final fetchGen =
+      ref.read(offlineRuntimeStorageProvider)?.db.syncGeneration ?? 0;
+  // Never mirror catalog echoes: that reapplies unread corrections and loses timestamp/chapter details.
   var fromServer = false;
+  List<MangaDto>? list;
+  var mirrored = false;
+  // Runs again once offline storage is ready when the list arrived before it;
+  // that run supersedes the covers-only one.
+  void startPostWork() {
+    final mangas = list;
+    final mirror = sync;
+    if (mirrored || mangas == null || !fromServer || !current()) return;
+    mirrored = mirror != null;
+    final watch = Stopwatch()..start();
+    var written = 0;
+    var skipped = 0;
+    // Covers warm after the mirror within the same run; time the mirror alone.
+    int? mirrorMs;
+    // Read once the previous run has finished writing, before the first series.
+    Future<MirrorState>? state;
+    Future<void> mirrorManga(MangaDto manga) async {
+      final known = await (state ??= mirror!.mirrorState());
+      if (await mirror!.syncManga(
+        manga,
+        fetchedAtGen: fetchGen,
+        known: known,
+      )) {
+        written++;
+      } else {
+        skipped++;
+      }
+    }
+
+    final run = postWork.start(
+      isCurrent: sessionCurrent,
+      mangas: mangas,
+      sync: mirror == null ? null : mirrorManga,
+      prune: mirror == null
+          ? null
+          : () => mirror.pruneRemovedLibraryManga(mangas),
+      // Warm covers even for unopened series so they remain available offline.
+      warmCovers: () {
+        mirrorMs = watch.elapsedMilliseconds;
+        return coverWarmer.warmLibraryCovers(mangas);
+      },
+    );
+    unawaited(
+      run.whenComplete(() {
+        if (mirror == null) return;
+        recordDetail(
+          '[${DateTime.now().toIso8601String()}] library-mirror: '
+          'manga=${mangas.length} written=$written skipped=$skipped '
+          'ms=${mirrorMs ?? watch.elapsedMilliseconds}\n',
+        );
+      }),
+    );
+  }
+
+  ref.listen(offlineSyncProvider, (_, next) {
+    sync = next;
+    if (next != null) startPostWork();
+  });
   final offlineFirst =
       ref.watch(viewOfflineNowProvider) || ref.watch(serverUnreachableProvider);
-  final List<MangaDto>? list;
+  final fetchWatch = Stopwatch()..start();
   try {
     list = await libraryWithOfflineFallback(
       fetch: () async {
@@ -57,13 +117,10 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
         fromServer = true;
         return r;
       },
-      // Only read the native-only DB when offline is available (never on web).
       db: offlineDb,
       offlineEnabled: offlineDb != null,
       offlineFirst: offlineFirst,
-      // Riverpod forbids modifying another provider while this one is building,
-      // so defer the flip to a later tick (past the build) and ignore it if the
-      // container is already gone.
+      // Defer reachability changes until after build; Riverpod forbids provider writes during build.
       onReachability: (reachable) {
         Future(() {
           try {
@@ -75,34 +132,90 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
       },
     );
   } catch (e) {
-    // Connection errors never reach the provider-failure log, and this is the
-    // list every library tab filters.
+    // Connection errors bypass the provider-failure log.
     recordDiagnostic(
       redactTokens(
         '[${DateTime.now().toIso8601String()}] library-list: failed '
-        'offlineFirst=$offlineFirst error=${e.runtimeType}: $e\n',
+        'offlineFirst=$offlineFirst ms=${fetchWatch.elapsedMilliseconds} '
+        'error=${e.runtimeType}: $e\n',
       ),
     );
     rethrow;
   }
   if (!current()) return null;
-  // Which list the library shows, each time it's rebuilt: the server's or the
-  // on-device catalog (downloaded series only).
   recordDiagnostic(
     '[${DateTime.now().toIso8601String()}] library-list: '
     'source=${fromServer ? 'server' : 'catalog'} manga=${list?.length} '
-    'offlineFirst=$offlineFirst\n',
+    'offlineFirst=$offlineFirst ms=${fetchWatch.elapsedMilliseconds}\n',
   );
-  if (list != null && fromServer) {
-    if (sync != null) {
-      for (final manga in list) {
-        unawaited(sync.syncManga(manga, fetchedAtGen: fetchGen));
-      }
-      unawaited(sync.pruneRemovedLibraryManga(list));
-    }
-    // Top up missing library covers in the durable cover cache, so a series
-    // never opened still has its cover when the server is unreachable.
-    unawaited(coverWarmer.warmLibraryCovers(list));
-  }
+  startPostWork();
   return list;
+}
+
+/// Mirrors fresh libraries into the offline catalog once the list has painted.
+///
+/// Starting every series' transaction in the same burst as the first content
+/// frame competed with it on the UI isolate; series now sync one at a time,
+/// then covers warm, so visible covers are not queued behind offline ones.
+///
+/// The library refetches often (leaving the reader, changing categories), and
+/// a mirror over a few hundred series takes seconds. A newer run stops the
+/// older one before its next series and mirrors once that one has stopped, so
+/// an older list never writes over newer details or puts back a series the
+/// newer one pruned. Cover warming is not ordered: the warmer skips covers
+/// already cached or in flight.
+class LibraryPostWorkQueue {
+  int _generation = 0;
+  Future<void> _mirrorTail = Future.value();
+
+  Future<void> start({
+    required bool Function() isCurrent,
+    required List<MangaDto> mangas,
+    required Future<void> Function(MangaDto manga)? sync,
+    required Future<void> Function()? prune,
+    required Future<void> Function() warmCovers,
+    @visibleForTesting Future<void> Function()? afterPaint,
+  }) async {
+    final generation = ++_generation;
+    bool latest() => generation == _generation && isCurrent();
+    final previous = _mirrorTail;
+    final mirrored = Completer<void>();
+    _mirrorTail = mirrored.future;
+    try {
+      await (afterPaint ?? _afterNextFrame)();
+      await previous;
+      if (!latest()) return;
+      final pruning = prune == null ? null : _reported(prune);
+      if (sync != null) {
+        for (final manga in mangas) {
+          if (!latest()) break;
+          await _reported(() => sync(manga));
+        }
+      }
+      await pruning;
+    } finally {
+      mirrored.complete();
+    }
+    if (!latest()) return;
+    await _reported(warmCovers);
+  }
+}
+
+/// Outlives the library list, whose rebuilds start the runs it orders.
+@Riverpod(keepAlive: true)
+LibraryPostWorkQueue libraryPostWorkQueue(Ref ref) => LibraryPostWorkQueue();
+
+// Fire-and-forget work must still reach the crash log when it fails.
+Future<void> _reported(Future<void> Function() work) => work().catchError(
+  (Object error, StackTrace stack) =>
+      Zone.current.handleUncaughtError(error, stack),
+);
+
+// Bounded so a backgrounded app, which renders no frames, still syncs.
+Future<void> _afterNextFrame() async {
+  try {
+    await SchedulerBinding.instance.endOfFrame.timeout(
+      const Duration(milliseconds: 500),
+    );
+  } catch (_) {}
 }

@@ -1,5 +1,5 @@
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../features/settings/controller/server_controller.dart';
 import '../../features/settings/domain/settings/settings.dart';
@@ -46,6 +46,7 @@ class SettingsPropPopUp<T> extends ConsumerWidget {
         value: String? value,
         onChanged: SettingsUpdateRequest<T, String>? onChange,
         canObscure: bool canObscure,
+        autofillHints: List<String>? autofillHints,
       ) =>
         TextFieldDialog(
           title: title,
@@ -54,6 +55,7 @@ class SettingsPropPopUp<T> extends ConsumerWidget {
           value: value,
           onChanged: (value) => settingsUpdateReq(value, onChange),
           canObscure: canObscure,
+          autofillHints: autofillHints,
           description: description,
         ),
       NumberPickerProp(

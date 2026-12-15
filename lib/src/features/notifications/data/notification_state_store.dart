@@ -9,6 +9,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../../constants/app_distribution.dart';
 import '../../offline/data/background/background_token_record.dart';
 import '../domain/new_chapter_detection.dart';
 import 'background/notification_background_client.dart';
@@ -34,10 +35,20 @@ String? notificationIdentityFingerprint(BackgroundTokenRecord record) {
   );
 }
 
-/// Everything the headless worker needs to reach the server and decide what to
-/// notify. Written by the app (on enable / settings change / auth rotation);
-/// read fresh by the WorkManager isolate. `serverId` scopes the cursor so a
-/// server switch can't replay or skip chapters.
+/// Hashes the account origin with the verified server instance (when known), so
+/// a server that is reinstalled behind the same address starts a fresh cursor.
+String? notificationDetectionKey({
+  required String? origin,
+  required String? catalogServerId,
+}) {
+  if (origin == null) return null;
+  return const Uuid().v5(
+    Namespace.url.value,
+    jsonEncode(['tsumiru/notification-detection/v1', origin, catalogServerId]),
+  );
+}
+
+/// Foreground-written worker config; serverId scopes detection state across server switches.
 class NotificationWorkerConfig {
   const NotificationWorkerConfig({
     required this.serverId,
@@ -46,7 +57,7 @@ class NotificationWorkerConfig {
     required this.includedCategoryIds,
     required this.excludedCategoryIds,
     required this.hideContent,
-    this.appUpdatesEnabled = false,
+    bool appUpdatesEnabled = false,
     this.extensionUpdatesEnabled = false,
     this.appVersion = '',
     this.wifiOnly = true,
@@ -56,12 +67,14 @@ class NotificationWorkerConfig {
     this.identityEpoch = 0,
     this.verifiedAddress,
     this.sessionFingerprint,
-  });
+    this.detectionKey,
+  }) : _appUpdatesEnabled = appUpdatesEnabled;
 
   final String serverId;
   final NotificationEndpoint endpoint;
   final bool newChaptersEnabled;
-  final bool appUpdatesEnabled;
+  final bool _appUpdatesEnabled;
+  bool get appUpdatesEnabled => !isGooglePlayBuild && _appUpdatesEnabled;
   final bool extensionUpdatesEnabled;
   final bool wifiOnly;
   final bool chargingOnly;
@@ -70,6 +83,16 @@ class NotificationWorkerConfig {
   final int identityEpoch;
   final String? verifiedAddress;
   final String? sessionFingerprint;
+
+  /// Who the detection state belongs to, independent of the active address,
+  /// the background identity epoch and the notification session: the cursor
+  /// survives app launches and LAN/external switches for the same account.
+  final String? detectionKey;
+
+  /// Detection state written under [fingerprint] or [key] belongs to this config.
+  bool ownsDetectionState(String? fingerprint, String? key) =>
+      (fingerprint != null && fingerprint == sessionFingerprint) ||
+      (key != null && key == detectionKey);
 
   bool matchesToken(BackgroundTokenRecord record) =>
       sessionFingerprint != null &&
@@ -80,15 +103,13 @@ class NotificationWorkerConfig {
       identityEpoch == record.identityEpoch &&
       catalogServerId == record.catalogServerId;
 
-  /// The installed app version, so the worker can compare against the latest
-  /// release without a plugin call in the isolate.
+  /// Persist the version so the worker needs no plugin call in its isolate.
   final String appVersion;
 
-  /// The periodic job runs when ANY check is on.
   bool get anyEnabled =>
       newChaptersEnabled || appUpdatesEnabled || extensionUpdatesEnabled;
 
-  /// Empty include = all categories; anything in exclude is dropped.
+  /// Empty include allows all categories; exclusion takes precedence.
   final Set<int> includedCategoryIds;
   final Set<int> excludedCategoryIds;
   final bool hideContent;
@@ -110,6 +131,7 @@ class NotificationWorkerConfig {
     'identityEpoch': identityEpoch,
     'verifiedAddress': verifiedAddress,
     'sessionFingerprint': sessionFingerprint,
+    'detectionKey': detectionKey,
   };
 
   factory NotificationWorkerConfig.fromJson(Map<String, Object?> j) =>
@@ -130,6 +152,7 @@ class NotificationWorkerConfig {
         identityEpoch: (j['identityEpoch'] as num?)?.toInt() ?? 0,
         verifiedAddress: j['verifiedAddress'] as String?,
         sessionFingerprint: j['sessionFingerprint'] as String?,
+        detectionKey: j['detectionKey'] as String?,
         includedCategoryIds: {
           for (final id in (j['includedCategoryIds'] as List? ?? const []))
             (id as num).toInt(),
@@ -141,9 +164,7 @@ class NotificationWorkerConfig {
         hideContent: (j['hideContent'] as bool?) ?? false,
       );
 
-  /// Category scope as an allow-set for [detectNewChapters], or null (= all)
-  /// when there's no include list and nothing excluded. Computed against the
-  /// live library membership the worker fetches.
+  /// Resolves category scope from live membership; null permits all manga.
   Set<int>? allowedMangaIds(Map<int, Set<int>> mangaCategoryIds) {
     if (includedCategoryIds.isEmpty && excludedCategoryIds.isEmpty) return null;
     return {
@@ -162,13 +183,13 @@ class NotificationWorkerConfig {
   }
 }
 
-/// One series pending in the durable outbox — enough to (re)publish the
-/// notification without another network call.
+/// Durable notification content that can replay without another network request.
 class PendingSeriesNotification {
   const PendingSeriesNotification({
     required this.mangaId,
     required this.mangaTitle,
     required this.thumbnailUrl,
+    this.coverVersion,
     required this.chapterIds,
     required this.chapterNumbers,
     required this.firstChapterId,
@@ -177,11 +198,16 @@ class PendingSeriesNotification {
 
   final int mangaId;
   final String mangaTitle;
+
+  /// The cover the app draws, custom or server.
   final String? thumbnailUrl;
+
+  /// Server cover version for the shared cover cache key; null for custom covers.
+  final String? coverVersion;
   final List<int> chapterIds;
   final List<double> chapterNumbers;
 
-  /// The earliest-by-number new chapter — the "open first new chapter" target.
+  /// Earliest new chapter by number, used as the tap target.
   final int firstChapterId;
   final int totalCount;
 
@@ -189,6 +215,7 @@ class PendingSeriesNotification {
     'mangaId': mangaId,
     'mangaTitle': mangaTitle,
     'thumbnailUrl': thumbnailUrl,
+    if (coverVersion != null) 'coverVersion': coverVersion,
     'chapterIds': chapterIds,
     'chapterNumbers': chapterNumbers,
     'firstChapterId': firstChapterId,
@@ -200,6 +227,7 @@ class PendingSeriesNotification {
         mangaId: (j['mangaId'] as num).toInt(),
         mangaTitle: j['mangaTitle'] as String,
         thumbnailUrl: j['thumbnailUrl'] as String?,
+        coverVersion: j['coverVersion'] as String?,
         chapterIds: [
           for (final id in (j['chapterIds'] as List)) (id as num).toInt(),
         ],
@@ -211,33 +239,33 @@ class PendingSeriesNotification {
       );
 }
 
-/// The durable outbox: the batch to publish plus the advanced cursor, written
-/// as ONE atomic value BEFORE publishing. A crash after this point re-publishes
-/// (stable ids + onlyAlertOnce → a replace, not a re-buzz), never loses the
-/// cursor advance, and never drops a detected chapter.
+/// Persist batch and next cursor atomically before publishing; stable IDs make crash replay safe.
 class NotificationOutbox {
   const NotificationOutbox({
     required this.pending,
     required this.nextWatermark,
     this.sessionFingerprint,
+    this.detectionKey,
   });
   final List<PendingSeriesNotification> pending;
   final NewChapterWatermark nextWatermark;
   final String? sessionFingerprint;
+  final String? detectionKey;
 
   bool matchesConfig(NotificationWorkerConfig config) =>
-      sessionFingerprint != null &&
-      sessionFingerprint == config.sessionFingerprint;
+      config.ownsDetectionState(sessionFingerprint, detectionKey);
 
   Map<String, Object?> toJson() => {
     'pending': [for (final p in pending) p.toJson()],
     'nextWatermark': nextWatermark.toJson(),
     'sessionFingerprint': sessionFingerprint,
+    'detectionKey': detectionKey,
   };
 
   factory NotificationOutbox.fromJson(Map<String, Object?> j) =>
       NotificationOutbox(
         sessionFingerprint: j['sessionFingerprint'] as String?,
+        detectionKey: j['detectionKey'] as String?,
         pending: [
           for (final p in (j['pending'] as List))
             PendingSeriesNotification.fromJson(
@@ -250,9 +278,7 @@ class NotificationOutbox {
       );
 }
 
-/// SharedPreferences-backed store, readable from any isolate. Each value is a
-/// single JSON string, so every write is atomic — enough for the outbox
-/// protocol without a database.
+/// Each value is one atomic JSON write, readable from any isolate.
 class NotificationStateStore {
   NotificationStateStore(this._prefs);
   final SharedPreferences _prefs;
@@ -261,6 +287,9 @@ class NotificationStateStore {
   static const _tokenKey = 'notif_token_record';
   static const _cursorKey = 'notif_cursor';
   static const _outboxKey = 'notif_outbox';
+  // Written by older versions, whose address switches cleared the worker
+  // config; cleared with the session so it does not linger.
+  static const _legacyCatchUpKey = 'notif_catch_up_after_handover';
 
   static Future<NotificationStateStore> open() async {
     final prefs = await SharedPreferences.getInstance();
@@ -268,8 +297,11 @@ class NotificationStateStore {
     return NotificationStateStore(prefs);
   }
 
+  // Identical writes are skipped: each one rewrites the whole preferences file.
   Future<void> writeConfig(NotificationWorkerConfig config) async {
-    if (!await _prefs.setString(_configKey, jsonEncode(config.toJson()))) {
+    final raw = jsonEncode(config.toJson());
+    if (_prefs.getString(_configKey) == raw) return;
+    if (!await _prefs.setString(_configKey, raw)) {
       throw StateError('Failed to save notification worker config');
     }
   }
@@ -282,8 +314,7 @@ class NotificationStateStore {
     );
   }
 
-  /// The auth record rotates independently of config (a ui_login refresh bumps
-  /// its gen), so it lives under its own key — the broker reads/writes it here.
+  /// Auth rotates independently of config and must have its own key.
   BackgroundTokenRecord? readTokenRecord() {
     final raw = _prefs.getString(_tokenKey);
     if (raw == null) return null;
@@ -293,28 +324,42 @@ class NotificationStateStore {
   }
 
   Future<void> writeTokenRecord(BackgroundTokenRecord record) async {
-    if (!await _prefs.setString(_tokenKey, jsonEncode(record.toJson()))) {
+    final raw = jsonEncode(record.toJson());
+    if (_prefs.getString(_tokenKey) == raw) return;
+    if (!await _prefs.setString(_tokenKey, raw)) {
       throw StateError('Failed to save notification token record');
     }
   }
 
-  /// The cursor for [serverId]; resets to empty when the stored cursor belongs
-  /// to a different server (switch → no replay/skip).
-  NewChapterWatermark readWatermark(String serverId) {
+  /// Another account or server resets detection state to avoid replaying or
+  /// skipping chapters; a new session of the same account (a launch, an
+  /// address switch) keeps it through [NotificationWorkerConfig.detectionKey].
+  NewChapterWatermark readWatermark(NotificationWorkerConfig config) {
     final raw = _prefs.getString(_cursorKey);
     if (raw == null) return const NewChapterWatermark();
     final j = (jsonDecode(raw) as Map).cast<String, Object?>();
-    if (j['serverId'] != serverId) return const NewChapterWatermark();
+    if (!config.ownsDetectionState(
+      j['serverId'] as String?,
+      j['detectionKey'] as String?,
+    )) {
+      return const NewChapterWatermark();
+    }
     return NewChapterWatermark.fromJson(
       (j['watermark'] as Map).cast<String, Object?>(),
     );
   }
 
-  Future<void> writeWatermark(String serverId, NewChapterWatermark wm) =>
-      _prefs.setString(
-        _cursorKey,
-        jsonEncode({'serverId': serverId, 'watermark': wm.toJson()}),
-      );
+  Future<void> writeWatermark(
+    NotificationWorkerConfig config,
+    NewChapterWatermark wm,
+  ) => _prefs.setString(
+    _cursorKey,
+    jsonEncode({
+      'serverId': config.sessionFingerprint,
+      'detectionKey': config.detectionKey,
+      'watermark': wm.toJson(),
+    }),
+  );
 
   NotificationOutbox? readOutbox() {
     final raw = _prefs.getString(_outboxKey);
@@ -329,8 +374,6 @@ class NotificationStateStore {
 
   Future<void> clearOutbox() => _prefs.remove(_outboxKey);
 
-  // Dedup for the app/extension update checks — only notify when the state
-  // actually changes, not every wake.
   String? get lastNotifiedAppVersion => _prefs.getString('notif_app_version');
   Future<void> setLastNotifiedAppVersion(String v) =>
       _prefs.setString('notif_app_version', v);
@@ -339,13 +382,21 @@ class NotificationStateStore {
   Future<void> setLastExtensionUpdateCount(int c) =>
       _prefs.setInt('notif_ext_count', c);
 
+  /// The session the stored cursor was last written under, for diagnostics.
+  String? get cursorFingerprint {
+    final raw = _prefs.getString(_cursorKey);
+    if (raw == null) return null;
+    return (jsonDecode(raw) as Map)['serverId'] as String?;
+  }
+
   Future<void> clearSession() async {
     await _prefs.remove(_configKey);
     await _prefs.remove(_tokenKey);
+    await _prefs.remove(_legacyCatchUpKey);
     await clearState();
   }
 
-  /// Reset detection state (server switch / disable) without touching config.
+  /// Clears detection state without touching worker config.
   Future<void> clearState() async {
     await _prefs.remove(_cursorKey);
     await _prefs.remove(_outboxKey);

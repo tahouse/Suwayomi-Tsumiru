@@ -22,11 +22,13 @@ import '../../../../../features/settings/presentation/library/widgets/refresh_ch
 import '../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../utils/mixin/shared_preferences_client_mixin.dart';
 import '../../../../auth/data/auth_credentials_store.dart';
+import '../../../../history/presentation/history_controller.dart';
 import '../../../../library/domain/category/category_model.dart';
 import '../../../../library/presentation/library/controller/library_manga_list.dart';
 import '../../../data/manga_book/manga_book_repository.dart';
 import '../../../domain/chapter/chapter_model.dart';
 import '../../../domain/manga/manga_model.dart';
+import '../../upcoming/controller/upcoming_controller.dart';
 import 'chapter_list_entry.dart';
 import 'scanlator_dedup.dart';
 import 'scanlator_propagation.dart';
@@ -35,40 +37,61 @@ part 'manga_details_controller.g.dart';
 
 @riverpod
 class MangaWithId extends _$MangaWithId {
+  // Reject replies from builds superseded by a newer read.
+  int _buildId = 0;
+
   @override
   Future<MangaDto?> build({required int mangaId}) async {
+    final buildId = ++_buildId;
     final sessionCurrent = watchAuthSession(ref);
     bool current() => ref.mounted && sessionCurrent();
     if (!current()) return null;
-    // Read before the await: touching ref after the async gap throws if this
-    // provider was disposed mid-build.
+    // Capture before await; the provider may be disposed while fetching.
     final sync = ref.read(offlineSyncProvider);
     // Ordered against push acks: captured before the fetch goes out.
     final fetchGen = sync?.syncGeneration ?? 0;
     // Mirror only genuine server responses — fallback DTOs already carry the
     // unread correction and must not round-trip back as server counts.
     var fromServer = false;
+    final offlineDb = ref.watch(offlineReadDatabaseProvider);
+    // Watch before await so endpoint/header changes rebuild with the new repository.
+    final repository = ref.watch(mangaBookRepositoryProvider);
     final manga = await mangaWithOfflineFallback(
       fetch: () async {
-        final r = await ref
-            .watch(mangaBookRepositoryProvider)
-            .getManga(mangaId: mangaId);
+        final r = await repository.getManga(mangaId: mangaId);
         fromServer = true;
         return r;
       },
-      db: ref.watch(offlineReadDatabaseProvider),
+      db: offlineDb,
       offlineEnabled: ref.watch(offlineActiveProvider),
       offlineFirst:
           ref.watch(viewOfflineNowProvider) ||
           ref.watch(serverUnreachableProvider),
       mangaId: mangaId,
+      // Complete device copies render from the catalog immediately while the server refreshes in background.
+      deviceCopyOnDisk: offlineDb == null
+          ? null
+          : () async {
+              final chapters = await offlineDb.chaptersForManga(mangaId);
+              return chapters.any(
+                (c) => c.deviceState == OfflineDeviceState.downloaded,
+              );
+            },
+      onServerAnswer: (server) {
+        if (!current() || buildId != _buildId) return;
+        state = AsyncData(server);
+        if (server.user.inLibrary) {
+          unawaited(
+            sync?.syncManga(server, fetchedAtGen: fetchGen) ?? Future.value(),
+          );
+        }
+      },
     );
-    // Keep this cached like its sibling MangaChapterList so revisiting details
-    // doesn't refetch. Guarded: keepAlive on a disposed ref throws.
+    // Check disposal before keeping this cached across detail-page visits.
     if (!current()) return null;
     ref.keepAlive();
     // Don't mirror browsed (non-library) manga into the offline catalog.
-    if (manga != null && manga.inLibrary && fromServer) {
+    if (manga != null && manga.user.inLibrary && fromServer) {
       unawaited(
         sync?.syncManga(manga, fetchedAtGen: fetchGen) ?? Future.value(),
       );
@@ -92,23 +115,19 @@ class MangaChapterList extends _$MangaChapterList {
     final refreshFromSource = ref
         .watch(refreshChaptersFromSourceProvider)
         .ifNull();
-    // getMangaAndChapterList also refreshes metadata server-side; track it so
-    // we know to refresh MangaWithId too (#363).
+    // Source fetches refresh metadata too, so refresh MangaWithId afterwards.
     var didSourceFetch = false;
-    // Read before the await: touching ref after the async gap throws if this
-    // provider was disposed mid-build.
+    // Capture before await; the provider may be disposed while fetching.
     final sync = ref.read(offlineSyncProvider);
     // Mirror only genuine server responses — fallback chapter DTOs carry
     // stub fields (lastReadAt '0') that would clobber real mirrored data.
     var fromServer = false;
     final result = await chaptersWithOfflineFallback(
       fetch: () async {
-        // Read the chapters the server already has stored (like the WebUI).
         final stored = await repo.getStoredChapterList(mangaId);
         if (!current()) return null;
         fromServer = true;
-        // Show them as-is unless the source has never been fetched (no chapters
-        // yet) or the user opted into refreshing from the source on open.
+        // Re-scrape only when stored chapters are absent or source refresh is enabled.
         if (!refreshFromSource && stored != null && stored.isNotEmpty) {
           return stored;
         }
@@ -119,8 +138,7 @@ class MangaChapterList extends _$MangaChapterList {
             return fetched;
           }
         } catch (_) {
-          // Source down / gone — fall back to the server's stored chapters
-          // instead of showing an empty list (issue #28).
+          // Keep stored chapters when the source is unavailable.
         }
         return stored;
       },
@@ -143,9 +161,7 @@ class MangaChapterList extends _$MangaChapterList {
       );
     }
     if (didSourceFetch) {
-      // MangaWithId loaded before the scrape refreshed metadata; refresh it so
-      // the synopsis shows on first open (#363). Deferred to avoid invalidating
-      // mid-build.
+      // Refresh metadata after scraping; defer invalidation outside the build phase.
       Future.microtask(() {
         if (current()) ref.invalidate(mangaWithIdProvider(mangaId: mangaId));
       });
@@ -161,25 +177,16 @@ class MangaChapterList extends _$MangaChapterList {
     if (!current()) return;
     final sync = ref.read(offlineSyncProvider);
     final repo = ref.read(mangaBookRepositoryProvider);
-    // Only scrape the source when the user explicitly asked (pull-to-refresh /
-    // update button -> onlineFetch) or has the "refresh from source" setting on.
-    // Otherwise read the server's STORED chapters — mirrors build()'s gate
-    // (#28), so merely opening a series (the on-mount refresh) no longer fires a
-    // full, slow source re-scrape on every visit; an explicit refresh still
-    // tries the source and falls back to stored if it's unavailable.
+    // Scrape only on explicit request or when source refresh is enabled.
     final refreshFromSource =
         onlineFetch || ref.read(refreshChaptersFromSourceProvider).ifNull();
     // offlineDatabaseProvider throws on web; only touch it when offline is on.
     final offlineDb = ref.read(offlineReadDatabaseProvider);
-    // An explicit refresh is a deliberate retry — but while the user has the
-    // offline view pinned, honor it here too.
+    // Explicit retry still respects the pinned offline view.
     final viewOffline =
         ref.read(viewOfflineNowProvider) || ref.read(serverUnreachableProvider);
     var didSourceFetch = false;
-    // Wrap in chaptersWithOfflineFallback like build() does, so an explicit
-    // refresh while the device is offline serves the on-device catalog instead
-    // of erroring/clearing the list.
-    // Mirror only genuine server responses (see build()).
+    // Offline refreshes use the catalog; mirror only genuine server responses.
     var fromServer = false;
     final result = await AsyncValue.guard(
       () => chaptersWithOfflineFallback(
@@ -197,39 +204,29 @@ class MangaChapterList extends _$MangaChapterList {
               return fetched;
             }
           } catch (_) {
-            // Source down / gone — fall back to stored instead of clearing.
           }
           return stored;
         },
         db: offlineDb,
         offlineEnabled: offlineDb != null,
         offlineFirst: viewOffline,
-        // An explicit refresh can run a full source scrape, which routinely
-        // outlives the offline cap; the user asked and is watching, so give
-        // it a real window instead of silently serving stale catalog rows.
+        // An explicit source scrape can outlast the offline timeout; allow 60 seconds.
         fetchTimeout: const Duration(seconds: 60),
         mangaId: mangaId,
       ),
     );
     if (!current()) return;
     ref.keepAlive();
-    // The scrape refreshes metadata too; pick it up so pull-to-refresh
-    // updates the synopsis, not just the chapter list.
+    // Source scraping also changes metadata, so refresh it alongside chapters.
     if (didSourceFetch && ref.mounted) {
       ref.invalidate(mangaWithIdProvider(mangaId: mangaId));
     }
-    // On a refresh failure keep the current chapters visible instead of
-    // overwriting the list with an errored state (drops the internal
-    // copyWithPrevious API the analyzer flagged).
+    // Keep current chapters visible when a refresh fails.
     if (result.hasError) return;
     state = result;
     final chapters = result.value;
     if (chapters != null && fromServer) {
-      // Mirror build(): down-sync the fresh list (which orphans chapters the
-      // server no longer lists) then reconcile to evict them — so a
-      // server-side delete discovered via pull-to-refresh is cleaned up too,
-      // not only on a cold provider rebuild. Catalog-served lists are echoes
-      // and never mirrored.
+      // Mirror genuine server lists and reconcile chapters removed on the server; never mirror catalog echoes.
       unawaited(
         (sync?.syncChapters(chapters) ?? Future.value(<int>{})).then((nr) {
           if (current()) {
@@ -241,9 +238,6 @@ class MangaChapterList extends _$MangaChapterList {
   }
 
   void updateChapter(int index, ChapterDto chapter) {
-    // Explicit bounds check instead of a bare try/catch that silently dropped
-    // the edit (and dropped the internal copyWithPrevious API the analyzer
-    // flagged). A no-op when the list isn't loaded / index is stale.
     final current = state.value;
     if (current == null || index < 0 || index >= current.length) return;
     final newList = [...current];
@@ -265,9 +259,7 @@ Set<String> mangaScanlatorList(Ref ref, {required int mangaId}) {
   return scanlatorList;
 }
 
-/// Effective per-series preferred scanlation groups (issue #141).
-/// Read path: new JSON-list key, else the legacy single-scanlator key as a
-/// one-item list (never written back from here — no writes on read paths).
+/// Read the JSON-list preference, falling back to the legacy single group without writing on read.
 @riverpod
 class MangaPreferredScanlators extends _$MangaPreferredScanlators {
   @override
@@ -279,8 +271,7 @@ class MangaPreferredScanlators extends _$MangaPreferredScanlators {
     return meta?.effectivePreferredScanlators ?? const [];
   }
 
-  /// Returns whether the server writes succeeded, so the dialog can surface
-  /// a failure instead of closing over silently-unsaved state.
+  /// Returns false on write failure so the dialog can remain open.
   Future<bool> setPreference(List<String> groups) async {
     final repo = ref.read(mangaBookRepositoryProvider);
     final result = await AsyncValue.guard(() async {
@@ -297,7 +288,6 @@ class MangaPreferredScanlators extends _$MangaPreferredScanlators {
       );
     });
     if (result.hasError) return false;
-    // Write succeeded; treat the refresh below as best-effort.
     try {
       if (ref.mounted) {
         state = groups;
@@ -320,8 +310,7 @@ class MangaPreferredScanlators extends _$MangaPreferredScanlators {
   }
 }
 
-/// Session-scoped "Show all versions" escape hatch. autoDispose: resets once
-/// the series screen and any reader on it stop watching.
+/// Resets after the series screen and its readers stop watching.
 @riverpod
 class MangaShowAllScanlatorVersions extends _$MangaShowAllScanlatorVersions {
   @override
@@ -329,8 +318,6 @@ class MangaShowAllScanlatorVersions extends _$MangaShowAllScanlatorVersions {
   void update(bool value) => state = value;
 }
 
-/// List vs grid presentation for the chapter list, per-series in the manga
-/// meta store so the choice follows the series across devices.
 @riverpod
 class MangaChapterListMode extends _$MangaChapterListMode {
   @override
@@ -355,10 +342,7 @@ class MangaChapterListMode extends _$MangaChapterListMode {
   }
 }
 
-/// Per-series chapter sort, synced with WebUI's own per-manga `webUI_sortBy`
-/// meta (see webui_chapter_sort_meta.dart) — a real cross-client setting, not
-/// a Tsumiru-only convention. Falls back to the app-wide [MangaChapterSort]
-/// default when the manga carries no such meta.
+/// Uses per-manga webUI_sortBy meta, falling back to the app-wide sort.
 @riverpod
 class MangaChapterSortPreference extends _$MangaChapterSortPreference {
   @override
@@ -371,9 +355,7 @@ class MangaChapterSortPreference extends _$MangaChapterSortPreference {
     return ref.watch(mangaChapterSortProvider);
   }
 
-  /// Persists [sort] as this manga's meta. On failure (e.g. server
-  /// unreachable) the displayed sort is left unchanged and the error is
-  /// returned for the caller to surface.
+  /// On write failure, retain the displayed sort and return the error.
   Future<AsyncValue<void>> update(ChapterSort sort) async {
     final repo = ref.read(mangaBookRepositoryProvider);
     final axis = chapterSortAxisFromChapterSort(sort);
@@ -409,11 +391,7 @@ class MangaChapterSortPreference extends _$MangaChapterSortPreference {
   }
 }
 
-/// Per-series chapter sort direction (true = ascending), synced with WebUI's
-/// own per-manga `webUI_reverse` meta, whose `'true'` means descending. Falls
-/// back to the app-wide [MangaChapterSortDirection] default when the manga
-/// carries no such meta. Display only: the offline keep-window always
-/// advances forward.
+/// webUI_reverse true means descending; this display preference does not reverse offline retention.
 @riverpod
 class MangaChapterSortDirectionPreference
     extends _$MangaChapterSortDirectionPreference {
@@ -427,7 +405,6 @@ class MangaChapterSortDirectionPreference
         ref.watch(mangaChapterSortDirectionProvider);
   }
 
-  /// Same failure contract as [MangaChapterSortPreference.update].
   Future<AsyncValue<void>> update(bool ascending) async {
     final result = await AsyncValue.guard(
       () => ref
@@ -445,8 +422,7 @@ class MangaChapterSortDirectionPreference
   }
 }
 
-/// Personal 0-5 star rating for a manga, stored in the per-manga meta store
-/// (no server rating field exists). 0 means unrated.
+/// Personal rating in manga meta: 0 means unrated, 1..5 are stars.
 @riverpod
 class MangaRating extends _$MangaRating {
   @override
@@ -463,22 +439,18 @@ class MangaRating extends _$MangaRating {
           .patchMangaMeta(
             mangaId: mangaId,
             key: MangaMetaKeys.rating.key,
-            // Meta values are String-typed server-side (MangaMetaTypeInput.value
-            // is String!); an int silently fails the mutation.
+            // MangaMetaTypeInput.value is String!; numeric values fail the mutation.
             value: '$next',
           ),
     );
     if (!ref.mounted) return;
     ref.invalidate(mangaWithIdProvider(mangaId: mangaId));
-    // Refresh the library list so rating sort/filter reflect the change without
-    // waiting for the next full library fetch.
     ref.invalidate(libraryMangaListProvider);
     state = next;
   }
 }
 
-/// User-defined tags for a manga, stored as a JSON string array in the per-manga
-/// meta store (synced across devices/clients, distinct from source genres).
+/// User tags are a JSON string array in manga meta, distinct from source genres.
 @riverpod
 class MangaUserTags extends _$MangaUserTags {
   @override
@@ -499,8 +471,6 @@ class MangaUserTags extends _$MangaUserTags {
     );
     if (!ref.mounted) return;
     ref.invalidate(mangaWithIdProvider(mangaId: mangaId));
-    // Refresh the library list so the tag filter list picks up new/removed tags
-    // without waiting for the next full library fetch.
     ref.invalidate(libraryMangaListProvider);
     state = tags;
   }
@@ -513,6 +483,62 @@ class MangaUserTags extends _$MangaUserTags {
 
   Future<void> remove(String tag) =>
       _persist(state.where((t) => t != tag).toList());
+}
+
+/// Mounted lists refetch their rows when this changes; the updates list keeps
+/// a local paging controller no provider invalidation can reach.
+@riverpod
+class CustomCoverRevision extends _$CustomCoverRevision {
+  @override
+  int build() => 0;
+
+  void bump() => state++;
+}
+
+@riverpod
+class MangaCustomCover extends _$MangaCustomCover {
+  @override
+  String? build({required int mangaId}) {
+    final meta = ref.watch(mangaWithIdProvider(mangaId: mangaId)).value?.meta;
+    return meta
+        ?.where((m) => m.key == MangaMetaKeys.customCover.key)
+        .firstOrNull
+        ?.value;
+  }
+
+  Future<bool> setCover(String coverUrl) async {
+    final result = await AsyncValue.guard(
+      () => ref
+          .read(mangaBookRepositoryProvider)
+          .setCustomCover(mangaId: mangaId, coverUrl: coverUrl),
+    );
+    if (!ref.mounted || result.hasError) return false;
+    state = coverUrl;
+    _refreshCovers();
+    return true;
+  }
+
+  Future<bool> clear() async {
+    final result = await AsyncValue.guard(
+      () => ref
+          .read(mangaBookRepositoryProvider)
+          .clearCustomCover(mangaId: mangaId),
+    );
+    if (!ref.mounted || result.hasError) return false;
+    state = null;
+    _refreshCovers();
+    return true;
+  }
+
+  void _refreshCovers() {
+    ref.invalidate(mangaWithIdProvider(mangaId: mangaId));
+    ref.invalidate(libraryMangaListProvider);
+    ref.invalidate(upcomingLibraryMangasProvider);
+    ref.invalidate(upcomingPastReleasesProvider);
+    ref.invalidate(readingHistoryProvider);
+    ref.invalidate(mangaReadingHistoryProvider);
+    ref.read(customCoverRevisionProvider.notifier).bump();
+  }
 }
 
 @riverpod
@@ -549,17 +575,17 @@ AsyncValue<List<ChapterDto>?> mangaChapterListWithFilter(
     if (chapter.id == keepChapterId) return true;
 
     if (chapterFilterUnread != null &&
-        (chapterFilterUnread ^ !(chapter.isRead.ifNull()))) {
+        (chapterFilterUnread ^ !(chapter.user.isRead.ifNull()))) {
       return false;
     }
 
     if (chapterFilterDownloaded != null &&
-        (chapterFilterDownloaded ^ (chapter.isDownloaded.ifNull()))) {
+        (chapterFilterDownloaded ^ (chapter.user.isDownloaded.ifNull()))) {
       return false;
     }
 
     if (chapterFilterBookmark != null &&
-        (chapterFilterBookmark ^ (chapter.isBookmarked.ifNull()))) {
+        (chapterFilterBookmark ^ (chapter.user.isBookmarked.ifNull()))) {
       return false;
     }
 
@@ -569,6 +595,13 @@ AsyncValue<List<ChapterDto>?> mangaChapterListWithFilter(
   return chapterList.copyWithData((data) {
     var list = data ?? const <ChapterDto>[];
     if (readerScanlatorGroup != null) {
+      if (filterScanlators) {
+        list = filterPreferredScanlators(
+          list,
+          preferredScanlators,
+          keepChapterId: keepChapterId,
+        );
+      }
       list = applyReaderSessionScanlator(
         list,
         scanlatorGroup: readerScanlatorGroup,
@@ -615,15 +648,12 @@ int _compareChapters(
       second.name.toLowerCase(),
     ),
   };
-  // List.sort is unstable; break ties by source order, and reverse the tie too
-  // when descending. Reading order then never depends on display direction.
+  // List.sort is unstable; break ties by source order and reverse ties when descending.
   return (key != 0 ? key : first.index.compareTo(second.index)) *
       (ascending ? 1 : -1);
 }
 
-/// Chapter rows plus missing-chapter notices for the details screen only.
-/// Reader navigation and bulk actions continue to consume plain ChapterDto
-/// lists and can never mistake a notice for a chapter.
+/// Details-only entries; reader navigation and bulk actions consume plain chapters.
 @riverpod
 AsyncValue<List<MangaChapterListEntry>?> mangaChapterListEntries(
   Ref ref, {
@@ -695,11 +725,11 @@ ChapterDto? firstUnreadInFilteredChapterList(Ref ref, {required int mangaId}) {
   } else {
     if (isAscSorted) {
       return filteredList.firstWhereOrNull(
-        (element) => !element.isRead.ifNull(true),
+        (element) => !element.user.isRead.ifNull(true),
       );
     } else {
       return filteredList.lastWhereOrNull(
-        (element) => !element.isRead.ifNull(true),
+        (element) => !element.user.isRead.ifNull(true),
       );
     }
   }
@@ -768,6 +798,26 @@ class MangaChapterDisplayMode extends _$MangaChapterDisplayMode
   @override
   ChapterDisplay? build() =>
       initialize(DBKeys.chapterDisplay, enumList: ChapterDisplay.values);
+}
+
+@riverpod
+class ChapterSwipeToLeft extends _$ChapterSwipeToLeft
+    with SharedPreferenceEnumClientMixin<ChapterSwipeAction> {
+  @override
+  ChapterSwipeAction? build() => initialize(
+    DBKeys.chapterSwipeToLeft,
+    enumList: ChapterSwipeAction.values,
+  );
+}
+
+@riverpod
+class ChapterSwipeToRight extends _$ChapterSwipeToRight
+    with SharedPreferenceEnumClientMixin<ChapterSwipeAction> {
+  @override
+  ChapterSwipeAction? build() => initialize(
+    DBKeys.chapterSwipeToRight,
+    enumList: ChapterSwipeAction.values,
+  );
 }
 
 @riverpod

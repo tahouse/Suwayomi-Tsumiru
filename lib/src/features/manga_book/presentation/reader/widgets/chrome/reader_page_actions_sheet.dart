@@ -7,33 +7,28 @@
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:gal/gal.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:image/image.dart' as img;
+import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../../../../../utils/avif/avif_codec.dart';
 import '../../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../../utils/launch_url_in_web.dart';
 import '../../../../../../utils/misc/toast/toast.dart';
 import '../../../../../../utils/motion/reduce_motion.dart';
+import '../../../../../../utils/theme/brand.dart';
 import '../../../../../../widgets/cover_cache/cover_cache.dart';
 import '../../../../../../widgets/server_image.dart';
 import '../../../../../auth/data/auth_credentials_store.dart';
 import '../../../../domain/chapter_page/chapter_page_model.dart';
 import 'image_clipboard.dart';
 
-/// "Show actions on long tap": long-pressing a reader page opens this
-/// page-actions bar — a compact horizontal row of icon buttons docked at the
-/// bottom. On mobile it's a single-page set:
-/// Copy (the image itself, to the clipboard), Share image, Save to gallery.
-/// "Set as cover" is omitted — Suwayomi exposes no cover mutation
-/// (schema `UpdateMangaPatchInput` is `inLibrary`-only). "Open in web" is shown
-/// only on desktop/web, where native image actions can't run, so it's the
-/// one universally-working fallback there.
 Future<void> showReaderPageActionsSheet({
   required BuildContext context,
   required WidgetRef ref,
@@ -108,9 +103,7 @@ Future<void> showReaderPageActionsSheet({
     await resolvePageFile(extraPageIndex!),
   );
 
-  // gal is mobile-only, so both extra actions are gated to real Android/iOS.
-  // defaultTargetPlatform (not dart:io Platform) so widget tests can drive the
-  // mobile path without faking the production gate.
+  // Native image actions require Android/iOS; defaultTargetPlatform also permits platform-specific tests.
   final isMobile =
       !kIsWeb &&
       (defaultTargetPlatform == TargetPlatform.android ||
@@ -207,19 +200,19 @@ Future<void> showReaderPageActionsSheet({
         final actions = [
           _PageAction(
             key: copyKey,
-            icon: Icons.content_copy_rounded,
+            icon: FluentIcons.copy_24_regular,
             label: copyLabel,
             onTap: copyAction(resolve),
           ),
           _PageAction(
             key: shareKey,
-            icon: Icons.share_rounded,
+            icon: FluentIcons.share_24_regular,
             label: shareLabel,
             onTap: shareAction(resolve),
           ),
           _PageAction(
             key: saveKey,
-            icon: Icons.save_alt_rounded,
+            icon: FluentIcons.arrow_circle_down_24_regular,
             label: saveLabel,
             onTap: saveAction(resolve),
           ),
@@ -269,7 +262,7 @@ Future<void> showReaderPageActionsSheet({
         rows.add([
           _PageAction(
             key: const ValueKey('reader-page-action-open-web'),
-            icon: Icons.public_rounded,
+            icon: FluentIcons.globe_24_regular,
             label: context.l10n.openInWeb,
             onTap: () {
               if (!current()) return;
@@ -288,8 +281,6 @@ Future<void> showReaderPageActionsSheet({
 
 Future<File> _combineSpreadImages(File firstFile, File secondFile) async {
   final tempDir = await getTemporaryDirectory();
-  // Sweep spread PNGs left by earlier shares/saves so they don't accumulate —
-  // each call leaves at most the one file it's about to hand off.
   await _cleanStaleSpreadTemps(tempDir);
   final outputPath =
       '${tempDir.path}/tsumiru-spread-${DateTime.now().microsecondsSinceEpoch}.png';
@@ -316,8 +307,12 @@ Future<void> _cleanStaleSpreadTemps(Directory tempDir) async {
 }
 
 void _combineSpreadImagesSync(List<String> paths) {
-  final first = img.decodeImage(File(paths[0]).readAsBytesSync());
-  final second = img.decodeImage(File(paths[1]).readAsBytesSync());
+  final first = img.decodeImage(
+    normalizeAvifBytesSync(File(paths[0]).readAsBytesSync()),
+  );
+  final second = img.decodeImage(
+    normalizeAvifBytesSync(File(paths[1]).readAsBytesSync()),
+  );
   if (first == null || second == null) {
     throw const FormatException('Could not decode spread image');
   }
@@ -347,9 +342,6 @@ void _combineSpreadImagesSync(List<String> paths) {
   File(paths[2]).writeAsBytesSync(img.encodePng(canvas), flush: true);
 }
 
-/// Builds the fully-qualified page image URL the reader would fetch, mirroring
-/// [ServerImage]'s URL assembly (base + relative path, optional ui_login
-/// `?token=`). Returns null for out-of-range or offline (`file://`) pages.
 class _PageActionsSheet extends StatelessWidget {
   const _PageActionsSheet({required this.rows});
 
@@ -360,8 +352,11 @@ class _PageActionsSheet extends StatelessWidget {
     return Material(
       color: context.theme.colorScheme.surface,
       clipBehavior: Clip.antiAlias,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        side: BrandColors.of(context).flat
+            ? BorderSide(color: context.theme.colorScheme.outline)
+            : BorderSide.none,
       ),
       child: SafeArea(
         top: false,

@@ -4,19 +4,43 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pub_semver/pub_semver.dart';
 
+import '../../constants/app_constants.dart';
+import '../../constants/app_distribution.dart';
+import '../../constants/db_keys.dart';
+import '../../constants/enum.dart';
 import '../../features/about/data/about_repository.dart';
+import '../../features/about/data/app_update.dart';
+import '../../features/about/data/hosted_web_update.dart';
+import '../../features/about/data/web_update_browser.dart';
 import '../../features/about/presentation/about/controllers/about_controller.dart';
 import '../../features/about/presentation/about/widget/app_update_dialog.dart';
+import '../../features/about/presentation/about/widget/update_alert_checker.dart';
+import '../../features/account/data/account_providers.dart';
+import '../../features/auth/data/auth_state.dart';
+import '../../features/auth/presentation/basic_auth_deprecation.dart';
+import '../../features/library/presentation/library/controller/library_controller.dart';
+import '../../features/manga_book/data/updates/updates_repository.dart';
+import '../../features/manga_book/presentation/updates/controller/updates_new_chapter_badge.dart';
 import '../../features/offline/data/account_storage_recovery_state.dart';
+import '../../features/offline/data/server_reachability.dart';
 import '../../features/offline/presentation/account_storage_recovery_banner.dart';
+import '../../features/settings/presentation/appearance/widgets/eink_mode/eink_mode_settings.dart';
+import '../../features/settings/presentation/appearance/widgets/navigation_bar/navigation_bar_settings.dart';
+import '../../features/settings/presentation/general/widgets/start_screen_tile.dart';
+import '../../global_providers/global_providers.dart';
+import '../../graphql/__generated__/schema.graphql.dart';
 import '../../utils/extensions/custom_extensions.dart';
 import '../../utils/misc/toast/toast.dart';
+import '../desktop/desktop_page_frame.dart';
+import '../desktop/desktop_top_bar.dart';
+import '../popup_widgets/confirm_action.dart';
+import '../side_inset_safe_area.dart';
 import 'big_screen_navigation_bar.dart';
 import 'incognito_banner.dart';
 import 'small_screen_navigation_bar.dart';
@@ -31,17 +55,16 @@ class NavigationShellScreen extends HookConsumerWidget {
     required String? title,
     required BuildContext context,
     required WidgetRef ref,
-    required Future<AsyncValue<Version?>> Function() updateCallback,
+    required Future<AsyncValue<AppUpdateInfo?>> Function() updateCallback,
     required Toast? toast,
   }) async {
-    final AsyncValue<Version?> versionResult = await updateCallback();
+    final AsyncValue<AppUpdateInfo?> versionResult = await updateCallback();
     toast?.close();
     if (!context.mounted) return;
     versionResult.whenOrNull(
-      data: (version) {
-        if (version == null) return;
-        // Respect a version the user chose to skip: only prompt again once a
-        // release newer than the skipped one is available.
+      data: (update) {
+        if (update == null) return;
+        final version = update.version;
         final dismissed = ref.read(dismissedUpdateVersionProvider);
         if (dismissed != null && dismissed.isNotEmpty) {
           Version? skipped;
@@ -53,10 +76,11 @@ class NavigationShellScreen extends HookConsumerWidget {
           if (skipped != null && version.compareTo(skipped) <= 0) return;
         }
         appUpdateDialog(
-          title: title ?? context.l10n.appTitle,
+          title: title ?? kAppName,
           newRelease: "v${version.canonicalizedVersion}",
           context: context,
           toast: toast,
+          appUpdate: update,
           onSkipChanged: (skip) => ref
               .read(dismissedUpdateVersionProvider.notifier)
               .update(skip ? version.canonicalizedVersion : ''),
@@ -67,64 +91,164 @@ class NavigationShellScreen extends HookConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final serverHosted = ref.watch(hostedWebProvider);
+    final canManage = ref.watch(settledAccountAccessProvider)
+        .allows(Enum$UserPermission.MANAGE_SETTINGS);
+    useEffect(() {
+      final checker = UpdateAlertChecker(
+        context, ProviderScope.containerOf(context, listen: false),
+      );
+      Future.microtask(checker.start);
+      return checker.dispose;
+    }, [serverHosted, canManage]);
     useEffect(() {
       Future.microtask(() async {
+        final prefs = ref.read(sharedPreferencesProvider);
+        if (prefs.getBool(DBKeys.einkOffer.name) != true) return;
+        if (ref.read(eInkModeProvider) == true) {
+          await prefs.setBool(DBKeys.einkOffer.name, false);
+          return;
+        }
         if (!context.mounted) return;
-        await checkForUpdate(
-          title: ref.read(packageInfoProvider).appName,
-          context: context,
-          ref: ref,
-          updateCallback: ref.read(aboutRepositoryProvider).checkUpdate,
-          toast: ref.read(toastProvider),
+        final confirmed = await confirmAction(
+          context,
+          title: context.l10n.einkOfferTitle,
+          message: context.l10n.einkOfferMessage,
+          action: context.l10n.einkOfferTurnOn,
         );
+        if (!context.mounted) return;
+        await prefs.setBool(DBKeys.einkOffer.name, false);
+        if (confirmed) {
+          await ref.read(eInkModeProvider.notifier).turnOn();
+        }
       });
-      return;
-    }, []);
-
-    // Handle different navigation indices for tablet vs phone
-    int getAdjustedIndex(int index) {
-      if (context.isTablet) {
-        // Tablet: Library(0), Updates(1), History(2), Browse(3), Downloads(4), More(5)
-        return index;
-      } else {
-        // Phone: Library(0), Updates(1), Browse(2), Downloads(3), More(4)
-        // Skip history index (2) by adjusting indices
-        if (index >= 2) {
-          return index +
-              1; // Browse becomes 3, Downloads becomes 4, More becomes 5
+      return null;
+    }, const []);
+    final messenger = serverHosted ? ScaffoldMessenger.maybeOf(context) : null;
+    useEffect(() {
+      if (!serverHosted) {
+        if (isGooglePlayBuild) return null;
+        if (!ref.read(checkForUpdatesOnLaunchProvider).ifNull(true)) {
+          return null;
         }
-        return index;
+        Future.microtask(() async {
+          if (!context.mounted) return;
+          await checkForUpdate(
+            title: ref.read(packageInfoProvider).appName,
+            context: context,
+            ref: ref,
+            updateCallback: ref.read(aboutRepositoryProvider).checkUpdate,
+            toast: ref.read(toastProvider),
+          );
+        });
+        return null;
       }
-    }
 
-    int getReverseAdjustedIndex(int index) {
-      if (context.isTablet) {
-        return index;
-      } else {
-        // Convert back: if index > 2, subtract 1 to skip history
-        if (index > 2) {
-          return index - 1;
+      // Widget subscriptions pause when About or Settings covers this shell.
+      final container = ProviderScope.containerOf(context, listen: false);
+      ScaffoldFeatureController<MaterialBanner, MaterialBannerClosedReason>?
+      banner;
+      bool active = true;
+      final reloadSubscription = container.listen(
+        webBuildReloadRequiredProvider,
+        (previous, required) {
+          if (!required || banner != null || messenger == null) return;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (active && context.mounted && banner == null) {
+              banner = messenger.showMaterialBanner(
+                webBuildReloadBanner(context),
+              );
+            }
+          });
+          WidgetsBinding.instance.ensureVisualUpdate();
+        },
+        fireImmediately: true,
+      );
+      void checkInstalledBuild() {
+        container.read(webBuildReloadRequiredProvider.notifier).check();
+      }
+
+      checkInstalledBuild();
+      final removeListeners = listenForWebUpdate(checkInstalledBuild);
+      return () {
+        active = false;
+        removeListeners();
+        reloadSubscription.close();
+        if (messenger != null && messenger.mounted) banner?.close();
+      };
+    }, [serverHosted, messenger]);
+    useEffect(() {
+      Future.microtask(() {
+        if (context.mounted) {
+          maybeShowBasicAuthDeprecation(context: context, ref: ref);
         }
-        return index;
+      });
+      return null;
+    }, const []);
+
+    final backgroundedAt = useRef<DateTime?>(null);
+    useOnAppLifecycleStateChange((_, current) {
+      if (current == AppLifecycleState.paused ||
+          current == AppLifecycleState.hidden) {
+        backgroundedAt.value ??= DateTime.now();
+        return;
       }
+      if (current != AppLifecycleState.resumed) return;
+      final since = backgroundedAt.value;
+      backgroundedAt.value = null;
+      if (shouldRefreshLibraryOnResume(
+        backgroundedAt: since,
+        now: DateTime.now(),
+        offline:
+            ref.read(viewOfflineNowProvider) ||
+            ref.read(serverUnreachableProvider),
+        needsReauth: ref.read(needsReauthProvider),
+      )) {
+        ref.invalidate(updatesNewChapterCountProvider);
+      }
+    });
+    final updatesBranch = StartScreen.updates.branchIndex;
+    final previousBranch = useRef<int?>(null);
+    useEffect(() {
+      final previous = previousBranch.value;
+      final isUpdates = child.currentIndex == updatesBranch;
+      previousBranch.value = child.currentIndex;
+      if (previous != null && (previous == updatesBranch) == isUpdates) {
+        return null;
+      }
+      if (isUpdates || previous == null) {
+        Future.microtask(() {
+          if (context.mounted) {
+            ref.read(updatesTabSelectedProvider.notifier).set(isUpdates);
+          }
+        });
+        return null;
+      }
+      Future.microtask(() async {
+        if (!context.mounted) return;
+        if (!ref.read(viewOfflineNowProvider) &&
+            !ref.read(serverUnreachableProvider) &&
+            !ref.read(needsReauthProvider) &&
+            !(ref.read(updateRunningSocketProvider).value ?? false)) {
+          await ref
+              .read(newChapterBadgeRepositoryProvider)
+              .markSeen()
+              .catchError((_) {});
+        }
+        if (!context.mounted || previousBranch.value == updatesBranch) return;
+        ref.read(updatesTabSelectedProvider.notifier).set(false);
+      });
+      return null;
+    }, [child.currentIndex]);
+
+    // goBranch builds no back stack; Back from a non-home root must select the start screen.
+    final homeBranch =
+        (ref.watch(startScreenProvider) ?? StartScreen.library).branchIndex;
+    void switchTo(int branch) {
+      child.goBranch(branch, initialLocation: branch == child.currentIndex);
     }
 
-    // Branch 0 (Library) is home. Android Back from any other tab returns here
-    // instead of exiting; only Library-at-root exits (#102). goBranch itself
-    // builds no back-stack.
-    const homeBranch = 0;
-    void switchTo(int navBarIndex) {
-      final target = getAdjustedIndex(navBarIndex);
-      child.goBranch(target, initialLocation: target == child.currentIndex);
-    }
-
-    // While the update banner occupies the top (incl. the status-bar strip),
-    // drop the redundant status-bar inset on the content below so the pushed-
-    // down screen's own app bar doesn't reserve it a second time (dead gap).
-    // A Builder is required to get the context inside the Scaffold's body.
-    // There, resizeToAvoidBottomInset has already consumed the keyboard inset.
-    // Using the outer context passes unconsumed insets down, making nested
-    // Scaffolds apply the keyboard padding twice and overflow the layout.
+    // Use body context after Scaffold consumes keyboard insets; the banner already reserves the status bar.
     final updateBannerVisible = ref.watch(updateBannerVisibleProvider);
     final bannerVisible =
         updateBannerVisible ||
@@ -140,27 +264,46 @@ class NavigationShellScreen extends HookConsumerWidget {
         : child;
 
     final Widget scaffold;
-    if (context.isTablet) {
-      scaffold = Scaffold(
-        // No bottom bar here, so the rail + content would draw under the system
-        // navigation controls (and any landscape cutout). SafeArea keeps both
-        // out of that unusable strip so the controls never overlap a cover.
-        body: SafeArea(
-          child: Row(
+    if (context.windowSizeClass >= WindowSizeClass.medium) {
+      scaffold = Material(
+        color: Theme.of(context).scaffoldBackgroundColor,
+        // Without a bottom bar, protect rail/content from system navigation controls and cutouts.
+        child: SafeArea(
+          child: Column(
             children: [
-              BigScreenNavigationBar(
-                selectedIndex: child.currentIndex,
-                onDestinationSelected: switchTo,
-              ),
+              if (showsMergedTopBar(context)) const DesktopTopBar(),
+              // Move the keyed body across breakpoints without remounting scroll, focus or drafts.
               Expanded(
-                child: Column(
+                key: const ValueKey('shellBody'),
+                child: Row(
+                  textDirection: effectiveNavigationRowDirection(
+                    ref.watch(navigationSideProvider) ?? NavigationSide.system,
+                  ),
                   children: [
-                    const UpdateProgressBanner(),
-                    AccountStorageRecoveryBanner(
-                      insetTop: !updateBannerVisible,
+                    BigScreenNavigationBar(
+                      selectedIndex: child.currentIndex,
+                      onDestinationSelected: switchTo,
                     ),
-                    Expanded(child: content),
-                    const IncognitoBanner(),
+                    // Root Scaffold for banners and snackbars: beside the rail, below the top bar.
+                    Expanded(
+                      child: Scaffold(
+                        body: Column(
+                          children: [
+                            const UpdateProgressBanner(),
+                            AccountStorageRecoveryBanner(
+                              insetTop: !updateBannerVisible,
+                            ),
+                            Expanded(
+                              child: DesktopPageFrame(
+                                wrapsNavigator: true,
+                                child: content,
+                              ),
+                            ),
+                            const IncognitoBanner(),
+                          ],
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -169,6 +312,7 @@ class NavigationShellScreen extends HookConsumerWidget {
         ),
       );
     } else {
+      final inSideColumn = SideColumnSlot.maybeOf(context) != null;
       scaffold = Scaffold(
         body: Column(
           children: [
@@ -176,25 +320,29 @@ class NavigationShellScreen extends HookConsumerWidget {
             AccountStorageRecoveryBanner(insetTop: !updateBannerVisible),
             Expanded(child: content),
             const IncognitoBanner(),
+            if (inSideColumn)
+              SideColumnPortal(
+                child: BigScreenNavigationBar(
+                  selectedIndex: child.currentIndex,
+                  onDestinationSelected: switchTo,
+                  inSideColumn: true,
+                ),
+              ),
           ],
         ),
         floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
-        bottomNavigationBar: SmallScreenNavigationBar(
-          selectedIndex: getReverseAdjustedIndex(child.currentIndex),
-          onDestinationSelected: switchTo,
-        ),
+        bottomNavigationBar: inSideColumn
+            ? null
+            : SmallScreenNavigationBar(
+                selectedIndex: child.currentIndex,
+                onDestinationSelected: switchTo,
+              ),
       );
     }
 
-    // Intercept the hardware Back BEFORE go_router's own handler: go_router
-    // 14.x doesn't route Back to a shell PopScope when a branch is at its root,
-    // so it exits the app instead of returning to the home tab (flutter
-    // #145290/#188018). BackButtonListener fires on the legacy back path (which
-    // the manifest forces on via enableOnBackInvokedCallback=false).
+    // go_router 14.x skips shell PopScope at branch roots; intercept the manifest-enabled legacy Back path.
     return BackButtonListener(
       onBackButtonPressed: () async {
-        // Within a branch (a pushed route) or on home → let the default handler
-        // pop the route or exit. On any other tab at its root, go home instead.
         if (child.currentIndex != homeBranch &&
             !GoRouter.of(context).canPop()) {
           child.goBranch(homeBranch);

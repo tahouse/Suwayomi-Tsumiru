@@ -7,19 +7,23 @@
 import 'dart:async';
 
 import 'package:app_links/app_links.dart';
+import 'package:connectivity_plus_linux_portal/connectivity_plus_linux_portal.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 
 import 'src/constants/brand_icons.dart';
+import 'src/constants/db_keys.dart';
 import 'src/constants/enum.dart';
+import 'src/constants/inter_license.dart';
 import 'src/constants/timeout_constants.dart';
+import 'src/features/about/data/hosted_web_update.dart';
 import 'src/features/about/presentation/about/controllers/about_controller.dart';
 import 'src/features/account/data/account_bootstrap.dart';
 import 'src/features/account/data/account_session_startup.dart';
@@ -27,7 +31,9 @@ import 'src/features/account/data/account_session_storage.dart';
 import 'src/features/account/presentation/account_session_host.dart';
 import 'src/features/auth/data/auth_coordinator.dart';
 import 'src/features/auth/data/auth_credentials_store.dart';
+import 'src/features/auth/data/auth_recovery_target.dart';
 import 'src/features/auth/data/auth_session_transition.dart';
+import 'src/features/auth/data/auth_state.dart';
 import 'src/features/auth/data/basic_auth_migration.dart';
 import 'src/features/auth/data/custom_headers_store.dart';
 import 'src/features/auth/data/secure_credentials_provider.dart';
@@ -43,73 +49,77 @@ import 'src/features/offline/data/offline_repository.dart';
 import 'src/features/offline/data/offline_runtime_storage.dart';
 import 'src/features/offline/data/offline_server_identity_repository.dart';
 import 'src/features/onboarding/data/onboarding_complete.dart';
+import 'src/features/onboarding/data/server_resolver.dart';
+import 'src/features/settings/data/grid_cover_preference_migration.dart';
+import 'src/features/settings/data/reader_animation_preference_migration.dart';
+import 'src/features/settings/presentation/appearance/widgets/eink_mode/eink_mode_settings.dart';
+import 'src/features/settings/presentation/reader/widgets/reader_paged_prefs/reader_paged_prefs.dart';
 import 'src/features/settings/presentation/server/widget/client/server_port_tile/server_port_tile.dart';
+import 'src/features/settings/presentation/server/widget/client/server_url_tile/hosted_base_uri.dart';
 import 'src/features/settings/presentation/server/widget/client/server_url_tile/server_url_tile.dart';
 import 'src/features/settings/presentation/server/widget/credential_popup/credentials_popup.dart';
 import 'src/features/settings/presentation/server/widget/credential_popup/login_credentials_popup.dart';
-import 'src/features/tracking/data/tracker_repository.dart';
-import 'src/features/tracking/domain/tracker_oauth_helpers.dart';
+import 'src/features/tracking/data/tracker_oauth.dart';
+import 'src/features/tracking/data/tracker_oauth_browser_stub.dart'
+    if (dart.library.js_interop)
+        'src/features/tracking/data/tracker_oauth_browser_web.dart';
 import 'src/global_providers/global_providers.dart';
-import 'src/sorayomi.dart';
+import 'src/routes/router_config.dart';
+import 'src/tsumiru_app.dart';
 import 'src/utils/crash/crash_log.dart';
 import 'src/utils/crash/diagnostics.dart';
 import 'src/utils/crash/provider_failure_logger.dart';
 import 'src/utils/crash/redact_tokens.dart';
 import 'src/utils/desktop/desktop_window.dart';
+import 'src/utils/extensions/custom_extensions.dart';
 import 'src/utils/hive/graphql_cache_guard.dart';
 import 'src/utils/misc/toast/toast.dart';
+import 'src/utils/network/first_endpoint_selection.dart';
 import 'src/utils/network/graphql_errors.dart';
+import 'src/utils/platform/eink_device.dart';
+import 'src/utils/platform/is_flatpak.dart';
 import 'src/utils/soft_clear_image_cache.dart';
 import 'src/widgets/app_error_app.dart';
 import 'src/widgets/cover_cache/cover_cache.dart';
 
-/// Absolute path of the crash-log file (native only; null on web / if setup
-/// fails). The error handlers append to it synchronously.
+// Native crash-log path; null on web or initialization failure.
 String? _crashLogPath;
 
-/// True once the app has painted its first frame. Distinguishes a genuine
-/// startup failure (show the error screen) from a recoverable runtime async
-/// error (log only; keep the app running). See [_onFatalError].
 bool _appRendered = false;
 
-/// Stock binding except the image cache survives memory-pressure signals
-/// with a working set intact (see [SoftClearImageCache]) — Android sends one
-/// for plain backgrounding, and the default clear-to-zero re-faded every
-/// cover on return.
+// Android sends memory-pressure signals on backgrounding; retain a working set of covers.
 class _TsumiruWidgetsBinding extends WidgetsFlutterBinding {
   @override
   ImageCache createImageCache() => SoftClearImageCache(floorBytes: 64 << 20);
 
   static WidgetsBinding ensureInitialized() {
-    // First thing in main, so no binding exists yet; constructing a second
-    // one would assert, which is the alarm we'd want if that ever lied.
+    // Must be the first binding created; a second binding construction asserts.
     _TsumiruWidgetsBinding();
     return WidgetsBinding.instance;
   }
 }
 
 void main() {
-  // Run everything inside a guarded zone so a fatal error — sync, async, or
-  // framework — is caught, written to a log file, and shown as a readable
-  // screen instead of a blank white window (release desktop has no console).
   runZonedGuarded<Future<void>>(_startApp, _onFatalError);
 }
 
 Future<void> _startApp() async {
   _TsumiruWidgetsBinding.ensureInitialized();
-  // 100 MB default is too small even for tile-sized covers — evicted covers
-  // re-shimmer on every tab switch. A cap, not an allocation.
+  if (kIsWeb) {
+    await BrowserContextMenu.disableContextMenu();
+  }
+  // 256 MiB is a cache cap, not an allocation, and retains covers across tab switches.
   PaintingBinding.instance.imageCache.maximumSizeBytes = 256 << 20;
   registerBrandIconsLicense();
+  registerInterLicense();
   await _setUpCrashReporting();
-  // Initialise the foreground-task plugin (Android-only; no-op elsewhere) before
-  // any download service is started. Must run after the binding is ready.
+  // Initialize after the binding and before starting any download service.
   initForegroundTaskService();
-  // Register the background notification scheduler's isolate entry point
-  // (Android only). The periodic job itself is (re)scheduled from the launch
-  // sync below once settings are available.
   if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
     Workmanager().initialize(notificationCallbackDispatcher);
+  }
+  if (isFlatpak) {
+    ConnectivityPlusLinuxPortalPlugin.registerWith();
   }
   final packageInfo = await PackageInfo.fromPlatform();
   _logBoot(
@@ -117,11 +127,8 @@ Future<void> _startApp() async {
     '(${defaultTargetPlatform.name})',
   );
   final sharedPreferences = await SharedPreferences.getInstance();
-  // Desktop: hide the OS title bar + restore saved window size before first
-  // frame. No-op on web/mobile.
+  // Restore the desktop window before the first frame.
   await initDesktopWindow(sharedPreferences);
-  // The GraphQL cache is in-memory now; reclaim the legacy on-disk box, whose
-  // unbounded growth OOM-crashed startup when Hive loaded it whole.
   final legacyBoxBytes = await deleteLegacyGraphqlCacheBox();
   if (legacyBoxBytes != null) {
     _logBoot('deleted legacy graphql cache box: $legacyBoxBytes bytes');
@@ -130,28 +137,46 @@ Future<void> _startApp() async {
   SystemChrome.setPreferredOrientations(DeviceOrientation.values);
   GoRouter.optionURLReflectsImperativeAPIs = true;
 
-  final container = _createSessionContainer(packageInfo, sharedPreferences);
+  var hostedWeb = false;
+  var hostedProbeResult = HostedProbeResult.unknown;
+  Future<HostedProbeResult>? backgroundHostedProbe;
+  if (kIsWeb) {
+    final pageBase = webInitialServerUrl();
+    if (sharedPreferences.getBool(kHostedWebKey) == true) {
+      hostedWeb = true;
+      backgroundHostedProbe = probeHostedWeb(
+        sharedPreferences,
+        baseUrl: pageBase,
+      );
+    } else {
+      hostedProbeResult = await probeHostedWeb(
+        sharedPreferences,
+        baseUrl: pageBase,
+      );
+      hostedWeb = hostedProbeResult.isHosted;
+    }
+  }
+
+  final container = _createSessionContainer(
+    packageInfo,
+    sharedPreferences,
+    hostedWeb: hostedWeb,
+    hostedProbeResult: hostedProbeResult,
+  );
 
   final secure = container.read(secureStorageProvider);
 
-  // Before anything reads or writes the background workers' credential
-  // records, whose secrets are sealed with this key.
+  // Load the seal key before any background credential reads or writes.
   if (!await RecordSeal.load(secure, create: true)) {
     _logBoot('background credentials key unavailable');
   }
 
-  // 1) Migrate legacy SharedPreferences basic-auth → secure storage.
   try {
     await migrateBasicAuthCredentials(prefs: sharedPreferences, secure: secure);
   } catch (e, st) {
     debugPrint('basic_auth migration failed: $e\n$st');
-    // Non-fatal: legacy creds stay in SharedPreferences for one more launch.
   }
 
-  // 2) One-time: installs from before "Ignore Safe Area" defaulted on kept their
-  //    saved `false`, so the reader's SafeArea ate the camera-cutout / notch row
-  //    and the webtoon strip stopped below it. Flip it on once; the guard key
-  //    means a later deliberate toggle-off by the user still sticks.
   try {
     const migratedKey = 'readerIgnoreSafeAreaDefaultOnMigrated';
     if (sharedPreferences.getBool(migratedKey) != true) {
@@ -164,20 +189,68 @@ Future<void> _startApp() async {
     debugPrint('readerIgnoreSafeArea migration failed: $e\n$st');
   }
 
-  // 3) One-time: an install that already points at a real server has already
-  //    "onboarded" — seed the flag so the new first-run wizard never shows for
-  //    existing users. Only run when the flag is unset; treat the default
-  //    loopback URL (and no URL) as not-configured.
   try {
-    await seedFirstRunPreferences(sharedPreferences);
+    await migrateSplitTallImagesDefault(sharedPreferences);
+  } catch (e, st) {
+    debugPrint('splitTallImages default migration failed: $e\n$st');
+  }
+
+  try {
+    await migrateReaderAnimationPreference(sharedPreferences);
+  } catch (e, st) {
+    debugPrint('reader animation merge migration failed: $e\n$st');
+  }
+
+  try {
+    const migratedKey = 'updatesGroupingCollapsedMigrated';
+    if (sharedPreferences.getBool(migratedKey) != true) {
+      if (sharedPreferences.getInt('updatesGroupingMode') ==
+          UpdatesGroupingMode.disabled.index) {
+        await sharedPreferences.setInt(
+          'updatesGroupingMode',
+          UpdatesGroupingMode.collapsed.index,
+        );
+      }
+      await sharedPreferences.setBool(migratedKey, true);
+    }
+  } catch (e, st) {
+    debugPrint('updatesGrouping migration failed: $e\n$st');
+  }
+
+  try {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      final detectionDone =
+          sharedPreferences.getBool(DBKeys.einkDetectionDone.name) == true;
+      final savedDevice = sharedPreferences.getString(DBKeys.einkDevice.name);
+      var runDetection =
+          !detectionDone || savedDevice == null || savedDevice.isEmpty;
+      Map<String, String>? info;
+      if (!runDetection) {
+        info = await einkDeviceInfo().timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => null,
+        );
+        runDetection = info != null && einkDeviceString(info) != savedDevice;
+      }
+      if (runDetection) {
+        info ??= await einkDeviceInfo().timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => null,
+        );
+        await applyEinkDetectionResult(sharedPreferences, info);
+      }
+    }
+  } catch (e, st) {
+    debugPrint('e-ink detection failed: $e\n$st');
+  }
+
+  try {
+    await seedFirstRunPreferences(sharedPreferences, hosted: hostedWeb);
   } catch (e, st) {
     debugPrint('onboarding migration failed: $e\n$st');
   }
 
-  // 3.1) Split the legacy single endpoint into the configured remote URL and
-  // the active endpoint. This must happen before the LAN resolver can replace
-  // `serverUrl`, otherwise the original remote address would be lost on the
-  // next launch.
+  // Preserve the remote URL before the LAN resolver can replace serverUrl.
   try {
     const externalKey = 'serverExternalUrl';
     if (sharedPreferences.getString(externalKey) == null) {
@@ -190,19 +263,11 @@ Future<void> _startApp() async {
     debugPrint('server URL split migration failed: $e\n$st');
   }
 
-  // 3.5) One-time: the Last-Read sort comparator was un-inverted so its
-  //    ascending/descending is now ascending = oldest-read first.
-  //    A user whose CURRENT sort is Last-Read and who had an explicit direction
-  //    saved would otherwise see their order silently flip; flip their saved
-  //    direction once to preserve their view. Only touch it when they're on
-  //    Last-Read (direction is a global setting shared by every sort key), and
-  //    only when a direction was explicitly saved (unset users get the new
-  //    default, which already yields newest-first).
   try {
     const migratedKey = 'lastReadSortDirectionMigrated';
     if (sharedPreferences.getBool(migratedKey) != true) {
       final sortIdx = sharedPreferences.getInt('mangaSort');
-      // mangaSort default is Last-Read, so an unset value means Last-Read too.
+      // An unset mangaSort defaults to Last-Read.
       final onLastRead = sortIdx == null || sortIdx == MangaSort.lastRead.index;
       final savedDir = sharedPreferences.getBool('mangaSortDirection');
       if (onLastRead && savedDir != null) {
@@ -214,11 +279,6 @@ Future<void> _startApp() async {
     debugPrint('lastRead sort direction migration failed: $e\n$st');
   }
 
-  // 3.6) One-time: the old request-timeout model was broken twice over (a
-  //    hidden 5s graphql-layer cap the setting never reached, and retries
-  //    subdivided into delay-sized attempts). Any saved value was tuned
-  //    against that broken behavior, so move EVERY install to the new model:
-  //    30s timeout, auto-retry on. Deliberate full override, per Aaron.
   try {
     const migratedKey = 'requestTimeout30sMigrated';
     if (sharedPreferences.getBool(migratedKey) != true) {
@@ -233,53 +293,80 @@ Future<void> _startApp() async {
     debugPrint('request timeout migration failed: $e\n$st');
   }
 
-  // 3.7) One-time: the badge revamp replaced three preference keys. Seed the
-  //    new ones from the old so an upgrade keeps the badges the user picked.
+  try {
+    final view = PlatformDispatcher.instance.views.firstOrNull;
+    await migrateGridCoverPreference(
+      sharedPreferences,
+      windowWidth: view == null
+          ? 0
+          : view.physicalSize.width / view.devicePixelRatio,
+    );
+  } catch (e, st) {
+    debugPrint('grid cover preference migration failed: $e\n$st');
+  }
+
   try {
     await migrateBadgePreferences(sharedPreferences);
   } catch (e, st) {
     debugPrint('badge preference migration failed: $e\n$st');
   }
 
-  // 4) Preload both auth providers (plus the custom-header store) BEFORE the
-  //    first frame so synchronous reads (image widgets, GraphQL links) get
-  //    populated state instead of AsyncLoading — which would produce tokenless
-  //    requests that get cached as 401 failures by cached_network_image.
   try {
-    await Future.wait([
-      container.read(authCredentialsStoreProvider.future),
-      container.read(credentialsProvider.future),
-      container.read(customHttpHeadersProvider.future),
-    ]);
+    await maybeDisableEinkModeForNewDevice(sharedPreferences);
   } catch (e, st) {
-    debugPrint('auth preload failed, falling back to empty state: $e\n$st');
-    // Both notifiers will re-attempt on first widget read. App still launches.
+    debugPrint('e-ink device check failed: $e\n$st');
   }
 
-  // 5) Eagerly instantiate the AuthCoordinator so its build() runs and
-  //    sets up the proactive-refresh listener BEFORE any image request
-  //    can see an expired token. Without this, the Coordinator stays
-  //    lazy until something hits a 401 — which for an existing logged-in
-  //    session may not happen for the entire 5-minute access-token
-  //    lifetime, exactly the window we're trying to close.
-  //    `read(.notifier)` constructs the notifier and runs build().
+  // Preload auth before image requests can cache tokenless 401s; sequential reads avoid repeated keychain prompts.
+  try {
+    await container.read(authCredentialsStoreProvider.future);
+    await container.read(credentialsProvider.future);
+    await container.read(customHttpHeadersProvider.future);
+  } catch (e, st) {
+    debugPrint('auth preload failed, falling back to empty state: $e\n$st');
+  }
+
+  if (hostedWeb) {
+    try {
+      await repairHostedServerAddress(container);
+    } catch (e, st) {
+      debugPrint('hosted server address repair failed: $e\n$st');
+    }
+    if (backgroundHostedProbe == null) {
+      try {
+        await applyHostedSignInMode(container, hostedProbeResult);
+      } catch (e, st) {
+        debugPrint('hosted sign-in sync failed: $e\n$st');
+      }
+    }
+  }
+
+  // A refresh due at launch fires before the resolver starts (it waits for
+  // the account session); announcing the selection keeps that refresh off a
+  // saved LAN address this network may not reach.
+  if (!hostedWeb &&
+      (container.read(serverLanUrlProvider)?.trim().isNotEmpty ?? false)) {
+    container.read(firstEndpointSelectionProvider).announce();
+  }
+
+  // Start proactive auth refresh before any image request can use an expired token.
   try {
     container.read(authCoordinatorProvider.notifier);
   } catch (e, st) {
     debugPrint('auth coordinator preload failed: $e\n$st');
-    // Non-fatal: reactive 401-refresh path still works on first use.
   }
 
-  // 6) Debug-only: auto-connect + auto-login from a local --dart-define test
-  //    config (see scripts/run-test.sh). No-op in release builds or when
-  //    TEST_SERVER_URL isn't provided, so it never affects real users.
   try {
     await _seedTestConfig(container);
   } catch (e, st) {
     debugPrint('test-config seed failed: $e\n$st');
   }
 
-  await CatchupStateStore(sharedPreferences).setIdentityAuthorized(false);
+  // Hold new background work until this launch verifies the server, without
+  // stopping work already running: the address cannot change while the app
+  // is closed, each background run verifies the server instance it reaches,
+  // and an identity change left halfway is still revoked by its own flag.
+  await CatchupStateStore(sharedPreferences).setLaunchHold(true);
   try {
     await restoreAccountSession(container);
     _logBoot(
@@ -294,8 +381,28 @@ Future<void> _startApp() async {
     );
   }
   container.read(authCredentialsStoreProvider.notifier).activateSession();
-  container.read(serverEndpointResolverProvider.notifier);
+  if (!hostedWeb) {
+    container.read(serverEndpointResolverProvider.notifier);
+  }
   var activeContainer = container;
+  if (backgroundHostedProbe != null) {
+    unawaited(
+      backgroundHostedProbe.then((result) async {
+        hostedProbeResult = result;
+        final target = activeContainer;
+        try {
+          target
+              .read(hostedWebProbeResultProvider.notifier)
+              .update(result);
+          if (hostedWeb) {
+            await applyHostedSignInMode(target, result);
+          }
+        } catch (e, st) {
+          debugPrint('hosted background probe sync failed: $e\n$st');
+        }
+      }),
+    );
+  }
   var startup = AccountSessionStartup(container)..start();
   _setupDeepLinkListener(() => activeContainer);
 
@@ -310,6 +417,8 @@ Future<void> _startApp() async {
     final next = _createSessionContainer(
       packageInfo,
       sharedPreferences,
+      hostedWeb: hostedWeb,
+      hostedProbeResult: hostedProbeResult,
       coverCache: previous.read(coverCacheManagerProvider),
     );
     OfflineStorage? transferred;
@@ -320,6 +429,14 @@ Future<void> _startApp() async {
         next.read(credentialsProvider.future),
         next.read(customHttpHeadersProvider.future),
       ]);
+      next
+          .read(authRecoveryTargetProvider.notifier)
+          .set(previous.read(authRecoveryTargetProvider));
+      next
+          .read(needsReauthProvider.notifier)
+          .set(previous.read(needsReauthProvider));
+      // A session restart follows a real account or server change, so
+      // running work must stop too: revoke and advance the epoch.
       await CatchupStateStore(sharedPreferences).setIdentityAuthorized(false);
       next
           .read(accountStorageRecoveryProvider.notifier)
@@ -330,11 +447,23 @@ Future<void> _startApp() async {
           .replace(drain: () async {}, open: () async => transferred);
       next.read(authCredentialsStoreProvider.notifier).activateSession();
       next.read(authCoordinatorProvider.notifier);
-      next.read(serverEndpointResolverProvider.notifier);
+      if (!hostedWeb) {
+        next.read(serverEndpointResolverProvider.notifier);
+      }
       nextStartup = AccountSessionStartup(next);
       nextStartup.start();
       startup = nextStartup;
       activeContainer = next;
+      next
+          .read(hostedWebProbeResultProvider.notifier)
+          .update(hostedProbeResult);
+      if (hostedWeb && hostedProbeResult != HostedProbeResult.unknown) {
+        try {
+          await applyHostedSignInMode(next, hostedProbeResult);
+        } catch (e, st) {
+          debugPrint('hosted sign-in sync failed: $e\n$st');
+        }
+      }
       return next;
     } catch (_) {
       nextStartup?.dispose();
@@ -387,15 +516,12 @@ Future<void> _startApp() async {
           session.read(offlineRuntimeStorageProvider),
         );
       },
-      builder: (changing) => Sorayomi(sessionChanging: changing),
+      builder: (changing) => TsumiruApp(sessionChanging: changing),
       loading: const AccountSessionLoading(),
       errorBuilder: (error) =>
           AppErrorApp(message: redactTokens('$error'), logPath: _crashLogPath),
     ),
   );
-  // Mark the app as up once it has painted a frame. After this, a stray
-  // uncaught async error is recoverable and must NOT replace the whole UI with
-  // the fatal screen (see [_onFatalError]).
   WidgetsBinding.instance.addPostFrameCallback((_) {
     _appRendered = true;
     _logBoot('first frame');
@@ -405,6 +531,8 @@ Future<void> _startApp() async {
 ProviderContainer _createSessionContainer(
   PackageInfo packageInfo,
   SharedPreferences preferences, {
+  required bool hostedWeb,
+  HostedProbeResult hostedProbeResult = HostedProbeResult.unknown,
   CacheManager? coverCache,
 }) => ProviderContainer(
   observers: [ProviderFailureLogger()],
@@ -414,6 +542,10 @@ ProviderContainer _createSessionContainer(
   overrides: [
     packageInfoProvider.overrideWithValue(packageInfo),
     sharedPreferencesProvider.overrideWithValue(preferences),
+    hostedWebProvider.overrideWithValue(hostedWeb),
+    hostedWebProbeResultProvider.overrideWith(
+      () => HostedWebProbeResult(hostedProbeResult),
+    ),
     if (coverCache != null)
       coverCacheManagerProvider.overrideWithValue(coverCache),
     authSessionTransitionProvider.overrideWith(
@@ -422,9 +554,6 @@ ProviderContainer _createSessionContainer(
   ],
 );
 
-/// Startup breadcrumbs in the crash log: a boot that dies pre-frame leaves the
-/// last completed stage next to the error, instead of a bare stack with no
-/// context (the startup-OOM class was undiagnosable without this).
 void _logBoot(String stage) {
   writeCrashLog(
     _crashLogPath,
@@ -432,12 +561,11 @@ void _logBoot(String stage) {
   );
 }
 
-/// Install the framework + async error handlers and resolve the crash-log file.
-/// Each handler is best-effort and never throws, so crash reporting can't itself
-/// crash startup.
+// Error handlers must never throw while reporting a startup failure.
 Future<void> _setUpCrashReporting() async {
   _crashLogPath = await initCrashLog();
   setDiagnosticSink((line) => writeCrashLog(_crashLogPath, line));
+  setDetailedDiagnostics(detailedCrashLogEnabled(_crashLogPath));
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
     _logCrash(details.exception, details.stack);
@@ -453,8 +581,7 @@ Future<void> _setUpCrashReporting() async {
 }
 
 void _logCrash(Object error, StackTrace? stack) {
-  // Include the runtime type — some exceptions (e.g. wrapped GraphQL ones) have
-  // an empty toString(), which would otherwise log a blank line.
+  // Some exceptions have empty toString(); retain their runtime type.
   final body = redactTokens('${error.runtimeType}: $error\n$stack');
   debugPrint('Tsumiru error: $body');
   writeCrashLog(
@@ -465,11 +592,7 @@ void _logCrash(Object error, StackTrace? stack) {
 
 void _onFatalError(Object error, StackTrace stack) {
   _logCrash(error, stack);
-  // Only a failure BEFORE the first frame is truly fatal (it would otherwise
-  // leave a blank white window) — show the error screen then. Once the app has
-  // painted, a stray uncaught async error (e.g. a failed network call in a
-  // button handler) is recoverable: it's logged, but it must not replace the
-  // running app with a "couldn't start" screen.
+  // After the first frame, async errors must not replace the running app with a startup error screen.
   if (_appRendered) return;
   try {
     runApp(
@@ -481,65 +604,65 @@ void _onFatalError(Object error, StackTrace stack) {
   } catch (_) {}
 }
 
-/// Sets up the AppLinks deep-link listener so that OAuth callbacks of the form
-/// `tsumiru://tracker-oauth?...&state=...` are handled automatically.
-///
-/// Checks for an initial link (cold-start) and subscribes to the uriLinkStream
-/// (warm-start). Both paths parse the tracker ID from the `state` query param,
-/// call `loginOAuth`, and invalidate `trackersProvider`.
 void _setupDeepLinkListener(ProviderContainer Function() currentContainer) {
-  final appLinks = AppLinks();
-
   Future<void> handleUri(Uri uri) async {
-    if (uri.scheme != 'tsumiru' || uri.host != 'tracker-oauth') return;
-    final trackerId = parseTrackerIdFromCallback(uri);
-    if (trackerId == null) {
-      debugPrint('tracker-oauth callback: missing/invalid trackerId in state');
-      return;
-    }
     final container = currentContainer();
-    final current = container
-        .read(authCredentialsStoreProvider.notifier)
-        .captureSession();
+    final current = container.read(authCredentialsStoreProvider.notifier).captureSession();
     if (!current()) return;
     try {
-      await container
-          .read(trackerRepositoryProvider)
-          .loginOAuth(trackerId: trackerId, callbackUrl: uri.toString());
+      final toast = container.read(toastProvider);
+      final outcome = await container.read(trackerOAuthProvider).handleCallback(uri);
       if (!current()) return;
-      container.invalidate(trackersProvider);
-    } catch (e) {
-      if (!current()) return;
-      debugPrint('tracker-oauth loginOAuth failed: $e');
-      try {
-        container.read(toastProvider)?.showError(e.toString());
-      } catch (_) {
-        // toast unavailable before widget binding
+      final context = rootNavigatorKey.currentContext;
+      if (context == null || !context.mounted) return;
+      if (outcome == TrackerOAuthOutcome.rejected) {
+        toast?.showError(context.l10n.trackerOAuthLinkInvalid);
+      } else if (outcome == TrackerOAuthOutcome.failed) {
+        toast?.showError(context.l10n.errorSomethingWentWrong);
       }
+    } catch (_) {
+      debugPrint('Tracker sign-in callback could not be processed');
     }
   }
 
-  // Cold-start: the app was launched via a deep link.
+  if (kIsWeb) {
+    final uri = Uri.base;
+    final base = Uri.parse(readHostedBaseUri());
+    final redirect = Uri.parse(
+      currentContainer().read(trackerOAuthProvider).redirect,
+    );
+    if (uri.path == redirect.path && uri.hasQuery) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        try {
+          await handleUri(uri);
+        } finally {
+          clearTrackerOAuthUrl(base.toString());
+          final context = rootNavigatorKey.currentContext;
+          if (context != null && context.mounted) {
+            const TrackingSettingsRoute().go(context);
+          }
+        }
+      });
+    }
+    return;
+  }
+
+  final appLinks = AppLinks();
   appLinks
       .getInitialLink()
       .then((uri) {
         if (uri != null) unawaited(handleUri(uri));
       })
       .catchError((e) {
-        debugPrint('AppLinks.getInitialLink error: $e');
+        debugPrint('AppLinks initial link could not be read');
       });
 
-  // Warm-start: the app was already running and received a deep link.
   appLinks.uriLinkStream.listen(
     (uri) => unawaited(handleUri(uri)),
-    onError: (e) => debugPrint('AppLinks.uriLinkStream error: $e'),
+    onError: (_) => debugPrint('AppLinks link stream failed'),
   );
 }
 
-/// Seeds server URL + auth from `--dart-define`s so test launches come up
-/// already connected and logged in. Local dev convenience only — gated on
-/// [kDebugMode] and the presence of `TEST_SERVER_URL`. The password is NEVER
-/// stored in the repo; it comes from a gitignored launcher (scripts/run-test.sh).
 Future<void> _seedTestConfig(ProviderContainer container) async {
   if (!kDebugMode) return;
   const url = String.fromEnvironment('TEST_SERVER_URL');
@@ -549,7 +672,7 @@ Future<void> _seedTestConfig(ProviderContainer container) async {
 
   await container.read(serverExternalUrlProvider.notifier).update(url);
   if (url.startsWith('https')) {
-    // Reverse-proxied https servers need no extra port appended.
+    // Reverse-proxied HTTPS servers need no additional port.
     await container.read(serverPortToggleProvider.notifier).update(false);
   }
   container.read(authTypeKeyProvider.notifier).update(AuthType.uiLogin);
@@ -566,6 +689,7 @@ Future<void> _seedTestConfig(ProviderContainer container) async {
             gqlClient: container.read(unauthenticatedGraphQlClientProvider),
             username: user,
             password: pass,
+            serverBaseUrl: url,
           );
     },
   );

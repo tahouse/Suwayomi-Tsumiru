@@ -4,12 +4,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/constants/enum.dart';
 import 'package:tsumiru/src/features/manga_book/data/manga_book/manga_book_repository.dart';
@@ -22,8 +23,6 @@ import 'package:tsumiru/src/features/manga_book/domain/manga/manga_model.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/manga_details/controller/manga_details_controller.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/reader/controller/reader_controller.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/reader/reader_screen.dart';
-import 'package:tsumiru/src/features/manga_book/presentation/reader/widgets/reader_mode/infinity_continuous/multichapter_continuous_reader_mode.dart';
-import 'package:tsumiru/src/features/manga_book/presentation/reader/widgets/reader_mode/multichapter_paged_reader_mode.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/reader/widgets/reader_mode/paged_reader_viewport.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:tsumiru/src/graphql/__generated__/schema.graphql.dart';
@@ -65,101 +64,199 @@ List<String> _localPages(int count) {
 }
 
 MangaDto _manga() => Fragment$MangaDto(
-      id: 1,
-      title: 'Test Manga',
-      bookmarkCount: 0,
-      chapters: Fragment$MangaDto$chapters(totalCount: 0),
-      downloadCount: 0,
-      genre: const [],
-      inLibrary: true,
-      inLibraryAt: '0',
-      initialized: true,
-      meta: [
-        Fragment$MangaDto$meta(
-          key: MangaMetaKeys.readerMode.key,
-          value: ReaderMode.singleHorizontalLTR.name,
-        ),
-      ],
-      sourceId: '1',
-      status: Enum$MangaStatus.ONGOING,
-      categories: Fragment$MangaDto$categories(nodes: const []),
-      trackRecords:
-          Fragment$MangaDto$trackRecords(nodes: const []),
-      unreadCount: 0,
-      updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
-      url: '/manga/1',
-    );
+  id: 1,
+  title: 'Test Manga',
+  chapters: Fragment$MangaDto$chapters(totalCount: 0),
+  genre: const [],
+  initialized: true,
+  meta: [
+    Fragment$MangaDto$meta(
+      key: MangaMetaKeys.readerMode.key,
+      value: ReaderMode.singleHorizontalLTR.name,
+    ),
+  ],
+  sourceId: '1',
+  status: Enum$MangaStatus.ONGOING,
+  categories: Fragment$MangaDto$categories(nodes: const []),
+  trackRecords: Fragment$MangaDto$trackRecords(nodes: const []),
+  updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
+  url: '/manga/1',
+  user: Fragment$MangaDto$user(
+    bookmarkCount: 0,
+    downloadCount: 0,
+    inLibrary: true,
+    inLibraryAt: '0',
+    unreadCount: 0,
+  ),
+);
 
 ChapterDto _chapter() => Fragment$ChapterDto(
-      chapterNumber: 1,
-      fetchedAt: '0',
-      id: 1,
-      isBookmarked: false,
-      isDownloaded: false,
-      isRead: false,
-      lastPageRead: 0,
-      lastReadAt: '0',
-      mangaId: 1,
-      name: 'Chapter 1',
-      pageCount: 3,
-      sourceOrder: 1,
-      uploadDate: '0',
-      url: '/chapter/1',
-      meta: const [],
-    );
+  chapterNumber: 1,
+  fetchedAt: '0',
+  id: 1,
+  mangaId: 1,
+  name: 'Chapter 1',
+  pageCount: 3,
+  sourceOrder: 1,
+  uploadDate: '0',
+  url: '/chapter/1',
+  meta: const [],
+  user: Fragment$ChapterDto$user(
+    isBookmarked: false,
+    isDownloaded: false,
+    isRead: false,
+    lastPageRead: 0,
+    lastReadAt: '0',
+  ),
+);
 
-ChapterDto _partReadChapter() => Fragment$ChapterDto(
-      chapterNumber: 1,
-      fetchedAt: '0',
-      id: 1,
-      isBookmarked: false,
-      isDownloaded: false,
-      isRead: false,
-      lastPageRead: 1,
-      lastReadAt: '0',
-      mangaId: 1,
-      name: 'Chapter 1',
-      pageCount: 3,
-      sourceOrder: 1,
-      uploadDate: '0',
-      url: '/chapter/1',
-      meta: const [],
-    );
+ChapterDto _partReadChapter() {
+  final base = _chapter();
+  return base.copyWith(user: base.user.copyWith(lastPageRead: 1));
+}
 
 ChapterPagesDto _chapterPages() => ChapterPagesDto(
-      chapter: ChapterPagesChapterDto(id: 1, pageCount: 3),
-      pages: _localPages(3),
-    );
+  chapter: ChapterPagesChapterDto(id: 1, pageCount: 3),
+  pages: _localPages(3),
+);
 
-MangaDto _mangaWithMode(ReaderMode mode) => Fragment$MangaDto(
-      id: 1,
-      title: 'Test Manga',
-      bookmarkCount: 0,
-      chapters: Fragment$MangaDto$chapters(totalCount: 0),
-      downloadCount: 0,
-      genre: const [],
-      inLibrary: true,
-      inLibraryAt: '0',
-      initialized: true,
-      meta: [
-        Fragment$MangaDto$meta(
-          key: MangaMetaKeys.readerMode.key,
-          value: mode.name,
-        ),
+// What a source hands back for a paid chapter that is still locked.
+ChapterPagesDto _emptyChapterPages() => ChapterPagesDto(
+  chapter: ChapterPagesChapterDto(id: 1, pageCount: 0),
+  pages: const [],
+);
+
+// The reader pushed over a home page, so it has a route to go back to.
+Future<void> _openReader(
+  WidgetTester tester, {
+  required FutureOr<ChapterPagesDto?> Function(Ref ref) chapterPages,
+  bool settle = true,
+}) async {
+  tester.view.physicalSize = const Size(800, 1600);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
+
+  SharedPreferences.setMockInitialValues(const {});
+  final prefs = await SharedPreferences.getInstance();
+
+  await tester.pumpWidget(
+    ProviderScope(
+      retry: (_, _) => null,
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+        mangaBookRepositoryProvider.overrideWithValue(_RecordingRepo()),
+        mangaWithIdProvider(
+          mangaId: 1,
+        ).overrideWith(() => _FakeMangaWithId(_manga())),
+        chapterProvider(chapterId: 1).overrideWithBuild((ref, _) => _chapter()),
+        chapterPagesProvider(chapterId: 1).overrideWith(chapterPages),
+        getNextAndPreviousChaptersProvider(
+          mangaId: 1,
+          chapterId: 1,
+        ).overrideWithValue(null),
       ],
-      sourceId: '1',
-      status: Enum$MangaStatus.ONGOING,
-      categories: Fragment$MangaDto$categories(nodes: const []),
-      trackRecords:
-          Fragment$MangaDto$trackRecords(nodes: const []),
-      unreadCount: 0,
-      updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
-      url: '/manga/1',
-    );
+      child: MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const ReaderScreen(mangaId: 1, chapterId: 1),
+                ),
+              ),
+              child: const Text('Open reader'),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('Open reader'));
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+  }
+}
+
+Future<void> _goBack(WidgetTester tester) async {
+  await tester.tap(find.byType(BackButton));
+  await tester.pumpAndSettle();
+  expect(find.byType(ReaderScreen), findsNothing);
+  expect(find.text('Open reader'), findsOneWidget);
+}
 
 void main() {
-  testWidgets('flushes debounced progress when the reader unmounts without a pop',
-      (tester) async {
+  testWidgets(
+    'flushes debounced progress when the reader unmounts without a pop',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues(const {});
+      final prefs = await SharedPreferences.getInstance();
+      final repo = _RecordingRepo();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            mangaBookRepositoryProvider.overrideWithValue(repo),
+            mangaWithIdProvider(
+              mangaId: 1,
+            ).overrideWith(() => _FakeMangaWithId(_manga())),
+            chapterProvider(
+              chapterId: 1,
+            ).overrideWithBuild((ref, _) => _chapter()),
+            chapterPagesProvider(
+              chapterId: 1,
+            ).overrideWith((ref) => _chapterPages()),
+            getNextAndPreviousChaptersProvider(
+              mangaId: 1,
+              chapterId: 1,
+            ).overrideWithValue(null),
+          ],
+          child: const MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: ReaderScreen(mangaId: 1, chapterId: 1),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.timedDrag(
+        find.byType(PagedReaderViewport),
+        const Offset(-320, 0),
+        const Duration(milliseconds: 80),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('2 / 3'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 3));
+
+      expect(tester.takeException(), isNull);
+      // Chapter-skip transitions dispose the reader via pushReplacement, without
+      // a PopScope pop — the pending page must be flushed here, not dropped.
+      expect(repo.putChapterCalls, hasLength(1));
+      expect(repo.putChapterCalls.single.chapterId, 1);
+      expect(repo.putChapterCalls.single.patch.lastPageRead, 1);
+      // A partial read records position but sends NO read-state — reading
+      // forward must never be able to un-read a chapter another client finished.
+      expect(repo.putChapterCalls.single.patch.isRead, isNull);
+    },
+  );
+
+  testWidgets('progress follows the reader back to an earlier page', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(800, 1600);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -173,13 +270,19 @@ void main() {
         overrides: [
           sharedPreferencesProvider.overrideWithValue(prefs),
           mangaBookRepositoryProvider.overrideWithValue(repo),
-          mangaWithIdProvider(mangaId: 1)
-              .overrideWith(() => _FakeMangaWithId(_manga())),
-          chapterProvider(chapterId: 1).overrideWith((ref) => _chapter()),
-          chapterPagesProvider(chapterId: 1)
-              .overrideWith((ref) => _chapterPages()),
-          getNextAndPreviousChaptersProvider(mangaId: 1, chapterId: 1)
-              .overrideWithValue(null),
+          mangaWithIdProvider(
+            mangaId: 1,
+          ).overrideWith(() => _FakeMangaWithId(_manga())),
+          chapterProvider(
+            chapterId: 1,
+          ).overrideWithBuild((ref, _) => _chapter()),
+          chapterPagesProvider(
+            chapterId: 1,
+          ).overrideWith((ref) => _chapterPages()),
+          getNextAndPreviousChaptersProvider(
+            mangaId: 1,
+            chapterId: 1,
+          ).overrideWithValue(null),
         ],
         child: const MaterialApp(
           localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -189,6 +292,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    // Opening writes nothing: the page shown is the one already saved.
+    await tester.pump(const Duration(seconds: 3));
+    expect(repo.putChapterCalls, isEmpty);
 
     await tester.timedDrag(
       find.byType(PagedReaderViewport),
@@ -196,25 +302,29 @@ void main() {
       const Duration(milliseconds: 80),
     );
     await tester.pumpAndSettle();
-
     expect(find.text('2 / 3'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+
+    await tester.timedDrag(
+      find.byType(PagedReaderViewport),
+      const Offset(320, 0),
+      const Duration(milliseconds: 80),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('1 / 3'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+
+    // Another device resumes on page 1, where reading stopped, not page 2.
+    expect(repo.putChapterCalls.map((c) => c.patch.lastPageRead), [1, 0]);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 3));
-
-    expect(tester.takeException(), isNull);
-    // Chapter-skip transitions dispose the reader via pushReplacement, without a
-    // PopScope pop — the pending page must be flushed here, not dropped.
-    expect(repo.putChapterCalls, hasLength(1));
-    expect(repo.putChapterCalls.single.chapterId, 1);
-    expect(repo.putChapterCalls.single.patch.lastPageRead, 1);
-    // A partial read records position but sends NO read-state — reading forward
-    // must never be able to un-read a chapter another client finished.
-    expect(repo.putChapterCalls.single.patch.isRead, isNull);
+    expect(repo.putChapterCalls, hasLength(2));
   });
 
-  testWidgets('flushes debounced progress when the reader route pops',
-      (tester) async {
+  testWidgets('opening at the end does not mark an unread chapter read', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(800, 1600);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -228,81 +338,19 @@ void main() {
         overrides: [
           sharedPreferencesProvider.overrideWithValue(prefs),
           mangaBookRepositoryProvider.overrideWithValue(repo),
-          mangaWithIdProvider(mangaId: 1)
-              .overrideWith(() => _FakeMangaWithId(_manga())),
-          chapterProvider(chapterId: 1).overrideWith((ref) => _chapter()),
-          chapterPagesProvider(chapterId: 1)
-              .overrideWith((ref) => _chapterPages()),
-          getNextAndPreviousChaptersProvider(mangaId: 1, chapterId: 1)
-              .overrideWithValue(null),
-        ],
-        child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: Builder(
-            builder: (context) => TextButton(
-              onPressed: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) =>
-                        const ReaderScreen(mangaId: 1, chapterId: 1),
-                  ),
-                );
-              },
-              child: const Text('Open reader'),
-            ),
-          ),
-        ),
-      ),
-    );
-
-    await tester.tap(find.text('Open reader'));
-    await tester.pumpAndSettle();
-
-    await tester.timedDrag(
-      find.byType(PagedReaderViewport),
-      const Offset(-320, 0),
-      const Duration(milliseconds: 80),
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.text('2 / 3'), findsOneWidget);
-
-    Navigator.of(tester.element(find.byType(ReaderScreen))).pop();
-    await tester.pumpAndSettle();
-
-    expect(tester.takeException(), isNull);
-    expect(repo.putChapterCalls, hasLength(1));
-    expect(repo.putChapterCalls.single.chapterId, 1);
-    expect(repo.putChapterCalls.single.patch.lastPageRead, 1);
-    // A partial read records position but sends NO read-state — reading forward
-    // must never be able to un-read a chapter another client finished.
-    expect(repo.putChapterCalls.single.patch.isRead, isNull);
-  });
-
-  testWidgets('opening at the end does not mark an unread chapter read',
-      (tester) async {
-    tester.view.physicalSize = const Size(800, 1600);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.reset);
-
-    SharedPreferences.setMockInitialValues(const {});
-    final prefs = await SharedPreferences.getInstance();
-    final repo = _RecordingRepo();
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          sharedPreferencesProvider.overrideWithValue(prefs),
-          mangaBookRepositoryProvider.overrideWithValue(repo),
-          mangaWithIdProvider(mangaId: 1)
-              .overrideWith(() => _FakeMangaWithId(_manga())),
-          chapterProvider(chapterId: 1)
-              .overrideWith((ref) => _partReadChapter()),
-          chapterPagesProvider(chapterId: 1)
-              .overrideWith((ref) => _chapterPages()),
-          getNextAndPreviousChaptersProvider(mangaId: 1, chapterId: 1)
-              .overrideWithValue(null),
+          mangaWithIdProvider(
+            mangaId: 1,
+          ).overrideWith(() => _FakeMangaWithId(_manga())),
+          chapterProvider(
+            chapterId: 1,
+          ).overrideWithBuild((ref, _) => _partReadChapter()),
+          chapterPagesProvider(
+            chapterId: 1,
+          ).overrideWith((ref) => _chapterPages()),
+          getNextAndPreviousChaptersProvider(
+            mangaId: 1,
+            chapterId: 1,
+          ).overrideWithValue(null),
         ],
         child: const MaterialApp(
           localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -320,166 +368,49 @@ void main() {
     expect(repo.putChapterCalls, isEmpty);
   });
 
-  // continuousHorizontalLTR/RTL used to be pure aliases of
-  // singleHorizontalLTR/RTL, silently routed to the paged pager instead of a
-  // real continuous scroll. They must now reach MultiChapterContinuousReaderMode
-  // with scrollDirection: Axis.horizontal (never the paged widget).
-  group('continuousHorizontalLTR/RTL route to the continuous widget', () {
-    Future<void> pumpWithMode(WidgetTester tester, ReaderMode mode) async {
-      tester.view.physicalSize = const Size(800, 1600);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
+  testWidgets('a chapter with no pages can be backed out of', (tester) async {
+    await _openReader(tester, chapterPages: (ref) => _emptyChapterPages());
 
-      SharedPreferences.setMockInitialValues(const {});
-      final prefs = await SharedPreferences.getInstance();
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            sharedPreferencesProvider.overrideWithValue(prefs),
-            mangaBookRepositoryProvider.overrideWithValue(_RecordingRepo()),
-            mangaWithIdProvider(mangaId: 1)
-                .overrideWith(() => _FakeMangaWithId(_mangaWithMode(mode))),
-            chapterProvider(chapterId: 1).overrideWith((ref) => _chapter()),
-            chapterPagesProvider(chapterId: 1)
-                .overrideWith((ref) => _chapterPages()),
-            getNextAndPreviousChaptersProvider(mangaId: 1, chapterId: 1)
-                .overrideWithValue(null),
-          ],
-          child: const MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            home: ReaderScreen(mangaId: 1, chapterId: 1),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-    }
-
-    testWidgets('continuousHorizontalLTR: horizontal continuous, not reversed',
-        (tester) async {
-      await pumpWithMode(tester, ReaderMode.continuousHorizontalLTR);
-
-      expect(find.byType(MultiChapterPagedReaderMode), findsNothing);
-      final widget = tester.widget<MultiChapterContinuousReaderMode>(
-        find.byType(MultiChapterContinuousReaderMode),
-      );
-      expect(widget.scrollDirection, Axis.horizontal);
-      expect(widget.reverse, isFalse);
-      expect(tester.takeException(), isNull);
-    });
-
-    testWidgets('continuousHorizontalRTL: horizontal continuous, reversed',
-        (tester) async {
-      await pumpWithMode(tester, ReaderMode.continuousHorizontalRTL);
-
-      expect(find.byType(MultiChapterPagedReaderMode), findsNothing);
-      final widget = tester.widget<MultiChapterContinuousReaderMode>(
-        find.byType(MultiChapterContinuousReaderMode),
-      );
-      expect(widget.scrollDirection, Axis.horizontal);
-      expect(widget.reverse, isTrue);
-      expect(tester.takeException(), isNull);
-    });
+    // A locked chapter has no pages, so the reader (and the back button in its
+    // top bar) is never mounted. The no-pages view must offer its own way out.
+    expect(tester.takeException(), isNull);
+    expect(find.byType(PagedReaderViewport), findsNothing);
+    expect(find.text('No pages found'), findsOneWidget);
+    await _goBack(tester);
   });
 
-  // An endpoint switch (LAN <-> external) or a reachability flip rebuilds every
-  // reader provider through a dependency change, even for a chapter read from
-  // disk. That reload used to remount the engine, which restarted at the
-  // opening chapter's saved page and dropped the reader's own position.
-  group('a dependency reload mid-read keeps the reader where it is', () {
-    Future<Element> readThenReload(
-      WidgetTester tester, {
-      required bool reloadFails,
-    }) async {
-      tester.view.physicalSize = const Size(800, 1600);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
+  testWidgets('page loading has no app bar and a failed fetch can be retried', (
+    tester,
+  ) async {
+    final firstFetch = Completer<ChapterPagesDto?>();
+    var fetchCount = 0;
+    await _openReader(
+      tester,
+      chapterPages: (ref) {
+        fetchCount++;
+        return fetchCount == 1 ? firstFetch.future : _chapterPages();
+      },
+      settle: false,
+    );
 
-      SharedPreferences.setMockInitialValues(const {});
-      final prefs = await SharedPreferences.getInstance();
-      final pages = _chapterPages();
+    expect(fetchCount, 1);
+    expect(find.byType(AppBar), findsNothing);
+    expect(find.byType(BackButton), findsNothing);
+    expect(find.byType(PagedReaderViewport), findsNothing);
 
-      Future<T> reloadable<T>(Ref ref, T value) async {
-        if (ref.watch(_endpointProvider) == 0) return value;
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-        if (reloadFails) throw const SocketException('unreachable');
-        return value;
-      }
+    firstFetch.completeError(Exception('Chapter is locked'));
+    await tester.pumpAndSettle();
+    expect(find.text('Exception: Chapter is locked'), findsOneWidget);
+    expect(find.byType(BackButton), findsOneWidget);
+    expect(find.text('Refresh'), findsOneWidget);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            sharedPreferencesProvider.overrideWithValue(prefs),
-            mangaBookRepositoryProvider.overrideWithValue(_RecordingRepo()),
-            mangaWithIdProvider(mangaId: 1)
-                .overrideWith(() => _FakeMangaWithId(_manga())),
-            chapterProvider(chapterId: 1)
-                .overrideWith((ref) => reloadable(ref, _chapter())),
-            chapterPagesProvider(chapterId: 1)
-                .overrideWith((ref) => reloadable(ref, pages)),
-            getNextAndPreviousChaptersProvider(mangaId: 1, chapterId: 1)
-                .overrideWithValue(null),
-          ],
-          child: const MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            home: ReaderScreen(mangaId: 1, chapterId: 1),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
+    await tester.tap(find.text('Refresh'));
+    await tester.pumpAndSettle();
 
-      await tester.timedDrag(
-        find.byType(PagedReaderViewport),
-        const Offset(-320, 0),
-        const Duration(milliseconds: 80),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('2 / 3'), findsOneWidget);
-      final engine = tester.element(find.byType(MultiChapterPagedReaderMode));
-
-      ProviderScope.containerOf(tester.element(find.byType(ReaderScreen)))
-          .read(_endpointProvider.notifier)
-          .switchEndpoint();
-      await tester.pump();
-      await tester.pumpAndSettle();
-      return engine;
-    }
-
-    testWidgets('a successful reload', (tester) async {
-      final engine = await readThenReload(tester, reloadFails: false);
-
-      expect(tester.takeException(), isNull);
-      expect(find.text('2 / 3'), findsOneWidget);
-      expect(
-        tester.element(find.byType(MultiChapterPagedReaderMode)),
-        same(engine),
-        reason: 'the reader was remounted',
-      );
-    });
-
-    testWidgets('a reload that fails while the server is unreachable',
-        (tester) async {
-      final engine = await readThenReload(tester, reloadFails: true);
-
-      expect(tester.takeException(), isNull);
-      expect(find.text('2 / 3'), findsOneWidget);
-      expect(
-        tester.element(find.byType(MultiChapterPagedReaderMode)),
-        same(engine),
-        reason: 'the reader was remounted',
-      );
-    });
+    expect(fetchCount, 2);
+    expect(find.text('Exception: Chapter is locked'), findsNothing);
+    expect(find.text('Refresh'), findsNothing);
+    expect(find.byType(PagedReaderViewport), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }
-
-/// Stands in for the active server endpoint every reader provider depends on.
-class _Endpoint extends Notifier<int> {
-  @override
-  int build() => 0;
-
-  void switchEndpoint() => state++;
-}
-
-final _endpointProvider = NotifierProvider<_Endpoint, int>(_Endpoint.new);

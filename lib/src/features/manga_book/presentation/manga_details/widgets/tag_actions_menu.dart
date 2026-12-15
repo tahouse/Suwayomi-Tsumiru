@@ -4,9 +4,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/services.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../../routes/navigation.dart';
 import '../../../../../routes/router_config.dart';
@@ -14,12 +15,9 @@ import '../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../utils/misc/toast/toast.dart';
 import '../../../../../utils/motion/reduce_motion.dart';
 import '../../../../library/presentation/library/controller/library_controller.dart';
+import 'chapter_context_menu.dart';
 
-/// Komikku's tag-chip actions (MangaInfoHeader.kt:399-425): a dropdown anchored
-/// at the tapped chip offering Search (a plain library search for the tag, as
-/// Komikku's onTagSearch → HomeScreen.search does), Global search (all sources),
-/// and Copy to clipboard. [context] must be the chip's own context so the menu
-/// anchors to it.
+/// [context] must belong to the tapped chip so the menu anchors to it.
 Future<void> showTagActionsMenu(
   BuildContext context,
   WidgetRef ref, {
@@ -40,10 +38,27 @@ Future<void> showTagActionsMenu(
     context: context,
     position: position,
     items: [
-      PopupMenuItem(value: 'search', child: Text(context.l10n.search)),
-      PopupMenuItem(value: 'global', child: Text(context.l10n.globalSearch)),
       PopupMenuItem(
-          value: 'copy', child: Text(context.l10n.copyToClipboard)),
+        value: 'search',
+        child: ChapterMenuRow(
+          icon: FluentIcons.search_24_regular,
+          label: context.l10n.search,
+        ),
+      ),
+      PopupMenuItem(
+        value: 'global',
+        child: ChapterMenuRow(
+          icon: FluentIcons.globe_search_24_regular,
+          label: context.l10n.globalSearch,
+        ),
+      ),
+      PopupMenuItem(
+        value: 'copy',
+        child: ChapterMenuRow(
+          icon: FluentIcons.copy_24_regular,
+          label: context.l10n.copyToClipboard,
+        ),
+      ),
     ],
     popUpAnimationStyle: context.motionStyle,
   );
@@ -51,7 +66,6 @@ Future<void> showTagActionsMenu(
 
   switch (action) {
     case 'search':
-      // Komikku's "Search": open the library filtered to the tag.
       ref.read(libraryQueryProvider.notifier).update(tag);
       const LibraryRoute(categoryId: 0).go(context);
     case 'global':

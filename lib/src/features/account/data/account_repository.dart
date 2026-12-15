@@ -25,19 +25,61 @@ class AccountRepository {
 
   final GraphQLClient client;
 
-  /// [stillWanted] tells whether the caller still uses the answer. An endpoint
-  /// switch replaces the GraphQL client and rebuilds the provider asking, and
-  /// the superseded build's query dies with the old client ("Cannot use the
-  /// Ref of graphQlClientProvider after it has been disposed"). That answer is
-  /// thrown away, so it isn't logged as a failed check.
+  Future<({bool registration, bool user, bool codes})>
+  creationPermissionCapability() => _admin(() async {
+    Future<bool> hasField(String type, String collection, String field) async {
+      final result = await client.query(
+        QueryOptions(
+          document: gql(
+            'query AccountPermissionCapability { '
+            '__type(name: "$type") { $collection { name } } }',
+          ),
+          fetchPolicy: FetchPolicy.noCache,
+        ),
+      );
+      if (result.hasException) {
+        throw OperationMessageException(result.exception!);
+      }
+      final fields = result.data?['__type']?[collection] as List<dynamic>?;
+      return fields?.any((entry) => entry['name'] == field) ?? false;
+    }
+
+    return (
+      registration: await hasField(
+        'CreateRegistrationCodeInput',
+        'inputFields',
+        'permissions',
+      ),
+      user: await hasField('RegisterInput', 'inputFields', 'userPermissions'),
+      codes: await hasField('UserCodeType', 'fields', 'permissions'),
+    );
+  });
+
+  Future<Map<int, List<Enum$UserPermission>?>> codePermissions() =>
+      _admin(() async {
+        final permissions = await client
+            .query$AccountCodePermissions(
+              Options$Query$AccountCodePermissions(
+                fetchPolicy: FetchPolicy.networkOnly,
+              ),
+            )
+            .getData(
+              (data) => {
+                for (final code in data.userCodes) code.id: code.permissions,
+              },
+            );
+        if (permissions == null) {
+          throw StateError('Missing code permissions response');
+        }
+        return permissions;
+      });
+
+  /// [stillWanted] suppresses obsolete results when an endpoint switch disposes the original client.
   Future<AccountCapability> capability({bool Function()? stillWanted}) async {
     final result = await client.query$AccountCapability();
     final capability = classifyAccountResponse(result);
     if (capability == AccountCapability.unknown &&
         (stillWanted?.call() ?? true)) {
-      // accountAccessProvider turns `unknown` into "Could not verify account
-      // support", which fails the library's default category and category
-      // lists; the response that caused it was dropped.
       recordDiagnostic(
         redactTokens(
           '[${DateTime.now().toIso8601String()}] account-capability: unknown '
@@ -55,8 +97,25 @@ class AccountRepository {
     required int first,
     int? after,
     String? search,
-  }) => _admin(
-    () => client
+  }) => _admin(() => _users(first: first, after: after, search: search));
+
+  Future<Query$Accounts$users?> usersForSignInPreflight({
+    required int first,
+    int? after,
+    required String search,
+  }) async {
+    final current = access?.call();
+    if (current == null || !current.allows(Enum$UserPermission.MANAGE_USERS)) {
+      throw const AccountPermissionDenied(Enum$UserPermission.MANAGE_USERS);
+    }
+    return _users(first: first, after: after, search: search);
+  }
+
+  Future<Query$Accounts$users?> _users({
+    required int first,
+    int? after,
+    String? search,
+  }) => client
         .query$Accounts(
           Options$Query$Accounts(
             fetchPolicy: FetchPolicy.networkOnly,
@@ -73,8 +132,7 @@ class AccountRepository {
             ),
           ),
         )
-        .getData((data) => data.users),
-  );
+        .getData((data) => data.users);
 
   Future<List<Fragment$AccountCodeDto>?> codes({int? forUserId}) => _admin(
     () => client

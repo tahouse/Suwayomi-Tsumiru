@@ -4,25 +4,24 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../../constants/app_sizes.dart';
 import '../../../../constants/language_list.dart';
 import '../../../../utils/extensions/custom_extensions.dart';
 import '../../../../utils/misc/toast/toast.dart';
+import '../../../../widgets/compact_switch.dart';
+import '../../../../widgets/desktop/desktop_top_bar.dart';
 import '../../../../widgets/emoticons.dart';
 import '../../../../widgets/server_image.dart';
+import '../../../../widgets/shell/detail_navigation_shell_screen.dart';
 import '../../data/source_repository/source_repository.dart';
 import '../../domain/content_rating.dart';
 import '../../domain/language/flag_emoji.dart';
 import '../../domain/source/source_model.dart';
 import 'controller/source_controller.dart';
 
-/// 1:1 port of Komikku's SourcesFilterScreen: every language is a toggle
-/// (enables/disables it in browse), each enabled language has an "All Sources"
-/// toggle plus per-source checkboxes. Language state is [SourceLanguageFilter];
-/// per-source hide state is the `tsumiru_isHidden` server meta.
 class SourceFilterScreen extends HookConsumerWidget {
   const SourceFilterScreen({super.key});
 
@@ -31,8 +30,7 @@ class SourceFilterScreen extends HookConsumerWidget {
     if (enable) {
       notifier.updateWithPreviousState((prev) => {...?prev, code}.toList());
     } else {
-      notifier
-          .updateWithPreviousState((prev) => [...?prev]..remove(code));
+      notifier.updateWithPreviousState((prev) => [...?prev]..remove(code));
     }
   }
 
@@ -44,7 +42,9 @@ class SourceFilterScreen extends HookConsumerWidget {
   }) async {
     try {
       final repo = ref.read(sourceRepositoryProvider);
-      await Future.wait(sourceIds.map((id) => repo.setSourceHidden(id, hidden)));
+      await Future.wait(
+        sourceIds.map((id) => repo.setSourceHidden(id, hidden)),
+      );
       ref.invalidate(sourceListProvider);
     } catch (e) {
       if (context.mounted) ref.read(toastProvider)?.showError(e.toString());
@@ -58,91 +58,82 @@ class SourceFilterScreen extends HookConsumerWidget {
 
     refresh() => ref.refresh(sourceListProvider.future);
 
-    return Scaffold(
-      appBar: AppBar(title: Text(context.l10n.sources)),
-      body: sourceMapData.showUiWhenData(
-        context,
-        (data) {
-          final sourceMap = {...data};
-          // The local source isn't listed on Komikku's filter screen (it's
-          // always available); Browse surfaces it in its own bucket.
-          sourceMap.remove('localsourcelang');
-          // Komikku's GetLanguagesWithSources ordering: enabled languages
-          // first, then alphabetical — so the languages you actually use float
-          // to the top above the disabled ones.
-          bool isEnabled(String c) => enabledLangs?.contains(c) ?? false;
-          final languages = sourceMap.keys.toList()
-            ..sort((a, b) {
-              final ae = isEnabled(a), be = isEnabled(b);
-              return ae == be ? a.compareTo(b) : (ae ? -1 : 1);
-            });
+    final topBar = showsMergedTopBar(context);
+    final title = Text(context.l10n.sources);
+    final scaffold = Scaffold(
+      appBar: topBar
+          ? null
+          : AppBar(leading: detailNavigationBackButton(context), title: title),
+      body: sourceMapData.showUiWhenData(context, (data) {
+        final sourceMap = {...data};
+        // The local source is always available in its own Browse bucket.
+        sourceMap.remove('localsourcelang');
+        bool isEnabled(String c) => enabledLangs?.contains(c) ?? false;
+        final languages = sourceMap.keys.toList()
+          ..sort((a, b) {
+            final ae = isEnabled(a), be = isEnabled(b);
+            return ae == be ? a.compareTo(b) : (ae ? -1 : 1);
+          });
 
-          if (languages.isEmpty) {
-            return Emoticons(
-              title: context.l10n.noSourcesFound,
-              button: TextButton(
-                onPressed: refresh,
-                child: Text(context.l10n.refresh),
-              ),
-            );
-          }
-
-          return RefreshIndicator(
-            onRefresh: refresh,
-            child: CustomScrollView(
-              slivers: [
-                for (final lang in languages) ...[
-                  SliverToBoxAdapter(
-                    child: _LanguageToggle(
-                      langCode: lang,
-                      enabled: enabledLangs?.contains(lang) ?? false,
-                      onChanged: (value) => _toggleLanguage(ref, lang, value),
-                    ),
-                  ),
-                  if (enabledLangs?.contains(lang) ?? false) ...[
-                    SliverToBoxAdapter(
-                      child: _AllSourcesToggle(
-                        langCode: lang,
-                        sources: sourceMap[lang]!,
-                        onToggleAll: (hidden) => _setHidden(
-                          ref,
-                          context,
-                          [for (final s in sourceMap[lang]!) s.id],
-                          hidden: hidden,
-                        ),
-                      ),
-                    ),
-                    SliverList(
-                      delegate: SliverChildBuilderDelegate(
-                        (context, index) {
-                          final source = sourceMap[lang]![index];
-                          return _SourceCheckItem(
-                            source: source,
-                            onToggle: () => _setHidden(
-                              ref,
-                              context,
-                              [source.id],
-                              hidden: !source.isHidden,
-                            ),
-                          );
-                        },
-                        childCount: sourceMap[lang]!.length,
-                      ),
-                    ),
-                  ],
-                ],
-              ],
+        if (languages.isEmpty) {
+          return Emoticons(
+            title: context.l10n.noSourcesFound,
+            button: TextButton(
+              onPressed: refresh,
+              child: Text(context.l10n.refresh),
             ),
           );
-        },
-        refresh: refresh,
-      ),
+        }
+
+        return RefreshIndicator(
+          onRefresh: refresh,
+          child: CustomScrollView(
+            slivers: [
+              for (final lang in languages) ...[
+                SliverToBoxAdapter(
+                  child: _LanguageToggle(
+                    langCode: lang,
+                    enabled: enabledLangs?.contains(lang) ?? false,
+                    onChanged: (value) => _toggleLanguage(ref, lang, value),
+                  ),
+                ),
+                if (enabledLangs?.contains(lang) ?? false) ...[
+                  SliverToBoxAdapter(
+                    child: _AllSourcesToggle(
+                      langCode: lang,
+                      sources: sourceMap[lang]!,
+                      onToggleAll: (hidden) => _setHidden(ref, context, [
+                        for (final s in sourceMap[lang]!) s.id,
+                      ], hidden: hidden),
+                    ),
+                  ),
+                  SliverList(
+                    delegate: SliverChildBuilderDelegate((context, index) {
+                      final source = sourceMap[lang]![index];
+                      return _SourceCheckItem(
+                        source: source,
+                        onToggle: () => _setHidden(ref, context, [
+                          source.id,
+                        ], hidden: !source.isHidden),
+                      );
+                    }, childCount: sourceMap[lang]!.length),
+                  ),
+                ],
+              ],
+            ],
+          ),
+        );
+      }, refresh: refresh),
+    );
+    return titleTopBarSlot(
+      topBar: topBar,
+      leading: detailNavigationBackButton(context),
+      title: title,
+      child: scaffold,
     );
   }
 }
 
-/// Komikku's SourcesFilterHeader: `native (name flag)` with a switch that
-/// enables/disables the whole language.
 class _LanguageToggle extends StatelessWidget {
   const _LanguageToggle({
     required this.langCode,
@@ -163,7 +154,7 @@ class _LanguageToggle extends StatelessWidget {
     final title = langCode == 'all' || langCode == 'other'
         ? '$native ($flag)'
         : '$native ($name $flag)';
-    return SwitchListTile(
+    return CompactSwitchListTile(
       value: enabled,
       onChanged: onChanged,
       title: Text(title),
@@ -171,8 +162,6 @@ class _LanguageToggle extends StatelessWidget {
   }
 }
 
-/// Komikku's SourcesFilterToggle: `All Sources (flag)` — enables/disables
-/// every source in the language at once. On when none are hidden.
 class _AllSourcesToggle extends StatelessWidget {
   const _AllSourcesToggle({
     required this.langCode,
@@ -187,17 +176,14 @@ class _AllSourcesToggle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final allShown = sources.every((s) => !s.isHidden);
-    return SwitchListTile(
+    return CompactSwitchListTile(
       value: allShown,
-      // On -> hide all; off/partial -> show all.
       onChanged: (_) => onToggleAll(allShown),
       title: Text('${context.l10n.allSources} (${flagEmojiForLang(langCode)})'),
     );
   }
 }
 
-/// Komikku's SourcesFilterItem: source icon, name, `flag lang 18+` subtitle,
-/// and a trailing checkbox (checked = shown).
 class _SourceCheckItem extends StatelessWidget {
   const _SourceCheckItem({required this.source, required this.onToggle});
 
@@ -234,10 +220,7 @@ class _SourceCheckItem extends StatelessWidget {
           ],
         ],
       ),
-      trailing: Checkbox(
-        value: !source.isHidden,
-        onChanged: (_) => onToggle(),
-      ),
+      trailing: Checkbox(value: !source.isHidden, onChanged: (_) => onToggle()),
     );
   }
 }

@@ -10,6 +10,7 @@ import '../../../utils/crash/diagnostics.dart';
 import '../../../utils/crash/redact_tokens.dart';
 import '../../../utils/extensions/custom_extensions.dart';
 import '../../../utils/network/graphql_errors.dart';
+import '../../../utils/webui_meta/webui_meta_codec.dart';
 import '../../library/domain/category/category_model.dart';
 import '../../library/domain/category/graphql/__generated__/fragment.graphql.dart';
 import '../../manga_book/domain/chapter/chapter_model.dart';
@@ -17,39 +18,53 @@ import '../../manga_book/domain/manga/manga_model.dart';
 import 'offline_database.dart';
 import 'offline_dto_mappers.dart';
 
-/// Fall back to the on-device cache only on a genuine loss of connectivity; a
-/// server that answered with an error must surface, not be masked as offline.
+// Fall back only on connectivity loss; server errors must still surface.
 
 bool _shouldFallBack(Object e) =>
     isConnectionError(e is OperationMessageException ? e.exception : e);
 
-/// Bounds how long a fallback-capable read waits on the network once a
-/// catalog exists to serve instead — otherwise a hung request (airplane mode,
-/// a dead Cloudflare origin) burns the full client timeout before the catalog
-/// appears. TimeoutException counts as a connection error, so the fallback
-/// path takes over at the cap.
+// Bound network waits only when a catalog can serve the fallback.
 const kOfflineFallbackFetchTimeout = Duration(seconds: 15);
 
-/// Runs [fetch], capped at [fetchTimeout] when [canServe] says this wrapper
-/// has something to fall back to. With nothing to serve, the cap would only
-/// turn a slow-but-working load into an error — so the full client timeout
-/// applies.
 Future<T> _boundedFetch<T>(
   Future<T> Function() fetch,
   Future<bool> Function() canServe,
   Duration fetchTimeout,
 ) async {
-  if (!await canServe()) return fetch();
-  return fetch().timeout(fetchTimeout);
+  // Send the request first: canServe reads the catalog, whose single
+  // connection can be busy for seconds with other work.
+  final request = fetch();
+  // Errors still reach the awaits below; this only keeps an early failure
+  // from being reported as uncaught while canServe runs.
+  unawaited(request.then<void>((_) {}, onError: (Object _) {}));
+  // Without a cached fallback, a slow working fetch needs the full client timeout.
+  if (!await canServe()) return request;
+  return request.timeout(fetchTimeout);
 }
 
-/// Network-first read with on-device catalog fallback. Tries [fetch]; if it
-/// throws and offline is available with catalog data, returns the catalog
-/// mapped to the server DTO type. Otherwise rethrows the original error.
-///
-/// [offlineFirst] (the "View offline" button) skips the network and serves the
-/// catalog straight away — still reported as unreachable so the offline banner
-/// stays up.
+void _refreshInBackground<T extends Object>({
+  required Future<T?> Function() fetch,
+  required void Function(T value) onAnswer,
+}) {
+  unawaited(() async {
+    try {
+      final value = await fetch();
+      if (value != null) onAnswer(value);
+    } catch (_) {
+    }
+  }());
+}
+
+/// Requires downloaded state and page rows, matching localChapterPages.
+Future<bool> chapterCompleteOnDevice(OfflineDatabase db, int chapterId) async {
+  final c = await db.chapterById(chapterId);
+  if (c == null || c.deviceState != OfflineDeviceState.downloaded) {
+    return false;
+  }
+  return (await db.downloadedPageCount(chapterId)) > 0;
+}
+
+/// Falls back on connectivity loss; [offlineFirst] skips network and keeps the offline banner.
 Future<List<MangaDto>?> libraryWithOfflineFallback({
   required Future<List<MangaDto>?> Function() fetch,
   required OfflineDatabase? db,
@@ -57,18 +72,10 @@ Future<List<MangaDto>?> libraryWithOfflineFallback({
   void Function(bool reachable)? onReachability,
   Duration fetchTimeout = kOfflineFallbackFetchTimeout,
   bool offlineFirst = false,
-  // Fired (synchronously, before return) when the result came from the
-  // catalog, not the server. Callers MUST NOT sync a catalog-served result
-  // back into the catalog: the DTO round-trip loses fields (lastReadAt,
-  // real chapter numbers) and would overwrite good rows with the echo.
+  // Catalog DTOs lose fields on round-trip; callers must not sync them back into storage.
   void Function()? onCatalogServe,
 }) async {
-  // Null means nothing to serve, so callers rethrow the original network
-  // error (or fall through to it) rather than a synthetic one.
-  //
-  // Scoped to series with files on this device — the offline library is for
-  // reading, not browsing metadata. Everything else lives in Downloads → On
-  // device.
+  // Null means no fallback; only series with device files belong in the offline library.
   Future<List<MangaDto>?> serveCatalog() async {
     final downloadedIds = await db!.mangaIdsWithDeviceDownloads();
     if (downloadedIds.isEmpty) return null;
@@ -81,13 +88,10 @@ Future<List<MangaDto>?> libraryWithOfflineFallback({
     final firstUnreadByManga = await db.firstUnreadDownloadedChapterByManga();
     final readDelta = await db.unsyncedReadDeltaByManga();
     final chapterCounts = await db.chapterCountByManga();
-    // Load all category memberships in one query, keyed by mangaId.
     final categoryMap = await db.categoriesForMangas({
       for (final m in rows) m.id,
     });
-    // The manga column carries the server's Last-Read snapshot for every
-    // library entry; a chapter-row max can be newer when something was read
-    // offline since the last sync. Numeric max — both are epoch strings.
+    // Offline reads may be newer than manga snapshots; compare epoch strings numerically.
     String? mergedLastRead(OfflineManga m) {
       final fromChapters = int.tryParse(lastReadByManga[m.id] ?? '');
       final fromManga = int.tryParse(m.lastReadAt ?? '');
@@ -100,8 +104,7 @@ Future<List<MangaDto>?> libraryWithOfflineFallback({
       for (final m in rows)
         offlineMangaToDto(
           m,
-          // Without it, a row whose totalChapters was never synced bounds its
-          // unread count at zero, as mangaWithOfflineFallback already avoids.
+          // Unsynced totalChapters must not clamp unread count to zero.
           chapterCount: chapterCounts[m.id] ?? 0,
           lastReadAt: mergedLastRead(m),
           firstUnread: firstUnreadByManga[m.id],
@@ -128,8 +131,6 @@ Future<List<MangaDto>?> libraryWithOfflineFallback({
     onReachability?.call(true);
     return result;
   } catch (e) {
-    // Report unreachability even when we go on to serve cache below, so the
-    // outage isn't hidden from an app-wide "offline" indicator.
     final connectionLost = _shouldFallBack(e);
     onReachability?.call(!connectionLost);
     if (!offlineEnabled || !connectionLost) rethrow;
@@ -145,8 +146,6 @@ Future<List<MangaDto>?> libraryWithOfflineFallback({
   }
 }
 
-/// The library silently switching to the on-device catalog explains stale
-/// counts and missing series, but left no trace in the debug log.
 void _logLibraryCatalogServe(String reason, int count, {Object? error}) =>
     recordDiagnostic(
       redactTokens(
@@ -163,6 +162,9 @@ Future<MangaDto?> mangaWithOfflineFallback({
   required int mangaId,
   Duration fetchTimeout = kOfflineFallbackFetchTimeout,
   bool offlineFirst = false,
+  // With onServerAnswer, a complete device copy opens immediately and refreshes in the background.
+  Future<bool> Function()? deviceCopyOnDisk,
+  void Function(MangaDto value)? onServerAnswer,
   void Function()? onCatalogServe,
 }) async {
   Future<MangaDto?> serveCatalog() async {
@@ -182,13 +184,24 @@ Future<MangaDto?> mangaWithOfflineFallback({
   Future<bool> canServe() async =>
       db != null && await db.mangaById(mangaId) != null;
 
-  if (offlineEnabled && offlineFirst && db != null) {
-    final served = await serveCatalog();
-    if (served != null) {
-      onCatalogServe?.call();
-      return served;
+  if (offlineEnabled && db != null) {
+    final inCatalog = await db.mangaById(mangaId) != null;
+    final deviceFirst =
+        inCatalog &&
+        !offlineFirst &&
+        onServerAnswer != null &&
+        deviceCopyOnDisk != null &&
+        await deviceCopyOnDisk();
+    if (inCatalog && (offlineFirst || deviceFirst)) {
+      final served = await serveCatalog();
+      if (served != null) {
+        onCatalogServe?.call();
+        if (deviceFirst) {
+          _refreshInBackground(fetch: fetch, onAnswer: onServerAnswer);
+        }
+        return served;
+      }
     }
-    // Not in the catalog (e.g. a browse result) — fall through to the network.
   }
   try {
     return await _boundedFetch(fetch, canServe, fetchTimeout);
@@ -201,8 +214,6 @@ Future<MangaDto?> mangaWithOfflineFallback({
   }
 }
 
-/// The reader fetches chapter metadata from the server. A downloaded chapter
-/// must still open offline, so fall back to the on-device catalog row.
 Future<ChapterDto?> chapterMetaWithOfflineFallback({
   required Future<ChapterDto?> Function() fetch,
   required OfflineDatabase? db,
@@ -210,16 +221,30 @@ Future<ChapterDto?> chapterMetaWithOfflineFallback({
   required int chapterId,
   Duration fetchTimeout = kOfflineFallbackFetchTimeout,
   bool offlineFirst = false,
+  // With onServerAnswer, a complete device copy opens immediately and refreshes in the background.
+  Future<bool> Function()? deviceCopyOnDisk,
+  void Function(ChapterDto value)? onServerAnswer,
   void Function()? onCatalogServe,
 }) async {
   Future<bool> canServe() async =>
       db != null && await db.chapterById(chapterId) != null;
 
-  if (offlineEnabled && offlineFirst && db != null) {
+  if (offlineEnabled && db != null) {
     final c = await db.chapterById(chapterId);
-    if (c != null) {
-      onCatalogServe?.call();
-      return offlineChapterToDto(c);
+    final deviceFirst =
+        !offlineFirst &&
+        c != null &&
+        onServerAnswer != null &&
+        deviceCopyOnDisk != null &&
+        await deviceCopyOnDisk();
+    if (offlineFirst || deviceFirst) {
+      if (c != null) {
+        onCatalogServe?.call();
+        if (deviceFirst) {
+          _refreshInBackground(fetch: fetch, onAnswer: onServerAnswer);
+        }
+        return offlineChapterToDto(c);
+      }
     }
   }
   try {
@@ -233,10 +258,6 @@ Future<ChapterDto?> chapterMetaWithOfflineFallback({
   }
 }
 
-/// The library screen is gated on the category list (the tabs). Offline that
-/// server fetch fails before any per-category manga list runs, blanking the
-/// whole screen. Fall back to a single synthetic "Default" category so the
-/// library renders the on-device catalog as one flat tab.
 Future<List<CategoryDto>?> categoriesWithOfflineFallback({
   required Future<List<CategoryDto>?> Function() fetch,
   required OfflineDatabase? db,
@@ -264,12 +285,7 @@ Future<List<CategoryDto>?> categoriesWithOfflineFallback({
               ),
             ];
     }
-    // Real per-tab counts. Every mirrored category is kept even at zero:
-    // offline, empty means "nothing downloaded from it", not "you put nothing
-    // in it", and dropping them left a user whose downloads all sit in one
-    // category with no tab bar at all — their categories looked deleted.
-    // Manga with no membership rows live in the server's default category,
-    // which their DTOs don't list.
+    // Keep empty mirrored categories: no downloads does not mean the category is absent.
     final counts = await db.mangaCountByCategory(downloadedInLibrary);
     final uncategorized = await db.uncategorizedOf(downloadedInLibrary);
     int countFor(OfflineCategory cat) =>
@@ -285,8 +301,12 @@ Future<List<CategoryDto>?> categoriesWithOfflineFallback({
           name: cat.name,
           order: cat.sortOrder,
           mangas: Fragment$CategoryDto$mangas(totalCount: countFor(cat)),
-          // Mirrored so hidden tabs stay hidden offline.
           meta: [
+            for (final e in applyPendingWebUiMeta(
+              decodeOfflineMeta(cat.webUiMetaJson),
+              decodePendingWebUiMeta(cat.pendingWebUiMetaJson),
+            ).entries)
+              Fragment$CategoryDto$meta(key: e.key, value: e.value),
             if (cat.isHidden)
               Fragment$CategoryDto$meta(
                 key: kCategoryHiddenMetaKey,
@@ -295,8 +315,6 @@ Future<List<CategoryDto>?> categoriesWithOfflineFallback({
           ],
         ),
     ];
-    // Downloads with no home tab (uncategorizedOf already covers orphaned
-    // memberships) get a synthetic Default.
     final defaultCovered = storedCats.any(
       (category) => category.isDefaultCategory,
     );

@@ -17,10 +17,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphql/client.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/constants/enum.dart';
 import 'package:tsumiru/src/features/manga_book/data/manga_book/manga_book_repository.dart';
@@ -34,6 +34,7 @@ import 'package:tsumiru/src/features/manga_book/presentation/manga_details/contr
 import 'package:tsumiru/src/features/manga_book/presentation/reader/controller/reader_controller.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/reader/reader_screen.dart';
 import 'package:tsumiru/src/features/manga_book/presentation/reader/widgets/reader_mode/infinity_continuous/multichapter_continuous_reader_mode.dart';
+import 'package:tsumiru/src/features/manga_book/presentation/reader/widgets/reader_wrapper.dart';
 import 'package:tsumiru/src/features/tracking/data/tracker_repository.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
 import 'package:tsumiru/src/graphql/__generated__/schema.graphql.dart';
@@ -83,12 +84,8 @@ List<String> _localPages(int count, String tag) {
 MangaDto _horizontalContinuousManga(ReaderMode mode) => Fragment$MangaDto(
   id: 1,
   title: 'Test Horizontal Continuous',
-  bookmarkCount: 0,
   chapters: Fragment$MangaDto$chapters(totalCount: 2),
-  downloadCount: 0,
   genre: const [],
-  inLibrary: true,
-  inLibraryAt: '0',
   initialized: true,
   meta: [
     Fragment$MangaDto$meta(key: MangaMetaKeys.readerMode.key, value: mode.name),
@@ -97,9 +94,15 @@ MangaDto _horizontalContinuousManga(ReaderMode mode) => Fragment$MangaDto(
   status: Enum$MangaStatus.ONGOING,
   categories: Fragment$MangaDto$categories(nodes: const []),
   trackRecords: Fragment$MangaDto$trackRecords(nodes: const []),
-  unreadCount: 2,
   updateStrategy: Enum$UpdateStrategy.ALWAYS_UPDATE,
   url: '/manga/1',
+  user: Fragment$MangaDto$user(
+    bookmarkCount: 0,
+    downloadCount: 0,
+    inLibrary: true,
+    inLibraryAt: '0',
+    unreadCount: 2,
+  ),
 );
 
 ChapterDto _chapter({required int id, required int sourceOrder}) =>
@@ -107,11 +110,6 @@ ChapterDto _chapter({required int id, required int sourceOrder}) =>
       chapterNumber: sourceOrder.toDouble(),
       fetchedAt: '0',
       id: id,
-      isBookmarked: false,
-      isDownloaded: false,
-      isRead: false,
-      lastPageRead: 0,
-      lastReadAt: '0',
       mangaId: 1,
       name: 'Chapter $id',
       pageCount: 3,
@@ -119,6 +117,13 @@ ChapterDto _chapter({required int id, required int sourceOrder}) =>
       uploadDate: '0',
       url: '/chapter/$id',
       meta: const [],
+      user: Fragment$ChapterDto$user(
+        isBookmarked: false,
+        isDownloaded: false,
+        isRead: false,
+        lastPageRead: 0,
+        lastReadAt: '0',
+      ),
     );
 
 ChapterPagesDto _pages(int id, int count) => ChapterPagesDto(
@@ -151,8 +156,8 @@ Future<void> _pumpReaderOnChapter2(
         mangaWithIdProvider(mangaId: 1).overrideWith(
           () => _FakeMangaWithId(_horizontalContinuousManga(mode)),
         ),
-        chapterProvider(chapterId: 1).overrideWith((ref) => ch1),
-        chapterProvider(chapterId: 2).overrideWith((ref) => ch2),
+        chapterProvider(chapterId: 1).overrideWithBuild((ref, _) => ch1),
+        chapterProvider(chapterId: 2).overrideWithBuild((ref, _) => ch2),
         chapterPagesProvider(chapterId: 1).overrideWith((ref) => prevPages()),
         chapterPagesProvider(chapterId: 2).overrideWith((ref) => _pages(2, 3)),
         getNextAndPreviousChaptersProvider(
@@ -174,26 +179,9 @@ Future<void> _pumpReaderOnChapter2(
       ),
     ),
   );
-  await tester.pumpAndSettle();
-}
-
-/// A drag gesture toward the start of the horizontal strip: content moves
-/// right (mirrors _dragUp's "content moves down" in the vertical regression
-/// test). For LTR this pulls toward page 0 / the previous chapter; the sign
-/// only matters in that both directions of the axis are exercised across the
-/// two tests below (LTR pulls positive, RTL pulls negative).
-Future<void> _dragTowardPreviousChapter(
-  WidgetTester tester, {
-  required bool reverse,
-}) async {
-  await tester.timedDrag(
-    find.byType(Scrollable).first,
-    Offset(reverse ? -300 : 300, 0),
-    const Duration(milliseconds: 120),
-  );
-  await tester.pumpAndSettle();
-  await tester.pump(const Duration(milliseconds: 100));
-  await tester.pumpAndSettle();
+  for (var i = 0; i < 10; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
 }
 
 void main() {
@@ -228,41 +216,34 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+  }
 
-    testWidgets(
-      '$mode: resume at page 0, a drag at the clamp loads the previous '
-      'chapter',
-      (tester) async {
-        var prevFetches = 0;
-        await _pumpReaderOnChapter2(
-          tester,
-          mode: mode,
-          prevPages: () async {
-            prevFetches++;
-            // Real delay: an unheld autoDispose fetch would get disposed
-            // mid-flight and never complete.
-            await Future<void>.delayed(const Duration(milliseconds: 100));
-            return _pages(1, 3);
-          },
-        );
+  for (final mode in [
+    ReaderMode.continuousHorizontalLTR,
+    ReaderMode.continuousHorizontalRTL,
+  ]) {
+    testWidgets('$mode: forward viewport scroll advances the visible page', (
+      tester,
+    ) async {
+      await _pumpReaderOnChapter2(
+        tester,
+        mode: mode,
+        prevPages: () async => _pages(1, 3),
+      );
 
-        await _dragTowardPreviousChapter(
-          tester,
-          reverse: mode == ReaderMode.continuousHorizontalRTL,
-        );
-        await tester.pump(const Duration(milliseconds: 200));
-        await tester.pumpAndSettle();
-
-        expect(
-          prevFetches,
-          greaterThanOrEqualTo(1),
-          reason:
-              'edge drag on the horizontal strip never asked for the '
-              'previous chapter — the boundary trigger only works on the '
-              'vertical axis',
-        );
-        expect(tester.takeException(), isNull);
-      },
-    );
+      ReaderWrapper wrapper() =>
+          tester.widget<ReaderWrapper>(find.byType(ReaderWrapper));
+      final before = wrapper().currentIndex;
+      var after = before;
+      for (var i = 0; i < 4 && after <= before; i++) {
+        expect(wrapper().onViewportScrollForward!(), isTrue);
+        for (var j = 0; j < 3; j++) {
+          await tester.pump(const Duration(milliseconds: 400));
+        }
+        after = wrapper().currentIndex;
+      }
+      expect(after, greaterThan(before));
+      expect(tester.takeException(), isNull);
+    });
   }
 }

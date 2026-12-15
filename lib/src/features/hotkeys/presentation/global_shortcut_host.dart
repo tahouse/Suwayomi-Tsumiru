@@ -5,24 +5,31 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../routes/router_config.dart';
 import '../../../utils/extensions/custom_extensions.dart';
 import '../../quick_open/presentation/search_stack/search_stack_screen.dart';
+import '../../quick_open/presentation/unified_search/desktop_search_field.dart';
 import '../../quick_open/presentation/unified_search/unified_search_providers.dart';
 import '../../settings/presentation/general/quick_search_toggle/quick_search_toggle_tile.dart';
 import '../data/hotkey_binding.dart';
 
-/// App-wide keyboard + mouse navigation, mounted as the OUTERMOST wrapper
-/// around the shell. Owns every global shortcut (back, search, library,
-/// downloads) so there is a single `Shortcuts` layer that reliably receives
-/// keys — the FocusScope below keeps a focused node under it at all times,
-/// which a bare `Shortcuts` needs to fire. Esc is routed via Flutter's
-/// built-in [DismissIntent] so dialogs/menus dismiss first and this is the
-/// last resort.
+/// Hidden shell branches stay mounted; exclude their search fields to avoid stealing focus.
+bool desktopSearchNodeIsCurrent(FocusNode node) {
+  final context = node.context;
+  if (context == null) return false;
+  // Hidden keep-alive branches (IndexedStack/Offstage) disable tickers.
+  if (!TickerMode.valuesOf(context).enabled) return false;
+  final route = ModalRoute.of(context);
+  if (route != null && !route.isCurrent) return false;
+  return true;
+}
+
+/// Must wrap the shell with a focused descendant for Shortcuts to receive keys.
+/// DismissIntent lets dialogs and menus handle Escape before global navigation.
 class GlobalShortcutHost extends ConsumerWidget {
   const GlobalShortcutHost({super.key, required this.child});
 
@@ -36,6 +43,12 @@ class GlobalShortcutHost extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     void openSearch() {
       if (ref.read(quickSearchToggleProvider).ifNull()) {
+        // Skip detached or hidden-branch search fields; fall back to the overlay.
+        final field = ref.read(desktopSearchFocusNodeProvider);
+        if (field != null && desktopSearchNodeIsCurrent(field)) {
+          field.requestFocus();
+          return;
+        }
         ref.read(unifiedSearchQueryProvider.notifier).state = '';
         ref.read(quickOpenVisibleProvider.notifier).state = true;
       }
@@ -48,7 +61,6 @@ class GlobalShortcutHost extends ConsumerWidget {
       },
       child: Actions(
         actions: {
-          // Esc: close the quick-open overlay if it's showing, else go back.
           EscapeIntent: CallbackAction<EscapeIntent>(
             onInvoke: (_) {
               if (ref.read(quickOpenVisibleProvider)) {
@@ -84,17 +96,12 @@ class GlobalShortcutHost extends ConsumerWidget {
             },
           ),
         },
-        // A `Shortcuts` widget only receives key events when a focused widget
-        // lives below it. The app shell never autofocuses anything, so without
-        // this the whole global keymap is dead. FocusScope(autofocus) keeps a
-        // focused node under the host at all times (yielding to any inner
-        // widget — text field, reader — that requests focus).
+        // Shortcuts needs a focused descendant; this scope yields to inner fields and readers.
         child: FocusScope(
           autofocus: true,
           child: Builder(
             builder: (context) => Listener(
-              // buttons is a bitmask — test the bit, not equality, so a chorded
-              // press (e.g. left held + back) still triggers.
+              // Test the bitmask so back still works when another mouse button is held.
               onPointerDown: (event) {
                 if (event.buttons & kBackMouseButton != 0) {
                   Actions.maybeInvoke(context, const GoBackIntent());

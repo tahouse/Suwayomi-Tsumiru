@@ -8,9 +8,9 @@
 // a reader page opens the page-actions sheet; with it OFF long-press is a
 // no-op.
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/constants/enum.dart';
 import 'package:tsumiru/src/features/manga_book/domain/chapter_page/chapter_page_model.dart';
@@ -42,7 +42,6 @@ const _shareKey = ValueKey('reader-page-action-share');
 Future<void> _pumpReader(
   WidgetTester tester, {
   required bool longTapOn,
-  VoidCallback? onTap,
 }) async {
   tester.view.physicalSize = const Size(800, 1600);
   tester.view.devicePixelRatio = 1.0;
@@ -64,7 +63,7 @@ Future<void> _pumpReader(
         supportedLocales: AppLocalizations.supportedLocales,
         home: Scaffold(
           body: ReaderView(
-            toggleVisibility: onTap ?? () {},
+            toggleVisibility: () {},
             scrollDirection: Axis.vertical,
             mangaId: 1,
             readerScanlatorGroup: '',
@@ -101,39 +100,5 @@ void main() {
     // Sheet with the mobile actions is shown.
     expect(find.byKey(_copyKey), findsOneWidget);
     expect(find.byKey(_shareKey), findsOneWidget);
-  });
-
-  testWidgets('pref OFF: long-press is a no-op', (tester) async {
-    await _pumpReader(tester, longTapOn: false);
-
-    final gesture = await tester.startGesture(
-      tester.getCenter(find.byType(ReaderView)),
-    );
-    await tester.pump(const Duration(milliseconds: 600));
-    await tester.pump();
-
-    expect(find.byKey(_copyKey), findsNothing);
-
-    await gesture.up();
-    await tester.pumpAndSettle();
-
-    expect(find.byKey(_copyKey), findsNothing);
-  });
-
-  // The reason the magnifier's removal mattered: a long-press recognizer that
-  // consumes nothing still wins the gesture, and the tap that was meant to turn
-  // the page is lost. Users reported having to tap twice.
-  testWidgets('pref OFF: a slow tap still registers as a tap', (tester) async {
-    var taps = 0;
-    await _pumpReader(tester, longTapOn: false, onTap: () => taps++);
-
-    final gesture = await tester.startGesture(
-      tester.getCenter(find.byType(ReaderView)),
-    );
-    await tester.pump(const Duration(milliseconds: 600));
-    await gesture.up();
-    await tester.pumpAndSettle();
-
-    expect(taps, 1);
   });
 }

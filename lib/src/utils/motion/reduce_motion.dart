@@ -4,9 +4,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
+
+import '../../features/settings/presentation/appearance/widgets/eink_mode/eink_mode_settings.dart';
+import '../extensions/custom_extensions.dart';
 
 part 'reduce_motion.g.dart';
 
@@ -35,8 +38,7 @@ extension ReduceMotionContext on BuildContext {
       : null;
 }
 
-/// Merges the OS flag with [appReduceMotionProvider] into [MediaQuery] and
-/// [Theme]. Always mounted, so toggling the flag never remounts the subtree.
+/// Always mounted so changing reduced motion never remounts the subtree.
 class ReduceMotionScope extends ConsumerWidget {
   const ReduceMotionScope({super.key, required this.child});
 
@@ -46,7 +48,8 @@ class ReduceMotionScope extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final reduce =
         MediaQuery.disableAnimationsOf(context) ||
-        ref.watch(appReduceMotionProvider);
+        ref.watch(appReduceMotionProvider) ||
+        ref.watch(eInkModeProvider).ifNull();
     final theme = Theme.of(context);
     return MediaQuery(
       data: MediaQuery.of(context).copyWith(disableAnimations: reduce),
@@ -81,8 +84,7 @@ class _NoPageTransitionBuilder extends PageTransitionsBuilder {
   ) => ReducedRouteTransition(animation: animation, child: child);
 }
 
-/// Keeps a route's page mounted but unpainted while the route pops, so the
-/// page underneath shows at once instead of after the 300 ms reverse.
+/// Keep popping pages mounted but unpainted to reveal the page below immediately.
 class ReducedRouteTransition extends StatelessWidget {
   const ReducedRouteTransition({
     super.key,

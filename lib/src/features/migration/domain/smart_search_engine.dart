@@ -4,24 +4,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-/// Migration match scoring — ports Komikku's regular (single-query) smart
-/// search. Pure over an injected search action, so it's unit-testable and the
-/// bulk runner can drive it through its rate limiter.
 library;
 
 import 'bulk_migration_types.dart';
 import 'concurrency.dart';
 import 'string_similarity.dart';
 
-/// A source-search hit reduced to what the matcher needs (id + title for
-/// scoring, thumbnail for the list card).
 typedef SearchCandidate = ({int id, String title, String? thumbnailUrl});
 
-/// Searches one source for [query], returning its candidates.
 typedef SourceSearch = Future<List<SearchCandidate>> Function(
     String sourceId, String query);
 
-/// Best regular-search match for one title.
 class SmartSearchResult {
   const SmartSearchResult({
     this.mangaId,
@@ -35,15 +28,68 @@ class SmartSearchResult {
   final String? title;
   final String? thumbnailUrl;
 
-  /// Real normalized-Levenshtein score of the chosen candidate (never the
-  /// single-candidate 1.0 shortcut).
+  /// Actual normalized Levenshtein similarity, even for a single candidate.
   final double confidence;
 
-  /// True when the source returned exactly one candidate — provenance only, so
-  /// a lone unrelated result can't masquerade as a perfect match.
   final bool singleCandidate;
 
   bool get hasMatch => mangaId != null;
+}
+
+final _deepSearchPunctuation = RegExp(r'[^\p{L}\p{M}\p{N}\- ]', unicode: true);
+final _consecutiveSpacesRegex = RegExp(r' +');
+final _chapterRefCyrillicRegexp = RegExp(r'((- часть|- глава) \d*)');
+final _letterOrDigitRegex = RegExp(r'[\p{L}\p{N}]', unicode: true);
+
+String _removeTextInBrackets(String text, bool readForward) {
+  final openingChars = readForward ? '([<{' : ')]}>';
+  final closingChars = readForward ? ')]}>' : '([<{';
+  var depth = 0;
+  final kept = <int>[];
+  final runes = readForward ? text.runes : text.runes.toList().reversed;
+  for (final rune in runes) {
+    final char = String.fromCharCode(rune);
+    if (openingChars.contains(char)) {
+      depth++;
+    } else if (closingChars.contains(char)) {
+      if (depth > 0) depth--;
+    } else if (depth == 0) {
+      kept.add(rune);
+    }
+  }
+  return String.fromCharCodes(readForward ? kept : kept.reversed);
+}
+
+String _cleanDeepSearchTitle(String title) {
+  final preTitle = title.toLowerCase();
+  var cleanedTitle = _removeTextInBrackets(preTitle, true);
+  if (cleanedTitle.trim().length <= 5) {
+    cleanedTitle = _removeTextInBrackets(preTitle, false);
+  }
+  cleanedTitle = cleanedTitle.replaceAll(_chapterRefCyrillicRegexp, ' ').trim();
+  cleanedTitle = cleanedTitle.replaceAll(_deepSearchPunctuation, ' ');
+  cleanedTitle = cleanedTitle
+      .trim()
+      .replaceAll(' - ', ' ')
+      .replaceAll(_consecutiveSpacesRegex, ' ')
+      .trim()
+      .replaceAll(RegExp(r'^[\s-]+|[\s-]+$'), '');
+  if (!_letterOrDigitRegex.hasMatch(cleanedTitle)) return '';
+  return cleanedTitle;
+}
+
+List<String> _getDeepSearchQueries(String cleanedTitle) {
+  final splitCleanedTitle = cleanedTitle.split(' ');
+  final splitSortedByLargest = [...splitCleanedTitle]
+    ..sort((a, b) => b.length.compareTo(a.length));
+  final searchQueries = [
+    [cleanedTitle],
+    splitSortedByLargest.take(2),
+    splitSortedByLargest.take(1),
+    splitCleanedTitle.take(2),
+    splitCleanedTitle.take(1),
+  ];
+  return searchQueries.map((q) => q.join(' ').trim()).toSet().toList();
 }
 
 class SmartSearchEngine {
@@ -52,27 +98,20 @@ class SmartSearchEngine {
     this.extraSearchParams,
   });
 
-  /// Komikku's `MIN_ELIGIBLE_THRESHOLD` — candidates below this are discarded.
-  /// It is a FILTER floor, not an auto-migrate threshold.
+  /// Eligibility floor, separate from the auto-migrate threshold.
   final double eligibleThreshold;
   final String? extraSearchParams;
 
-  /// Single-query search against display titles. ALWAYS computes the real
-  /// similarity — deliberate divergence: Komikku shortcuts a lone single-query
-  /// single-candidate to 1.0, here that only sets [SmartSearchResult.singleCandidate].
-  /// Returns the best eligible candidate, excluding [excludeId] (the source itself).
-  Future<SmartSearchResult> regularSearch({
-    required String title,
-    required Future<List<SearchCandidate>> Function(String query) search,
-    int? excludeId,
-  }) async {
+  String _queryWithExtra(String query) {
     final extra = extraSearchParams?.trim();
-    final builtQuery =
-        (extra != null && extra.isNotEmpty) ? '$title $extra' : title;
-    final candidates = await search(sanitizeQuery(builtQuery));
-    if (candidates.isEmpty) return const SmartSearchResult();
+    return (extra != null && extra.isNotEmpty) ? '$query $extra' : query;
+  }
 
-    final singleCandidate = candidates.length == 1;
+  (SearchCandidate?, double) _bestCandidate(
+    String title,
+    List<SearchCandidate> candidates,
+    int? excludeId,
+  ) {
     SearchCandidate? best;
     var bestScore = -1.0;
     for (final c in candidates) {
@@ -84,6 +123,20 @@ class SmartSearchEngine {
         best = c;
       }
     }
+    return (best, bestScore);
+  }
+
+  /// Returns the best eligible match excluding [excludeId]; a lone candidate still gets its real score.
+  Future<SmartSearchResult> regularSearch({
+    required String title,
+    required Future<List<SearchCandidate>> Function(String query) search,
+    int? excludeId,
+  }) async {
+    final candidates = await search(sanitizeQuery(_queryWithExtra(title)));
+    if (candidates.isEmpty) return const SmartSearchResult();
+
+    final singleCandidate = candidates.length == 1;
+    final (best, bestScore) = _bestCandidate(title, candidates, excludeId);
     if (best == null) return const SmartSearchResult();
     return SmartSearchResult(
       mangaId: best.id,
@@ -93,23 +146,72 @@ class SmartSearchEngine {
       singleCandidate: singleCandidate,
     );
   }
+
+  Future<SmartSearchResult> deepSearch({
+    required String title,
+    required Future<List<SearchCandidate>> Function(String query) search,
+    int? excludeId,
+  }) async {
+    final cleanedTitle = _cleanDeepSearchTitle(title);
+    if (cleanedTitle.isEmpty) {
+      return regularSearch(title: title, search: search, excludeId: excludeId);
+    }
+    final queries = _getDeepSearchQueries(cleanedTitle)
+        .map((q) => sanitizeQuery(_queryWithExtra(q)))
+        .where((q) => q.isNotEmpty)
+        .toSet()
+        .toList();
+    SearchCandidate? best;
+    var bestScore = -1.0;
+    for (final query in queries) {
+      final List<SearchCandidate> candidates;
+      try {
+        candidates = await search(query);
+      } on CancelledException {
+        rethrow;
+      } catch (_) {
+        if (best == null) rethrow;
+        break;
+      }
+      final (queryBest, queryScore) = _bestCandidate(
+        title,
+        candidates,
+        excludeId,
+      );
+      if (queryScore > bestScore) {
+        bestScore = queryScore;
+        best = queryBest;
+      }
+      if (bestScore >= 1.0) break;
+    }
+    if (best == null) return const SmartSearchResult();
+    return SmartSearchResult(
+      mangaId: best.id,
+      title: best.title,
+      thumbnailUrl: best.thumbnailUrl,
+      confidence: bestScore,
+    );
+  }
 }
 
-/// Builds the runner's matcher: walks [targetSourceIds] in priority order
-/// (strictly sequential, no source concurrency — the biggest Cloudflare/rate
-/// multiplier), rate-limited, and takes the FIRST source with an eligible match
-/// (self-matches excluded). The score sets the review/auto-select tier in the runner.
+/// Searches sources sequentially in priority order with rate limiting; first eligible match wins.
 BulkMatcher buildSmartMatcher({
   required SourceSearch search,
   required List<String> targetSourceIds,
   required RateLimiter rateLimiter,
   Map<String, String> sourceNames = const {},
   SmartSearchEngine engine = const SmartSearchEngine(),
+  bool deepSearch = false,
 }) {
   return (entry, token) async {
     for (final sourceId in targetSourceIds) {
+      // The saved preference may still hold the entry's own source; never search it.
+      if (entry.fromSourceId != null && sourceId == entry.fromSourceId) {
+        continue;
+      }
       token.throwIfCancelled();
-      final result = await engine.regularSearch(
+      final searchWith = deepSearch ? engine.deepSearch : engine.regularSearch;
+      final result = await searchWith(
         title: entry.fromTitle,
         excludeId: entry.fromMangaId,
         search: (query) async {
@@ -122,7 +224,8 @@ BulkMatcher buildSmartMatcher({
           toMangaId: result.mangaId,
           toTitle: result.title,
           toThumbnailUrl: result.thumbnailUrl,
-          toSourceName: sourceNames[sourceId] ?? sourceId,
+          toSourceName: sourceNames[sourceId],
+          toSourceId: sourceId,
           confidence: result.confidence,
         );
       }

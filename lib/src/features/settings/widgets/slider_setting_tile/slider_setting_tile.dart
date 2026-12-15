@@ -4,13 +4,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import 'package:flutter/material.dart';
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:material_ui/material_ui.dart';
 
 class SliderSettingTile<T> extends StatelessWidget {
   const SliderSettingTile({
     super.key,
     required this.title,
-    required this.icon,
+    this.icon,
     required this.value,
     required this.defaultValue,
     required this.onChanged,
@@ -19,7 +20,7 @@ class SliderSettingTile<T> extends StatelessWidget {
     required this.getSliderLabel,
   });
   final String title;
-  final IconData icon;
+  final IconData? icon;
   final double value;
   final ValueSetter<double> onChanged;
   final double min;
@@ -32,11 +33,11 @@ class SliderSettingTile<T> extends StatelessWidget {
     return ListTile(
       dense: false,
       isThreeLine: true,
-      leading: Icon(icon),
+      leading: icon == null ? null : Icon(icon),
       title: Text(title),
       trailing: IconButton(
         onPressed: () => onChanged(defaultValue),
-        icon: const Icon(Icons.refresh_rounded),
+        icon: const Icon(FluentIcons.arrow_clockwise_24_regular),
       ),
       subtitle: Row(
         children: [

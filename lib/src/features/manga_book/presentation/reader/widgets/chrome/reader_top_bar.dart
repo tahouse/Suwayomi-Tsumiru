@@ -101,7 +101,7 @@ class ReaderTopBar extends ConsumerWidget {
             if (canResetZoom)
               IconButton(
                 tooltip: context.l10n.resetZoom,
-                icon: const Icon(FluentIcons.zoom_fit_24_regular),
+                icon: const Icon(FluentIcons.arrow_autofit_content_24_regular),
                 onPressed: () =>
                     ref.read(readerZoomResetRequestProvider.notifier).state++,
               ),

@@ -194,7 +194,7 @@ HistoryItemDto offlineHistoryItemToDto(
     uploadDate: c.uploadDate ?? '0',
     url: '',
     scanlator: c.scanlator,
-    meta: const <Fragment$HistoryChapterDto$meta>[],
+    meta: const [],
     manga: Fragment$HistoryChapterDto$manga(
       id: m.id,
       title: m.title,

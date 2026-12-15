@@ -253,9 +253,7 @@ class DesktopSidebar extends ConsumerWidget {
         selected: offlineMode,
         label: label,
         icon: Icon(
-          offlineMode
-              ? FluentIcons.cloud_off_24_filled
-              : FluentIcons.cloud_off_24_regular,
+          FluentIcons.cloud_off_24_regular,
           color: offlineMode ? cs.primary : cs.onSurface,
         ),
         trailing: CompactSwitch(

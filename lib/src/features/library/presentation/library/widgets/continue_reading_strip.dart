@@ -137,7 +137,7 @@ class _ContinueCard extends ConsumerWidget {
                 ),
                 const SizedBox(width: 4),
                 Icon(
-                  FluentIcons.play_24_filled,
+                  FluentIcons.play_24_regular,
                   size: 18,
                   color: scheme.primary,
                 ),

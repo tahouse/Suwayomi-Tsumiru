@@ -192,9 +192,7 @@ class MoreScreen extends ConsumerWidget {
                   children: [
                     if (offlineAvailable)
                       SettingsGroupRow(
-                        icon: offlineMode
-                            ? FluentIcons.cloud_off_24_filled
-                            : FluentIcons.cloud_off_24_regular,
+                        icon: FluentIcons.cloud_off_24_regular,
                         title: context.l10n.offlineMode,
                         subtitle: context.l10n.offlineModeDescription,
                         trailing: CompactSwitch(

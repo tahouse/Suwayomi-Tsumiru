@@ -15,7 +15,7 @@ import '../../../utils/mixin/shared_preferences_client_mixin.dart';
 part 'server_reachability.g.dart';
 
 /// Persists explicit user-selected offline mode across app launches.
-@Riverpod(keepAlive: true)
+@riverpod
 class OfflineMode extends _$OfflineMode
     with SharedPreferenceClientMixin<bool> {
   @override

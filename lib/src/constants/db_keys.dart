@@ -69,6 +69,7 @@ enum DBKeys {
   listScale(1.0),
   libraryGroupStyle(LibraryGroupStyle.tabs),
   showContinueReadingButton(false),
+  showResumeReadingStrip(true),
   // -1 asks for a category; 0 is uncategorized; positive values are category ids.
   libraryDefaultCategory(-1),
   // Null follows the device locale, falling back to English.
@@ -129,6 +130,7 @@ enum DBKeys {
   offlineKeepDays(30),
   offlineStorageCapEnabled(false),
   offlineStorageCapMb(2000),
+  offlineMode(false),
   // Low concurrency avoids saturating self-hosted servers.
   offlineDownloadConcurrency(2),
   downloadOnlyOverWifi(true),

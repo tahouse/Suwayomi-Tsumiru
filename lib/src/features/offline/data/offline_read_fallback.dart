@@ -11,6 +11,7 @@ import '../../../utils/crash/redact_tokens.dart';
 import '../../../utils/extensions/custom_extensions.dart';
 import '../../../utils/network/graphql_errors.dart';
 import '../../../utils/webui_meta/webui_meta_codec.dart';
+import '../../history/domain/history_item.dart';
 import '../../library/domain/category/category_model.dart';
 import '../../library/domain/category/graphql/__generated__/fragment.graphql.dart';
 import '../../manga_book/domain/chapter/chapter_model.dart';
@@ -24,7 +25,7 @@ bool _shouldFallBack(Object e) =>
     isConnectionError(e is OperationMessageException ? e.exception : e);
 
 // Bound network waits only when a catalog can serve the fallback.
-const kOfflineFallbackFetchTimeout = Duration(seconds: 15);
+const kOfflineFallbackFetchTimeout = Duration(seconds: 4);
 
 Future<T> _boundedFetch<T>(
   Future<T> Function() fetch,
@@ -262,6 +263,7 @@ Future<List<CategoryDto>?> categoriesWithOfflineFallback({
   required Future<List<CategoryDto>?> Function() fetch,
   required OfflineDatabase? db,
   required bool offlineEnabled,
+  void Function(bool reachable)? onReachability,
   Duration fetchTimeout = kOfflineFallbackFetchTimeout,
   bool offlineFirst = false,
   int? defaultCategoryId = 0,
@@ -348,14 +350,19 @@ Future<List<CategoryDto>?> categoriesWithOfflineFallback({
   if (offlineEnabled && offlineFirst && db != null) {
     final served = await serveCatalog();
     if (served != null) {
+      onReachability?.call(false);
       onCatalogServe?.call();
       return served;
     }
   }
   try {
-    return await _boundedFetch(fetch, canServe, fetchTimeout);
+    final result = await _boundedFetch(fetch, canServe, fetchTimeout);
+    onReachability?.call(true);
+    return result;
   } catch (e) {
-    if (!offlineEnabled || !_shouldFallBack(e)) rethrow;
+    final connectionLost = _shouldFallBack(e);
+    onReachability?.call(!connectionLost);
+    if (!offlineEnabled || !connectionLost) rethrow;
     final served = await serveCatalog();
     if (served == null) rethrow;
     onCatalogServe?.call();
@@ -390,5 +397,44 @@ Future<List<ChapterDto>?> chaptersWithOfflineFallback({
     if (rows.isEmpty) rethrow;
     onCatalogServe?.call();
     return [for (final c in rows) offlineChapterToDto(c)];
+  }
+}
+
+Future<List<HistoryItemDto>> historyWithOfflineFallback({
+  required Future<List<HistoryItemDto>> Function() fetch,
+  required OfflineDatabase? db,
+  required bool offlineEnabled,
+  bool? inLibrary,
+  void Function(bool reachable)? onReachability,
+  Duration fetchTimeout = kOfflineFallbackFetchTimeout,
+  bool offlineFirst = false,
+}) async {
+  Future<List<HistoryItemDto>> serveCatalog() async {
+    final entries = await db!.recentReadingHistory(inLibrary: inLibrary);
+    return [
+      for (final e in entries)
+        offlineHistoryItemToDto(
+          e.chapter,
+          e.manga,
+          unsyncedReadDelta: e.unsyncedReadDelta,
+        ),
+    ];
+  }
+
+  Future<bool> canServe() async => db != null;
+
+  if (offlineEnabled && offlineFirst && db != null) {
+    onReachability?.call(false);
+    return serveCatalog();
+  }
+  try {
+    final result = await _boundedFetch(fetch, canServe, fetchTimeout);
+    onReachability?.call(true);
+    return result;
+  } catch (e) {
+    final connectionLost = _shouldFallBack(e);
+    onReachability?.call(!connectionLost);
+    if (!offlineEnabled || !connectionLost || db == null) rethrow;
+    return serveCatalog();
   }
 }

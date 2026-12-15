@@ -266,6 +266,7 @@ class OfflineReconciler {
         : downloaded.fold<int>(0, (s, c) => s + c.bytes) ~/ downloaded.length;
 
     var projectedBytes = retainedBytes;
+    final isLocalSource = manga.sourceId == '0';
     final toDownload = <int>{};
     final toServerDownload = <int>{};
     final giveUp = <OfflineChapter>[];
@@ -274,7 +275,7 @@ class OfflineReconciler {
     for (final id in {...desired, ...protectionWindowIds}) {
       final c = byId[id];
       if (c == null || c.deviceState == OfflineDeviceState.error) continue;
-      if (!c.serverIsDownloaded) {
+      if (!c.serverIsDownloaded && !isLocalSource) {
         if (onServerDownload != null &&
             c.deviceState != OfflineDeviceState.downloaded) {
           if (c.serverFetchAttempts >= _maxServerFetchAttempts) {

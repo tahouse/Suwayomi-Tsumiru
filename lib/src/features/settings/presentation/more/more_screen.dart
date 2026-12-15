@@ -26,6 +26,8 @@ import '../../../account/data/account_providers.dart';
 import '../../../account/presentation/sign_out_action.dart';
 import '../../../auth/data/auth_session_status.dart';
 import '../../../auth/data/auth_state.dart';
+import '../../../offline/data/offline_repository.dart';
+import '../../../offline/data/server_reachability.dart';
 import '../../../quick_open/presentation/unified_search/desktop_search_field.dart';
 import '../../../quick_open/presentation/unified_search/phone_search_view.dart';
 import '../../../quick_open/presentation/unified_search/unified_search_providers.dart';
@@ -47,6 +49,11 @@ class MoreScreen extends ConsumerWidget {
     final showAccount = ref.watch(showAccountEntryProvider);
     final hasStoredCredentials = ref.watch(hasStoredCredentialsProvider);
     final incognito = ref.watch(incognitoModeProvider);
+    final offlineAvailable = ref.watch(offlineEnabledProvider);
+    bool offlineMode = false;
+    try {
+      offlineMode = ref.watch(offlineModeProvider) ?? false;
+    } catch (_) {}
     final showNavUpdates = ref.watch(showNavUpdatesProvider).ifNull(true);
     final showNavHistory = ref.watch(showNavHistoryProvider).ifNull();
     final showNavDownloads = ref.watch(showNavDownloadsProvider).ifNull(true);
@@ -183,6 +190,19 @@ class MoreScreen extends ConsumerWidget {
                 SettingsGroupHeading(label: context.l10n.library),
                 SettingsGroupCard(
                   children: [
+                    if (offlineAvailable)
+                      SettingsGroupRow(
+                        icon: offlineMode
+                            ? FluentIcons.cloud_off_24_filled
+                            : FluentIcons.cloud_off_24_regular,
+                        title: context.l10n.offlineMode,
+                        subtitle: context.l10n.offlineModeDescription,
+                        trailing: CompactSwitch(
+                          value: offlineMode,
+                          onChanged: (value) => setOfflineMode(ref, value),
+                        ),
+                        onTap: () => setOfflineMode(ref, !offlineMode),
+                      ),
                     SettingsGroupRow(
                       icon: FluentIcons.incognito_24_regular,
                       title: context.l10n.incognitoMode,

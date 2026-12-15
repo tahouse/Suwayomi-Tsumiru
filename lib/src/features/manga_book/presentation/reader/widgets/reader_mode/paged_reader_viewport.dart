@@ -82,6 +82,8 @@ class PagedReaderController {
 
   bool get isIdle => _state?._isIdle ?? true;
 
+  void resetZoom() => _state?.resetZoom();
+
   /// Test-only displacement by [progress] of one page turn.
   @visibleForTesting
   void debugStrand(double progress) => _state?._debugStrand(progress);
@@ -118,6 +120,7 @@ class PagedReaderViewport extends StatefulWidget {
     this.onIdle,
     this.onReachedStartEdge,
     this.onReachedEndEdge,
+    this.onZoomChanged,
     this.clock = DateTime.now,
   });
 
@@ -160,6 +163,7 @@ class PagedReaderViewport extends StatefulWidget {
   /// start/end-of-manga feedback.
   final VoidCallback? onReachedStartEdge;
   final VoidCallback? onReachedEndEdge;
+  final ValueChanged<bool>? onZoomChanged;
 
   final bool pinchEnabled;
   final bool doubleTapToZoom;
@@ -257,6 +261,8 @@ class _PagedReaderViewportState extends State<PagedReaderViewport>
   VelocityTracker? _velocityTracker;
   int? _velocityPointer;
   _PageZoomController? _panAnimationTarget;
+  _PageZoomController? _observedZoom;
+  bool _lastReportedZoomed = false;
   late final AnimationController _zoomAnimation;
   Animation<double>? _zoomScaleTween;
   Animation<Offset>? _zoomOffsetTween;
@@ -333,6 +339,8 @@ class _PagedReaderViewportState extends State<PagedReaderViewport>
 
   @override
   void dispose() {
+    _observedZoom?.removeListener(_syncZoomState);
+    _observedZoom = null;
     widget.controller._detach(this);
     _pageAnimation.dispose();
     _panAnimation.dispose();
@@ -452,7 +460,62 @@ class _PagedReaderViewportState extends State<PagedReaderViewport>
     if (_isIdle) widget.onIdle?.call();
   }
 
+  void _attachZoomObserver() {
+    if (_isTransitionSlot(_displayIndex)) {
+      _observedZoom?.removeListener(_syncZoomState);
+      _observedZoom = null;
+      _reportZoomed(false);
+      return;
+    }
+    final current = _zoomControllerFor(_displayIndex);
+    if (!identical(_observedZoom, current)) {
+      _observedZoom?.removeListener(_syncZoomState);
+      _observedZoom = current;
+      current.addListener(_syncZoomState);
+    }
+    _syncZoomState();
+  }
+
+  void _syncZoomState() {
+    final zoom = _observedZoom;
+    final zoomed =
+        zoom != null && (zoom.scale - zoom.baseScale).abs() > 0.05;
+    _reportZoomed(zoomed);
+  }
+
+  void _reportZoomed(bool zoomed) {
+    if (_lastReportedZoomed == zoomed) return;
+    _lastReportedZoomed = zoomed;
+    final callback = widget.onZoomChanged;
+    if (callback == null) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      Future.microtask(() {
+        if (mounted) callback(zoomed);
+      });
+    } else {
+      callback(zoomed);
+    }
+  }
+
+  void resetZoom() {
+    final zoom = _currentZoomOrNull;
+    if (zoom == null) return;
+    if ((zoom.scale - zoom.baseScale).abs() <= 0.01 &&
+        zoom.offset == Offset.zero) {
+      return;
+    }
+    _animateZoomTo(
+      zoom,
+      zoom.scaleAroundTarget(
+        zoom.baseScale,
+        _viewportSize.center(Offset.zero),
+      ),
+    );
+  }
+
   void _emitRawPage() {
+    _attachZoomObserver();
     if (widget.window.isEmpty) {
       _notifyIdle();
       return;

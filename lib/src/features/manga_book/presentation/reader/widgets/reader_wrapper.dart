@@ -774,6 +774,12 @@ class ReaderWrapper extends HookConsumerWidget {
                         return null;
                       },
                     ),
+                    ResetZoomIntent: CallbackAction<ResetZoomIntent>(
+                      onInvoke: (intent) {
+                        ref.read(readerZoomResetRequestProvider.notifier).state++;
+                        return null;
+                      },
+                    ),
                   },
                   child: Focus(
                     focusNode: readerFocusNode,

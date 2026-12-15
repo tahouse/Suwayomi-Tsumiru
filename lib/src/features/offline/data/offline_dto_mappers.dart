@@ -7,6 +7,8 @@
 import 'dart:convert';
 import '../../../graphql/__generated__/schema.graphql.dart';
 import '../../../utils/webui_meta/webui_meta_codec.dart';
+import '../../history/data/graphql/__generated__/query.graphql.dart';
+import '../../history/domain/history_item.dart';
 import '../../library/domain/category/category_model.dart';
 import '../../library/domain/category/graphql/__generated__/fragment.graphql.dart';
 import '../../manga_book/domain/chapter/chapter_model.dart';
@@ -167,3 +169,48 @@ CategoryDto offlineDefaultCategoryDto(int mangaCount, {int categoryId = 0}) =>
       mangas: Fragment$CategoryDto$mangas(totalCount: mangaCount),
       meta: const <Fragment$CategoryDto$meta>[],
     );
+
+HistoryItemDto offlineHistoryItemToDto(
+  OfflineChapter c,
+  OfflineManga m, {
+  int unsyncedReadDelta = 0,
+}) {
+  final effectiveTotal = m.totalChapters > 0 ? m.totalChapters : c.chapterIndex;
+  return Fragment$HistoryChapterDto(
+    id: c.id,
+    mangaId: c.mangaId,
+    name: c.name,
+    chapterNumber: c.chapterNumber ?? c.chapterIndex.toDouble(),
+    sourceOrder: c.chapterIndex,
+    user: Fragment$HistoryChapterDto$user(
+      isRead: c.isRead,
+      isBookmarked: c.isBookmarked,
+      isDownloaded: c.serverIsDownloaded,
+      lastPageRead: c.lastPageRead,
+      lastReadAt: c.lastReadAt ?? '0',
+    ),
+    pageCount: c.pageCount,
+    fetchedAt: c.fetchedAt ?? '0',
+    uploadDate: c.uploadDate ?? '0',
+    url: '',
+    scanlator: c.scanlator,
+    meta: const <Fragment$HistoryChapterDto$meta>[],
+    manga: Fragment$HistoryChapterDto$manga(
+      id: m.id,
+      title: m.title,
+      thumbnailUrl: m.thumbnailUrl,
+      thumbnailUrlLastFetched: m.thumbnailUrlLastFetched,
+      meta: [
+        for (final e in decodeOfflineMeta(m.metaJson).entries)
+          Fragment$HistoryChapterDto$manga$meta(key: e.key, value: e.value),
+      ],
+      user: Fragment$HistoryChapterDto$manga$user(
+        inLibrary: m.inLibraryAt != kLibraryRemovedSentinel,
+        unreadCount: (m.unreadCount - unsyncedReadDelta).clamp(
+          0,
+          effectiveTotal < 0 ? 0 : effectiveTotal,
+        ),
+      ),
+    ),
+  );
+}

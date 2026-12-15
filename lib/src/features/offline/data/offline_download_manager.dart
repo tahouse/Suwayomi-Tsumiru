@@ -32,7 +32,9 @@ class OfflineDownloadManager {
     OfflineChapter chapter, {
     bool force = false,
   }) async {
-    if (!force && !chapter.serverIsDownloaded) {
+    final isLocalSource =
+        (await db.mangaById(chapter.mangaId))?.sourceId == '0';
+    if (!force && !chapter.serverIsDownloaded && !isLocalSource) {
       throw StateError(
         'Chapter ${chapter.id} is not downloaded server-side (server-first)',
       );

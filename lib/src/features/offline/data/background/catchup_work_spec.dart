@@ -29,6 +29,7 @@ class CatchupMangaSpec {
     this.serverFetchAttempts = const {},
     this.failedChapterIds = const {},
     this.chapterSortMode,
+    this.isLocalSource = false,
   });
 
   final int mangaId;
@@ -41,6 +42,8 @@ class CatchupMangaSpec {
 
   /// Null falls back to chapter number, then source order.
   final ChapterSortAxis? chapterSortMode;
+
+  final bool isLocalSource;
 
   /// Missing ids have generation 0; worker staging must carry the catalog generation.
   final Map<int, int> chapterGenerations;
@@ -60,6 +63,7 @@ class CatchupMangaSpec {
       for (final e in serverFetchAttempts.entries) '${e.key}': e.value,
     },
     'chapterSortMode': chapterSortMode?.name,
+    'isLocalSource': isLocalSource,
   };
 
   factory CatchupMangaSpec.fromJson(Map<String, Object?> j) => CatchupMangaSpec(
@@ -88,6 +92,7 @@ class CatchupMangaSpec {
         ?int.tryParse('${e.key}'): (e.value as num).toInt(),
     },
     chapterSortMode: ChapterSortAxis.values.asNameMap()[j['chapterSortMode']],
+    isLocalSource: j['isLocalSource'] == true,
   );
 }
 
@@ -97,12 +102,14 @@ class QueuedChapterSpec {
     required this.mangaId,
     required this.generation,
     this.serverFetchAttempts = 0,
+    this.isLocalSource = false,
   });
 
   final int chapterId;
   final int mangaId;
   final int generation;
   final int serverFetchAttempts;
+  final bool isLocalSource;
 
   String get key => '$chapterId:$generation';
 
@@ -111,6 +118,7 @@ class QueuedChapterSpec {
     'mangaId': mangaId,
     'generation': generation,
     'serverFetchAttempts': serverFetchAttempts,
+    'isLocalSource': isLocalSource,
   };
 
   factory QueuedChapterSpec.fromJson(Map<String, Object?> j) =>
@@ -119,6 +127,7 @@ class QueuedChapterSpec {
         mangaId: (j['mangaId'] as num).toInt(),
         generation: (j['generation'] as num).toInt(),
         serverFetchAttempts: (j['serverFetchAttempts'] as num?)?.toInt() ?? 0,
+        isLocalSource: j['isLocalSource'] == true,
       );
 }
 

@@ -280,6 +280,7 @@ void main() {
     Future<void> pump(Widget page, {bool persistentSearch = false}) async {
       SharedPreferences.setMockInitialValues({
         DBKeys.libraryPersistentSearchBar.name: persistentSearch,
+        DBKeys.showResumeReadingStrip.name: false,
       });
       final prefs = await SharedPreferences.getInstance();
       await tester.pumpWidget(

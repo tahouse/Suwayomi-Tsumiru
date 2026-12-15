@@ -551,6 +551,11 @@ class _BadgesColumn extends ConsumerWidget {
               .update,
         ),
         _PanelCheckRow(
+          title: context.l10n.showContinueReadingStrip,
+          provider: showResumeReadingStripProvider,
+          onChanged: ref.read(showResumeReadingStripProvider.notifier).update,
+        ),
+        _PanelCheckRow(
           title: context.l10n.sourceBadge,
           provider: sourceBadgeProvider,
           onChanged: ref.read(sourceBadgeProvider.notifier).update,

@@ -27,6 +27,7 @@ import '../data/background/catchup_settings.dart';
 import '../data/offline_download_providers.dart';
 import '../data/offline_repository.dart';
 import '../data/offline_settings_providers.dart';
+import '../data/server_reachability.dart';
 import 'inactive_account_catalogue_tiles.dart';
 import 'offline_server_mismatch_banner.dart';
 import 'offline_settings_format.dart';
@@ -154,6 +155,10 @@ List<Widget> buildOnDeviceStorageTiles(BuildContext context, WidgetRef ref) {
   }
   final localDelete = ref.watch(localDeleteSettingsProvider);
   final backgroundCatchup = ref.watch(backgroundCatchupEnabledProvider);
+  bool offlineMode = false;
+  try {
+    offlineMode = ref.watch(offlineModeProvider) ?? false;
+  } catch (_) {}
   return [
     const OfflineServerMismatchBanner(showAfterDismissal: true),
     SettingsGroupHeading(
@@ -162,6 +167,20 @@ List<Widget> buildOnDeviceStorageTiles(BuildContext context, WidgetRef ref) {
     ),
     SettingsGroupCard(
       children: [
+        SettingsHighlightTarget(
+          id: 'offlineMode',
+          child: SettingsPropTile(
+            title: context.l10n.offlineMode,
+            subtitle: context.l10n.offlineModeDescription,
+            type: SettingsPropType.switchTile(
+              value: offlineMode,
+              onChanged: (v) async {
+                setOfflineMode(ref, v);
+                return null;
+              },
+            ),
+          ),
+        ),
         SettingsHighlightTarget(
           id: 'offlineWifiOnly',
           child: SettingsPropTile(

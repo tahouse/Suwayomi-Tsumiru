@@ -520,7 +520,7 @@ Future<bool> runCatchupDownloads({
 
         // Keep separate per-hop budgets across runs; only success or leaving the window resets them.
         try {
-          if (!row.serverIsDownloaded) {
+          if (!row.serverIsDownloaded && !mangaSpec.isLocalSource) {
             final spent = retries[chapterId] ?? 0;
             if (spent >= catchupMaxChapterAttempts) {
               recordDiagnostic(

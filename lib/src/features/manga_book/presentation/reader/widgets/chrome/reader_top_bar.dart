@@ -25,6 +25,7 @@ import '../../../../domain/manga/manga_model.dart';
 import '../../../manga_details/server_web_url.dart';
 import '../../../manga_details/widgets/chapter_context_menu.dart';
 import '../../utils/koreader_progress_actions.dart';
+import '../reader_gesture_state.dart';
 import 'chrome_extents.dart';
 import 'reader_bookmark_button.dart';
 
@@ -53,6 +54,7 @@ class ReaderTopBar extends ConsumerWidget {
     final connected =
         koSyncOnline(ref) &&
         ref.watch(koSyncStatusProvider).value?.isLoggedIn == true;
+    final canResetZoom = ref.watch(readerCanResetZoomProvider);
     final link = chapter.realUrl.isNotBlank ? chapter.realUrl : chapter.url;
     final systemTopInset = MediaQuery.viewPaddingOf(context).top;
 
@@ -96,6 +98,13 @@ class ReaderTopBar extends ConsumerWidget {
               chapterId: chapter.id,
               fallbackIsBookmarked: chapter.user.isBookmarked,
             ),
+            if (canResetZoom)
+              IconButton(
+                tooltip: context.l10n.resetZoom,
+                icon: const Icon(FluentIcons.zoom_fit_24_regular),
+                onPressed: () =>
+                    ref.read(readerZoomResetRequestProvider.notifier).state++,
+              ),
             if (isDesktopPlatform)
               ValueListenableBuilder<bool>(
                 valueListenable: desktopFullscreenNotifier,

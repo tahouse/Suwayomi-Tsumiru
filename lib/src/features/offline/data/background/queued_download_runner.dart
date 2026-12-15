@@ -177,7 +177,7 @@ Future<QueuedRunResult> runQueuedDownloads({
             ? current.downloadRetries[chapter.chapterId] ?? 0
             : 0,
       );
-      if (row != null && !row.serverIsDownloaded) {
+      if (row != null && !row.serverIsDownloaded && !chapter.isLocalSource) {
         if (serverSpent >= 5) {
           await terminal(chapter, 'error');
           continue;

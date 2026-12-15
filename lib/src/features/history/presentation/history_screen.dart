@@ -22,6 +22,7 @@ import '../../../widgets/server_image.dart';
 import '../../../widgets/shell/detail_navigation_shell_screen.dart';
 import '../../library/presentation/library/widgets/desktop_library_panels.dart';
 import '../../library/presentation/library/widgets/desktop_library_toolbar.dart';
+import '../../offline/presentation/server_unreachable_banner.dart';
 import '../../quick_open/presentation/unified_search/desktop_search_field.dart';
 import '../../quick_open/presentation/unified_search/phone_search_view.dart';
 import '../../quick_open/presentation/unified_search/unified_search_results.dart';
@@ -158,6 +159,9 @@ class HistoryScreen extends HookConsumerWidget {
             ),
       body: Column(
         children: [
+          ServerUnreachableBanner(
+            onRetry: () => ref.invalidate(readingHistoryProvider),
+          ),
           if (!desktop && !phone)
             Padding(
               padding: const EdgeInsets.all(8),

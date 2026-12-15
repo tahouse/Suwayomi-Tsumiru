@@ -9,6 +9,10 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
 import '../../../constants/db_keys.dart';
 import '../../../utils/extensions/custom_extensions.dart';
 import '../../../utils/mixin/shared_preferences_client_mixin.dart';
+import '../../offline/data/offline_dto_mappers.dart';
+import '../../offline/data/offline_read_fallback.dart';
+import '../../offline/data/offline_repository.dart';
+import '../../offline/data/server_reachability.dart';
 import '../data/history_repository.dart';
 import '../domain/history_group.dart';
 import '../domain/history_item.dart';
@@ -20,9 +24,28 @@ class ReadingHistory extends _$ReadingHistory {
   @override
   Future<List<HistoryItemDto>?> build() async {
     final inLibrary = ref.watch(historyFilterInLibraryProvider);
-    final items = await ref
-        .watch(historyRepositoryProvider)
-        .getReadingHistory(inLibrary: inLibrary);
+    final offlineDb = ref.watch(offlineReadDatabaseProvider);
+    final offlineFirst =
+        ref.watch(viewOfflineNowProvider) ||
+        ref.watch(serverUnreachableProvider);
+    final reachability = ref.read(serverUnreachableProvider.notifier);
+    final repo = ref.watch(historyRepositoryProvider);
+    final items = await historyWithOfflineFallback(
+      fetch: () => repo.getReadingHistory(inLibrary: inLibrary),
+      db: offlineDb,
+      offlineEnabled: offlineDb != null,
+      inLibrary: inLibrary,
+      offlineFirst: offlineFirst,
+      onReachability: (reachable) {
+        Future(() {
+          try {
+            if (ref.mounted) {
+              reachability.set(!reachable, reason: 'history-fetch');
+            }
+          } catch (_) {}
+        });
+      },
+    );
     // The provider may be disposed during fetch; keepAlive requires a mounted ref.
     if (ref.mounted) ref.keepAlive();
     return items;
@@ -31,10 +54,29 @@ class ReadingHistory extends _$ReadingHistory {
   Future<void> refresh() async {
     // Retain current items while the pull-to-refresh indicator shows progress.
     final inLibrary = ref.read(historyFilterInLibraryProvider);
+    final offlineDb = ref.read(offlineReadDatabaseProvider);
+    final offlineFirst =
+        ref.read(viewOfflineNowProvider) ||
+        ref.read(serverUnreachableProvider);
+    final reachability = ref.read(serverUnreachableProvider.notifier);
+    final repo = ref.read(historyRepositoryProvider);
     final result = await AsyncValue.guard(
-      () => ref
-          .read(historyRepositoryProvider)
-          .getReadingHistory(inLibrary: inLibrary),
+      () => historyWithOfflineFallback(
+        fetch: () => repo.getReadingHistory(inLibrary: inLibrary),
+        db: offlineDb,
+        offlineEnabled: offlineDb != null,
+        inLibrary: inLibrary,
+        offlineFirst: offlineFirst,
+        onReachability: (reachable) {
+          Future(() {
+            try {
+              if (ref.mounted) {
+                reachability.set(!reachable, reason: 'history-refresh');
+              }
+            } catch (_) {}
+          });
+        },
+      ),
     );
     if (!ref.mounted) return;
     final items = result.asData?.value;
@@ -46,17 +88,71 @@ class ReadingHistory extends _$ReadingHistory {
 class MangaReadingHistory extends _$MangaReadingHistory {
   @override
   Future<List<HistoryItemDto>?> build({required int mangaId}) async {
-    return ref
-        .watch(historyRepositoryProvider)
-        .getMangaReadingHistory(mangaId: mangaId);
+    final offlineDb = ref.watch(offlineReadDatabaseProvider);
+    final offlineFirst =
+        ref.watch(viewOfflineNowProvider) ||
+        ref.watch(serverUnreachableProvider);
+    final repo = ref.watch(historyRepositoryProvider);
+    if (offlineDb != null && offlineFirst) {
+      final entries = await offlineDb.mangaReadingHistory(mangaId);
+      return [
+        for (final e in entries)
+          offlineHistoryItemToDto(
+            e.chapter,
+            e.manga,
+            unsyncedReadDelta: e.unsyncedReadDelta,
+          ),
+      ];
+    }
+    try {
+      return await repo.getMangaReadingHistory(mangaId: mangaId);
+    } catch (_) {
+      if (offlineDb == null) rethrow;
+      final entries = await offlineDb.mangaReadingHistory(mangaId);
+      return [
+        for (final e in entries)
+          offlineHistoryItemToDto(
+            e.chapter,
+            e.manga,
+            unsyncedReadDelta: e.unsyncedReadDelta,
+          ),
+      ];
+    }
   }
 
   Future<void> refresh() async {
-    final result = await AsyncValue.guard(
-      () => ref
-          .read(historyRepositoryProvider)
-          .getMangaReadingHistory(mangaId: mangaId),
-    );
+    final offlineDb = ref.read(offlineReadDatabaseProvider);
+    final offlineFirst =
+        ref.read(viewOfflineNowProvider) ||
+        ref.read(serverUnreachableProvider);
+    final repo = ref.read(historyRepositoryProvider);
+    final result = await AsyncValue.guard(() async {
+      if (offlineDb != null && offlineFirst) {
+        final entries = await offlineDb.mangaReadingHistory(mangaId);
+        return [
+          for (final e in entries)
+            offlineHistoryItemToDto(
+              e.chapter,
+              e.manga,
+              unsyncedReadDelta: e.unsyncedReadDelta,
+            ),
+        ];
+      }
+      try {
+        return await repo.getMangaReadingHistory(mangaId: mangaId);
+      } catch (_) {
+        if (offlineDb == null) rethrow;
+        final entries = await offlineDb.mangaReadingHistory(mangaId);
+        return [
+          for (final e in entries)
+            offlineHistoryItemToDto(
+              e.chapter,
+              e.manga,
+              unsyncedReadDelta: e.unsyncedReadDelta,
+            ),
+        ];
+      }
+    });
     if (ref.mounted) state = result;
   }
 }

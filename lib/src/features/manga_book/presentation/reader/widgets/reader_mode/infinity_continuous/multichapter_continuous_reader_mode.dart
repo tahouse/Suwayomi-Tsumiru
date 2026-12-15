@@ -573,10 +573,25 @@ class MultiChapterContinuousReaderMode extends HookConsumerWidget {
     // Reset zoom state on mount/unmount so a previous session cannot disable chapter swipes.
     useEffect(() {
       // Capture the notifier before teardown; ref is unsafe during hook disposal.
-      final notifier = ref.read(readerIsZoomedInProvider.notifier);
-      notifier.state = false;
-      return () => notifier.state = false;
+      final zoomInNotifier = ref.read(readerIsZoomedInProvider.notifier);
+      final resetNotifier = ref.read(readerCanResetZoomProvider.notifier);
+      zoomInNotifier.state = false;
+      resetNotifier.state = false;
+      return () {
+        zoomInNotifier.state = false;
+        resetNotifier.state = false;
+      };
     }, const []);
+    final zoomController = useMemoized(ZoomViewController.new);
+    ref.listen<int>(readerZoomResetRequestProvider, (_, _) {
+      if (!zoomController.isAttached) return;
+      zoomController.setScaleWithAnimation(
+        1.0,
+        duration: context.reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 150),
+      );
+    });
     // Pages over the texture limit are always cut; the Split tall images
     // setting also cuts pages taller than two screens. A null limit means the
     // GPU takes any height.
@@ -1777,10 +1792,17 @@ class MultiChapterContinuousReaderMode extends HookConsumerWidget {
               pinchEnabled: isPinchToZoomEnabled,
               doubleTapToZoom: isDoubleTapZoomEnabled,
               modifierScrollToZoom: modifierScrollToZoom,
+              zoomViewController: zoomController,
               onScaleChanged: (scale) {
                 final notifier = ref.read(readerIsZoomedInProvider.notifier);
                 final zoomed = scale > 1.01;
                 if (notifier.state != zoomed) notifier.state = zoomed;
+                final resetNotifier =
+                    ref.read(readerCanResetZoomProvider.notifier);
+                final canReset = (scale - 1.0).abs() > 0.01;
+                if (resetNotifier.state != canReset) {
+                  resetNotifier.state = canReset;
+                }
               },
               child: child,
             )

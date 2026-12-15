@@ -4765,5 +4765,10 @@
   "getAppsIosMeta": "Sideload (IPA)",
   "getAppsAction": "Get",
   "getAppsFlathubAction": "Flathub",
-  "getAppsInstallGuideAction": "Install guide"
+  "getAppsInstallGuideAction": "Install guide",
+  "offlineMode": "Offline mode",
+  "offlineModeDescription": "Use on-device library without connecting to the server",
+  "continueReadingHeading": "Continue reading",
+  "showContinueReadingStrip": "Show Continue reading bar",
+  "resetZoom": "Zoom to fit"
 }

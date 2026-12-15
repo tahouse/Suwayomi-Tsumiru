@@ -33,6 +33,8 @@ class LastPageIntent extends Intent {}
 
 class ToggleOffsetDoublePagesIntent extends Intent {}
 
+class ResetZoomIntent extends Intent {}
+
 ShortcutManager readerShortcutManager(Axis scrollDirection,
         {bool isRtl = false, bool autoScrollSupported = false}) =>
     ShortcutManager(
@@ -94,6 +96,12 @@ ShortcutManager readerShortcutManager(Axis scrollDirection,
         const SingleActivator(LogicalKeyboardKey.end): LastPageIntent(),
         const SingleActivator(LogicalKeyboardKey.keyO):
             ToggleOffsetDoublePagesIntent(),
+        const SingleActivator(LogicalKeyboardKey.digit0): ResetZoomIntent(),
+        const SingleActivator(LogicalKeyboardKey.digit0, control: true):
+            ResetZoomIntent(),
+        const SingleActivator(LogicalKeyboardKey.numpad0): ResetZoomIntent(),
+        const SingleActivator(LogicalKeyboardKey.numpad0, control: true):
+            ResetZoomIntent(),
         const SingleActivator(LogicalKeyboardKey.escape): HideQuickOpenIntent(),
       },
     );

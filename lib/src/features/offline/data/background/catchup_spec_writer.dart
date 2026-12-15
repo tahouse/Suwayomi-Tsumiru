@@ -46,6 +46,7 @@ Future<bool> writeCatchupWorkSpec(
         final db = read(offlineDatabaseProvider);
         final nets = read(safetyNetConfigProvider);
         final specs = <CatchupMangaSpec>[];
+        final localSourceByManga = <int, bool>{};
         var usedBytes = 0;
         // One query for the chapters the spec describes: loading every
         // chapter of every manga took seconds, under the download lock.
@@ -54,6 +55,7 @@ Future<bool> writeCatchupWorkSpec(
           (tracked[c.mangaId] ??= []).add(c);
         }
         for (final m in await db.libraryManga()) {
+          localSourceByManga[m.id] = m.sourceId == '0';
           final all = tracked[m.id] ?? const <OfflineChapter>[];
           for (final c in all) {
             if (c.deviceState == OfflineDeviceState.downloaded) {
@@ -88,8 +90,20 @@ Future<bool> writeCatchupWorkSpec(
                   if (c.downloadGeneration != 0) c.id: c.downloadGeneration,
               },
               chapterSortMode: m.chapterSortMode,
+              isLocalSource: m.sourceId == '0',
             ),
           );
+        }
+
+        final queuedRows = [
+          ...await db.chaptersInState(OfflineDeviceState.queued),
+          ...await db.chaptersInState(OfflineDeviceState.downloading),
+        ];
+        for (final c in queuedRows) {
+          if (!localSourceByManga.containsKey(c.mangaId)) {
+            localSourceByManga[c.mangaId] =
+                (await db.mangaById(c.mangaId))?.sourceId == '0';
+          }
         }
 
         final store = CatchupStateStore(read(sharedPreferencesProvider));
@@ -108,15 +122,13 @@ Future<bool> writeCatchupWorkSpec(
             usedBytes: usedBytes,
             manga: specs,
             queuedChapters: [
-              for (final c in [
-                ...await db.chaptersInState(OfflineDeviceState.queued),
-                ...await db.chaptersInState(OfflineDeviceState.downloading),
-              ])
+              for (final c in queuedRows)
                 QueuedChapterSpec(
                   chapterId: c.id,
                   mangaId: c.mangaId,
                   generation: c.downloadGeneration,
                   serverFetchAttempts: c.serverFetchAttempts,
+                  isLocalSource: localSourceByManga[c.mangaId] ?? false,
                 ),
             ],
           ),

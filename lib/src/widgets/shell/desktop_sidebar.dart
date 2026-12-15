@@ -17,6 +17,8 @@ import '../../constants/navigation_bar_data.dart';
 import '../../features/browse_center/presentation/extension/controller/extension_update_badge.dart';
 import '../../features/manga_book/presentation/updates/controller/updates_new_chapter_badge.dart';
 import '../../features/offline/data/offline_nav_status.dart';
+import '../../features/offline/data/offline_repository.dart';
+import '../../features/offline/data/server_reachability.dart';
 import '../../features/settings/presentation/appearance/widgets/navigation_bar/navigation_bar_settings.dart';
 import '../../features/settings/presentation/incognito/incognito_mode.dart';
 import '../../routes/router_config.dart';
@@ -119,6 +121,12 @@ class DesktopSidebar extends ConsumerWidget {
         : (onPhoneHistory ? 2 : -1);
     final incognito = ref.watch(incognitoModeProvider);
     void toggleIncognito() => ref.read(incognitoModeProvider.notifier).toggle();
+    final offlineAvailable = ref.watch(offlineEnabledProvider);
+    bool offlineMode = false;
+    try {
+      offlineMode = ref.watch(offlineModeProvider) ?? false;
+    } catch (_) {}
+    void toggleOfflineMode() => setOfflineMode(ref, !offlineMode);
 
     Widget shellRow({
       required bool showExpanded,
@@ -237,6 +245,28 @@ class DesktopSidebar extends ConsumerWidget {
       );
     }
 
+    Widget offlineModeRow(bool showExpanded) {
+      final label = context.l10n.offlineMode;
+      final rowGap = showExpanded ? _rowGap : _collapsedRowGap;
+      return shellRow(
+        showExpanded: showExpanded,
+        selected: offlineMode,
+        label: label,
+        icon: Icon(
+          offlineMode
+              ? FluentIcons.cloud_off_24_filled
+              : FluentIcons.cloud_off_24_regular,
+          color: offlineMode ? cs.primary : cs.onSurface,
+        ),
+        trailing: CompactSwitch(
+          value: offlineMode,
+          onChanged: (_) => toggleOfflineMode(),
+        ),
+        onTap: toggleOfflineMode,
+        gapBelow: rowGap,
+      );
+    }
+
     Widget settingsRow(bool showExpanded) {
       final label = context.l10n.settings;
       return shellRow(
@@ -323,6 +353,8 @@ class DesktopSidebar extends ConsumerWidget {
                               ...destinationRows,
                               if (showFoot) ...[
                                 footDivider,
+                                if (offlineAvailable)
+                                  offlineModeRow(showExpanded),
                                 incognitoRow(showExpanded),
                                 settingsRow(showExpanded),
                               ],
@@ -343,6 +375,8 @@ class DesktopSidebar extends ConsumerWidget {
                             ),
                             if (showFoot) ...[
                               footDivider,
+                              if (offlineAvailable)
+                                offlineModeRow(showExpanded),
                               incognitoRow(showExpanded),
                               settingsRow(showExpanded),
                             ],

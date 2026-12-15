@@ -57,6 +57,7 @@ class CategoryController extends _$CategoryController {
     final eagerFetch = viewOffline ? null : categoryRepository.getCategoryList();
     // Errors still reach fetch(); this only stops an unused failure surfacing as uncaught.
     eagerFetch?.ignore();
+    final reachability = ref.read(serverUnreachableProvider.notifier);
     defaultId = await defaultIdFuture.catchError((Object _) => null);
     result = await categoriesWithOfflineFallback(
       fetch: () => eagerFetch ?? categoryRepository.getCategoryList(),
@@ -64,6 +65,15 @@ class CategoryController extends _$CategoryController {
       offlineEnabled: offlineDb != null,
       offlineFirst: viewOffline,
       defaultCategoryId: defaultId,
+      onReachability: (reachable) {
+        Future(() {
+          try {
+            if (ref.mounted) {
+              reachability.set(!reachable, reason: 'category-fetch');
+            }
+          } catch (_) {}
+        });
+      },
       onCatalogServe: () => servedFromCatalog = true,
     );
     mirrorCategories();

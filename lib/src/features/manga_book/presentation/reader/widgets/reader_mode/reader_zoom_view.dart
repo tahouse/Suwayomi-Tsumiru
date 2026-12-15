@@ -21,6 +21,7 @@ class ReaderZoomView extends HookWidget {
     required this.pinchEnabled,
     required this.doubleTapToZoom,
     this.modifierScrollToZoom = false,
+    this.zoomViewController,
     this.onScaleChanged,
     required this.child,
   });
@@ -36,6 +37,7 @@ class ReaderZoomView extends HookWidget {
   final bool pinchEnabled;
   final bool doubleTapToZoom;
   final bool modifierScrollToZoom;
+  final ZoomViewController? zoomViewController;
 
   /// Invoked with the live user-facing scale (1.0 = unzoomed) any time it
   /// changes, e.g. so callers can yield competing single-finger gestures
@@ -45,7 +47,8 @@ class ReaderZoomView extends HookWidget {
 
   @override
   Widget build(BuildContext context) {
-    final zoomController = useMemoized(ZoomViewController.new);
+    final fallbackController = useMemoized(ZoomViewController.new);
+    final zoomController = zoomViewController ?? fallbackController;
     final zoomInTarget = maxScale < 3.0 ? maxScale : 3.0;
     // Read live scale for each double tap so intervening pinches cannot desynchronise the toggle.
     void onDoubleTap(TapDownDetails details) {

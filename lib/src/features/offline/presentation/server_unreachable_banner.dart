@@ -26,6 +26,9 @@ class ServerUnreachableBanner extends ConsumerWidget {
     if (!unreachable && !viewingOffline) return const SizedBox.shrink();
 
     void goOnline() {
+      try {
+        ref.read(offlineModeProvider.notifier).update(false);
+      } catch (_) {}
       ref.read(viewOfflineNowProvider.notifier).set(false);
       ref.read(serverUnreachableProvider.notifier).set(false);
       onRetry?.call();

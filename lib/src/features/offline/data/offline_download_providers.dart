@@ -263,14 +263,16 @@ Future<void> saveChapterToDevice(WidgetRef ref, int chapterId) {
       });
       if (!current() || !pinned) return;
       var serverHasIt = chapter.serverIsDownloaded;
-      if (serverHasIt) {
+      final isLocalSource =
+          (await db.mangaById(chapter.mangaId))?.sourceId == '0';
+      if (serverHasIt && !isLocalSource) {
         final fresh = await read(
           mangaBookRepositoryProvider,
         ).getChapter(chapterId: chapterId);
         if (!current()) return;
         serverHasIt = fresh?.user.isDownloaded ?? serverHasIt;
       }
-      if (!serverHasIt) {
+      if (!serverHasIt && !isLocalSource) {
         await verifyDownloadPermission(read);
         if (!current()) return;
         await read(
@@ -1575,12 +1577,37 @@ Future<void> changeKeepRule(
     if (!read(offlineActiveProvider)) return;
     if (rule != OfflineKeepRule.off) await verifyDownloadPermission(read);
     if (!current()) return;
+    final db = read(offlineDatabaseProvider);
+    final sync = read(offlineSyncProvider);
+    if (sync != null) {
+      if (await db.mangaById(mangaId) == null) {
+        final manga = await read(
+          mangaBookRepositoryProvider,
+        ).getManga(mangaId: mangaId);
+        if (!current()) return;
+        if (manga != null) {
+          await sync.syncManga(manga, fetchedAtGen: sync.syncGeneration);
+          if (!current()) return;
+        }
+      }
+      if (rule != OfflineKeepRule.off &&
+          (await db.chaptersForManga(mangaId)).isEmpty) {
+        final chapters = await read(
+          mangaBookRepositoryProvider,
+        ).getStoredChapterList(mangaId);
+        if (!current()) return;
+        if (chapters != null && chapters.isNotEmpty) {
+          await sync.syncChapters(chapters);
+          if (!current()) return;
+        }
+      }
+    }
     var reconciled = false;
     final starter = read(downloadStarterProvider);
     try {
       await read(backgroundDownloadControllerProvider).withOwnership(() async {
         if (!current()) return;
-        await read(offlineDatabaseProvider).setKeepRule(mangaId, rule, count);
+        await db.setKeepRule(mangaId, rule, count);
         if (!current()) return;
         await _reconcileAccountManga(read, mangaId, startDownload: false);
         if (!current()) return;

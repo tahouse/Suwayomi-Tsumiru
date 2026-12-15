@@ -13,3 +13,9 @@ final readerTapArrestsFlingProvider = StateProvider<bool>((ref) => false);
 
 /// Read zoom state during gestures so chapter-swipe recognizers yield to page panning.
 final readerIsZoomedInProvider = StateProvider<bool>((ref) => false);
+
+/// True when the active reader page or strip is zoomed away from its fit scale.
+final readerCanResetZoomProvider = StateProvider<bool>((ref) => false);
+
+/// Increment to ask the active reader viewport to animate back to fit scale.
+final readerZoomResetRequestProvider = StateProvider<int>((ref) => 0);

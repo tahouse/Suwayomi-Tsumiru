@@ -49,6 +49,13 @@ class ShowContinueReadingButton extends _$ShowContinueReadingButton
 }
 
 @riverpod
+class ShowResumeReadingStrip extends _$ShowResumeReadingStrip
+    with SharedPreferenceClientMixin<bool> {
+  @override
+  bool? build() => initialize(DBKeys.showResumeReadingStrip);
+}
+
+@riverpod
 class LanguageBadge extends _$LanguageBadge
     with SharedPreferenceClientMixin<bool> {
   @override

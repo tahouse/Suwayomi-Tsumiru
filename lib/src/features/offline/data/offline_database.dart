@@ -1754,4 +1754,86 @@ class OfflineDatabase extends _$OfflineDatabase {
             .getSingle();
     return row.read(sum) ?? 0;
   }
+
+  static int _timestampMs(String? raw) {
+    final v = int.tryParse(raw ?? '');
+    if (v == null || v <= 0) return 0;
+    return v < 100000000000 ? v * 1000 : v;
+  }
+
+  /// Newest read/started chapter per manga from the offline catalog.
+  Future<List<({OfflineChapter chapter, OfflineManga manga, int unsyncedReadDelta})>>
+  recentReadingHistory({bool? inLibrary, int limit = 200}) async {
+    final candidates =
+        await (select(offlineChapters)..where(
+              (t) =>
+                  t.lastReadAt.isNotNull() &
+                  (t.isRead.equals(true) | t.lastPageRead.isBiggerThanValue(0)),
+            ))
+            .get();
+    final withTs = <({OfflineChapter chapter, int tsMs})>[
+      for (final c in candidates)
+        if (_timestampMs(c.lastReadAt) > 0)
+          (chapter: c, tsMs: _timestampMs(c.lastReadAt)),
+    ];
+    if (withTs.isEmpty) return const [];
+    withTs.sort((a, b) {
+      final byTime = b.tsMs.compareTo(a.tsMs);
+      if (byTime != 0) return byTime;
+      return b.chapter.chapterIndex.compareTo(a.chapter.chapterIndex);
+    });
+    final mangaIds = {for (final entry in withTs) entry.chapter.mangaId}.toList();
+    final mangaRows = await (select(
+      offlineMangas,
+    )..where((t) => t.id.isIn(mangaIds))).get();
+    final mangaById = {for (final m in mangaRows) m.id: m};
+    final deltas = await unsyncedReadDeltaByManga();
+    final seen = <int>{};
+    final result =
+        <({OfflineChapter chapter, OfflineManga manga, int unsyncedReadDelta})>[];
+    for (final entry in withTs) {
+      final c = entry.chapter;
+      final m = mangaById[c.mangaId];
+      if (m == null) continue;
+      if (inLibrary != null) {
+        final mangaInLibrary = m.inLibraryAt != kLibraryRemovedSentinel;
+        if (mangaInLibrary != inLibrary) continue;
+      }
+      if (!seen.add(c.mangaId)) continue;
+      result.add((
+        chapter: c,
+        manga: m,
+        unsyncedReadDelta: deltas[c.mangaId] ?? 0,
+      ));
+      if (result.length >= limit) break;
+    }
+    return result;
+  }
+
+  Future<List<({OfflineChapter chapter, OfflineManga manga, int unsyncedReadDelta})>>
+  mangaReadingHistory(int mangaId, {int limit = 20}) async {
+    final manga = await mangaById(mangaId);
+    if (manga == null) return const [];
+    final rows =
+        await (select(offlineChapters)..where(
+              (t) => t.mangaId.equals(mangaId) & t.lastReadAt.isNotNull(),
+            ))
+            .get();
+    final withTs = <({OfflineChapter chapter, int tsMs})>[
+      for (final c in rows)
+        if (_timestampMs(c.lastReadAt) > 0)
+          (chapter: c, tsMs: _timestampMs(c.lastReadAt)),
+    ];
+    if (withTs.isEmpty) return const [];
+    withTs.sort((a, b) {
+      final byTime = b.tsMs.compareTo(a.tsMs);
+      if (byTime != 0) return byTime;
+      return b.chapter.chapterIndex.compareTo(a.chapter.chapterIndex);
+    });
+    final delta = (await unsyncedReadDeltaByManga())[mangaId] ?? 0;
+    return [
+      for (final entry in withTs.take(limit))
+        (chapter: entry.chapter, manga: manga, unsyncedReadDelta: delta),
+    ];
+  }
 }

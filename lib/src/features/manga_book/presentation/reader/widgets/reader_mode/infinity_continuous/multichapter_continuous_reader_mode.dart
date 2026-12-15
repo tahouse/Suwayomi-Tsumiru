@@ -576,10 +576,18 @@ class MultiChapterContinuousReaderMode extends HookConsumerWidget {
       final zoomInNotifier = ref.read(readerIsZoomedInProvider.notifier);
       final resetNotifier = ref.read(readerCanResetZoomProvider.notifier);
       zoomInNotifier.state = false;
-      resetNotifier.state = false;
+      Future.microtask(() {
+        try {
+          if (resetNotifier.state) resetNotifier.state = false;
+        } catch (_) {}
+      });
       return () {
         zoomInNotifier.state = false;
-        resetNotifier.state = false;
+        Future.microtask(() {
+          try {
+            if (resetNotifier.state) resetNotifier.state = false;
+          } catch (_) {}
+        });
       };
     }, const []);
     final zoomController = useMemoized(ZoomViewController.new);

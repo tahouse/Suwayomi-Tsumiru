@@ -12,6 +12,8 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tsumiru/src/features/auth/data/auth_state.dart';
+import 'package:tsumiru/src/features/history/domain/history_item.dart';
+import 'package:tsumiru/src/features/history/presentation/history_controller.dart';
 import 'package:tsumiru/src/features/library/data/default_category.dart';
 import 'package:tsumiru/src/features/library/domain/category/graphql/__generated__/fragment.graphql.dart';
 import 'package:tsumiru/src/features/library/presentation/category/controller/edit_category_controller.dart';
@@ -32,6 +34,11 @@ import 'package:tsumiru/src/l10n/generated/app_localizations.dart';
 import 'package:tsumiru/src/tsumiru_app.dart';
 import 'package:tsumiru/src/utils/webui_meta/webui_settings.dart';
 import 'package:tsumiru/src/widgets/desktop/desktop_top_bar.dart';
+
+class _EmptyReadingHistory extends ReadingHistory {
+  @override
+  Future<List<HistoryItemDto>?> build() async => const <HistoryItemDto>[];
+}
 
 Fragment$CategoryDto _category(int id, String name) => Fragment$CategoryDto(
   defaultCategory: false,
@@ -88,6 +95,7 @@ Future<ProviderContainer> _pumpLibrary(
       loggedInTrackersProvider.overrideWithValue(
         const AsyncData(<Fragment$TrackerDto>[]),
       ),
+      readingHistoryProvider.overrideWith(_EmptyReadingHistory.new),
       updateRunningSocketProvider.overrideWithValue(
         const AsyncData<bool?>(null),
       ),

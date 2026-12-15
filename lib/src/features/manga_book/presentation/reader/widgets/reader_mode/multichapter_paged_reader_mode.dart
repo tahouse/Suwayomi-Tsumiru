@@ -97,8 +97,18 @@ class MultiChapterPagedReaderMode extends HookConsumerWidget {
     final controller = useMemoized(() => PagedReaderController());
     useEffect(() {
       final notifier = ref.read(readerCanResetZoomProvider.notifier);
-      notifier.state = false;
-      return () => notifier.state = false;
+      Future.microtask(() {
+        try {
+          if (notifier.state) notifier.state = false;
+        } catch (_) {}
+      });
+      return () {
+        Future.microtask(() {
+          try {
+            if (notifier.state) notifier.state = false;
+          } catch (_) {}
+        });
+      };
     }, const []);
     ref.listen<int>(readerZoomResetRequestProvider, (_, _) => controller.resetZoom());
     final settings = ref.watch(readerEffectiveSettingsProvider(manga.id));

@@ -66,7 +66,7 @@ class CategoryController extends _$CategoryController {
       offlineFirst: viewOffline,
       defaultCategoryId: defaultId,
       onReachability: (reachable) {
-        Future(() {
+        Future.microtask(() {
           try {
             if (ref.mounted) {
               reachability.set(!reachable, reason: 'category-fetch');

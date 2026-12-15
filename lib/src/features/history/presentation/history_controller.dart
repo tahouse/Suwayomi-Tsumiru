@@ -37,7 +37,7 @@ class ReadingHistory extends _$ReadingHistory {
       inLibrary: inLibrary,
       offlineFirst: offlineFirst,
       onReachability: (reachable) {
-        Future(() {
+        Future.microtask(() {
           try {
             if (ref.mounted) {
               reachability.set(!reachable, reason: 'history-fetch');
@@ -68,7 +68,7 @@ class ReadingHistory extends _$ReadingHistory {
         inLibrary: inLibrary,
         offlineFirst: offlineFirst,
         onReachability: (reachable) {
-          Future(() {
+          Future.microtask(() {
             try {
               if (ref.mounted) {
                 reachability.set(!reachable, reason: 'history-refresh');

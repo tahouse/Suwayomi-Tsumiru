@@ -31,7 +31,7 @@ jobs:
     name: Build Linux bundle (${{ matrix.app-id }})
     strategy:
       matrix:
-        app-id: [io.github.aaronbamblett.tsumiru, app.tsumiru.Tsumiru]
+        app-id: [app.tsumiru.Tsumiru]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -95,11 +95,6 @@ jobs:
       options: --privileged
     steps:
       - uses: actions/checkout@v7
-      - name: Restore prebuilt bundle into the manifest dir
-        uses: actions/download-artifact@v8
-        with:
-          name: linux-bundle-io.github.aaronbamblett.tsumiru
-          path: flatpak/bundle
       - name: Restore new-ID bundle into the manifest dir
         uses: actions/download-artifact@v8
         with:
@@ -114,7 +109,6 @@ jobs:
       - uses: andyholmes/flatter@v1.0.0
         with:
           files: |
-            flatpak/io.github.aaronbamblett.tsumiru.yml
             flatpak/app.tsumiru.Tsumiru.yml
           gpg-sign: ${{ startsWith(github.ref, 'refs/tags/') && secrets.FLATPAK_GPG_KEY_ID || '' }}
           upload-bundles: ${{ !startsWith(github.ref, 'refs/tags/') }}

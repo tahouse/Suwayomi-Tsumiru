@@ -32,7 +32,7 @@ jobs:
     strategy:
       matrix:
         app-id: [io.github.aaronbamblett.tsumiru]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2
@@ -77,6 +77,15 @@ jobs:
             export TSUMIRU_APPLICATION_ID="$APP_ID"
           fi
           flutter build linux --release
+      - name: Verify baseline x86-64 ISA
+        run: |
+          for bin in build/linux/x64/release/bundle/tsumiru build/linux/x64/release/bundle/lib/*.so; do
+            if readelf -n "$bin" | grep -q 'x86-64-v[234]'; then
+              readelf -n "$bin"
+              echo "::error::$bin requires an x86-64 ISA level above baseline"
+              exit 1
+            fi
+          done
       - name: Stage bundle next to the manifest
         run: |
           mkdir -p flatpak/bundle
